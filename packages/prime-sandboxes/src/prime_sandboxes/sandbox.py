@@ -93,7 +93,9 @@ from .models import (
     FileUploadResponse,
     HeaderRule,
     LanNetwork,
+    LanNetworkCheckpoint,
     LanNetworkMember,
+    LanNetworkResume,
     LanRule,
     LocalhostForward,
     PausedSandbox,
@@ -3547,6 +3549,40 @@ class SandboxClient:
         """Remove a sandbox from a LAN network."""
         self.client.request("DELETE", f"/sandbox/networks/{network_id}/members/{sandbox_id}")
 
+    def pause_lan_network(self, network_id: str) -> LanNetworkCheckpoint:
+        """Pause every member of a LAN network together, so their pause checkpoints
+        form a consistent cut: every member's pause is queued, or none is. Members
+        pause on their own; a member's resume is refused until every member's pause
+        has finished (``status`` leaves ``PENDING``)."""
+        response = self.client.request("POST", f"/sandbox/networks/{network_id}/pause")
+        return LanNetworkCheckpoint.model_validate(response)
+
+    def resume_lan_network(self, network_id: str, network_checkpoint_id: str) -> LanNetworkResume:
+        """Resume every paused member of a LAN network from one network checkpoint.
+        Not atomic: when a member is refused, the others still resume and this raises
+        ``APIError`` listing both; calling it again resumes only the members still
+        paused."""
+        response = self.client.request(
+            "POST",
+            f"/sandbox/networks/{network_id}/resume",
+            json={"network_checkpoint_id": network_checkpoint_id},
+        )
+        return LanNetworkResume.model_validate(response)
+
+    def list_lan_network_checkpoints(self, network_id: str) -> List[LanNetworkCheckpoint]:
+        """List a LAN network's network checkpoints, newest first."""
+        response = self.client.request("GET", f"/sandbox/networks/{network_id}/checkpoints")
+        return [LanNetworkCheckpoint.model_validate(c) for c in response["checkpoints"]]
+
+    def get_lan_network_checkpoint(
+        self, network_id: str, network_checkpoint_id: str
+    ) -> LanNetworkCheckpoint:
+        """Get one network checkpoint with its status and member checkpoints."""
+        response = self.client.request(
+            "GET", f"/sandbox/networks/{network_id}/checkpoints/{network_checkpoint_id}"
+        )
+        return LanNetworkCheckpoint.model_validate(response)
+
     def create_ssh_session(
         self, sandbox_id: str, public_key: str, ttl_seconds: Optional[int] = None
     ) -> SSHSession:
@@ -5751,6 +5787,42 @@ class AsyncSandboxClient:
     async def remove_lan_member(self, network_id: str, sandbox_id: str) -> None:
         """Remove a sandbox from a LAN network."""
         await self.client.request("DELETE", f"/sandbox/networks/{network_id}/members/{sandbox_id}")
+
+    async def pause_lan_network(self, network_id: str) -> LanNetworkCheckpoint:
+        """Pause every member of a LAN network together, so their pause checkpoints
+        form a consistent cut: every member's pause is queued, or none is. Members
+        pause on their own; a member's resume is refused until every member's pause
+        has finished (``status`` leaves ``PENDING``)."""
+        response = await self.client.request("POST", f"/sandbox/networks/{network_id}/pause")
+        return LanNetworkCheckpoint.model_validate(response)
+
+    async def resume_lan_network(
+        self, network_id: str, network_checkpoint_id: str
+    ) -> LanNetworkResume:
+        """Resume every paused member of a LAN network from one network checkpoint.
+        Not atomic: when a member is refused, the others still resume and this raises
+        ``APIError`` listing both; calling it again resumes only the members still
+        paused."""
+        response = await self.client.request(
+            "POST",
+            f"/sandbox/networks/{network_id}/resume",
+            json={"network_checkpoint_id": network_checkpoint_id},
+        )
+        return LanNetworkResume.model_validate(response)
+
+    async def list_lan_network_checkpoints(self, network_id: str) -> List[LanNetworkCheckpoint]:
+        """List a LAN network's network checkpoints, newest first."""
+        response = await self.client.request("GET", f"/sandbox/networks/{network_id}/checkpoints")
+        return [LanNetworkCheckpoint.model_validate(c) for c in response["checkpoints"]]
+
+    async def get_lan_network_checkpoint(
+        self, network_id: str, network_checkpoint_id: str
+    ) -> LanNetworkCheckpoint:
+        """Get one network checkpoint with its status and member checkpoints."""
+        response = await self.client.request(
+            "GET", f"/sandbox/networks/{network_id}/checkpoints/{network_checkpoint_id}"
+        )
+        return LanNetworkCheckpoint.model_validate(response)
 
     async def create_ssh_session(
         self, sandbox_id: str, public_key: str, ttl_seconds: Optional[int] = None

@@ -338,3 +338,76 @@ async def test_a_sandbox_being_deleted_does_not_join():
         await client._join_pending_lan(["sbx1"])
     client._join_lan.assert_not_awaited()
     await client.aclose()
+
+
+NETWORK_CHECKPOINT = {
+    "id": "nc1",
+    "network_id": "net1",
+    "status": "FROZEN",
+    "members": [
+        {"sandbox_id": "sbx1", "checkpoint_id": "ck1", "state": "FROZEN"},
+        {
+            "sandbox_id": "sbx2",
+            "checkpoint_id": "ck2",
+            "state": "DURABLE",
+            "has_memory_durable": True,
+            "error": None,
+        },
+    ],
+    "created_at": "2026-11-28T22:45:47Z",
+    "updated_at": "2026-11-28T22:45:47Z",
+}
+
+
+def test_pause_lan_network_posts_without_a_body():
+    client = _sync_client(NETWORK_CHECKPOINT)
+    checkpoint = client.pause_lan_network("net1")
+    client.client.request.assert_called_once_with("POST", "/sandbox/networks/net1/pause")
+    assert checkpoint.status == "FROZEN"
+    assert [m.checkpoint_id for m in checkpoint.members] == ["ck1", "ck2"]
+    assert checkpoint.members[1].has_memory_durable
+
+
+def test_resume_lan_network_names_the_network_checkpoint():
+    client = _sync_client(
+        {
+            "network_id": "net1",
+            "network_checkpoint_id": "nc1",
+            "sandbox_ids": ["sbx2"],
+            "already_resumed_sandbox_ids": ["sbx1"],
+        }
+    )
+    resumed = client.resume_lan_network("net1", "nc1")
+    client.client.request.assert_called_once_with(
+        "POST", "/sandbox/networks/net1/resume", json={"network_checkpoint_id": "nc1"}
+    )
+    assert resumed.sandbox_ids == ["sbx2"]
+    assert resumed.already_resumed_sandbox_ids == ["sbx1"]
+
+
+def test_lan_network_checkpoints_list_and_get():
+    client = _sync_client({"checkpoints": [NETWORK_CHECKPOINT]})
+    listed = client.list_lan_network_checkpoints("net1")
+    client.client.request.assert_called_once_with("GET", "/sandbox/networks/net1/checkpoints")
+    assert [c.id for c in listed] == ["nc1"]
+
+    client = _sync_client(NETWORK_CHECKPOINT)
+    assert client.get_lan_network_checkpoint("net1", "nc1").network_id == "net1"
+    client.client.request.assert_called_once_with("GET", "/sandbox/networks/net1/checkpoints/nc1")
+
+
+def test_async_pause_and_resume_lan_network():
+    client = object.__new__(AsyncSandboxClient)
+    client.client = SimpleNamespace(request=AsyncMock(return_value=NETWORK_CHECKPOINT))
+    checkpoint = asyncio.run(client.pause_lan_network("net1"))
+    client.client.request.assert_awaited_once_with("POST", "/sandbox/networks/net1/pause")
+    assert checkpoint.id == "nc1"
+
+    client.client.request = AsyncMock(
+        return_value={"network_id": "net1", "network_checkpoint_id": "nc1", "sandbox_ids": []}
+    )
+    resumed = asyncio.run(client.resume_lan_network("net1", "nc1"))
+    client.client.request.assert_awaited_once_with(
+        "POST", "/sandbox/networks/net1/resume", json={"network_checkpoint_id": "nc1"}
+    )
+    assert resumed.already_resumed_sandbox_ids == []

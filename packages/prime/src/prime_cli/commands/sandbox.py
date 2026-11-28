@@ -21,6 +21,7 @@ from prime_sandboxes import (
     EgressPolicyStatus,
     HeaderRule,
     LanNetwork,
+    LanNetworkCheckpoint,
     LanRule,
     LocalhostForward,
     PaymentRequiredError,
@@ -677,6 +678,102 @@ def lan_rules(
         _print_lan_network(SandboxClient(APIClient()).set_lan_rules(network_id, rules), output)
     except (ValueError, APIError) as exc:
         _lan_error(exc)
+
+
+def _print_lan_network_checkpoint(checkpoint: LanNetworkCheckpoint, output: str) -> None:
+    if output == "json":
+        output_data_as_json(checkpoint.model_dump(mode="json"), console)
+        return
+    console.print(
+        f"Network checkpoint: [cyan]{escape(checkpoint.id)}[/cyan] "
+        f"({escape(checkpoint.status)}, network {escape(checkpoint.network_id)})"
+    )
+    if checkpoint.status == "PENDING":
+        console.print(
+            "[yellow]Members are still pausing; resumes are refused until every member "
+            "has paused.[/yellow]"
+        )
+    table = build_table(
+        "Members",
+        [("Sandbox", "cyan"), ("Checkpoint", "white"), ("State", "white"), ("Error", "white")],
+    )
+    for m in checkpoint.members:
+        table.add_row(
+            escape(m.sandbox_id), escape(m.checkpoint_id), escape(m.state), escape(m.error or "")
+        )
+    console.print(table)
+
+
+@network_app.command("pause", no_args_is_help=True)
+def lan_pause(
+    network_id: str,
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Pause every member of a network together, so their pause checkpoints form a
+    consistent cut. Resume them with 'network resume' once every member has paused."""
+    validate_output_format(output, console)
+    try:
+        checkpoint = SandboxClient(APIClient()).pause_lan_network(network_id)
+    except APIError as exc:
+        _lan_error(exc)
+    _print_lan_network_checkpoint(checkpoint, output)
+
+
+@network_app.command("resume", no_args_is_help=True)
+def lan_resume(
+    network_id: str,
+    network_checkpoint_id: str,
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Resume every paused member of a network from one network checkpoint. If a
+    member is refused, the others still resume; run it again to resume the rest."""
+    validate_output_format(output, console)
+    try:
+        resumed = SandboxClient(APIClient()).resume_lan_network(network_id, network_checkpoint_id)
+    except APIError as exc:
+        _lan_error(exc)
+    if output == "json":
+        output_data_as_json(resumed.model_dump(mode="json"), console)
+        return
+    console.print(f"Resuming: {escape(', '.join(resumed.sandbox_ids) or 'none')}")
+    if resumed.already_resumed_sandbox_ids:
+        console.print(f"Already resumed: {escape(', '.join(resumed.already_resumed_sandbox_ids))}")
+
+
+@network_app.command("checkpoints", no_args_is_help=True)
+def lan_checkpoints(
+    network_id: str,
+    network_checkpoint_id: Optional[str] = typer.Argument(
+        None, help="Show one network checkpoint with its members"
+    ),
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """List a network's checkpoints from network pauses, or show one."""
+    validate_output_format(output, console)
+    client = SandboxClient(APIClient())
+    try:
+        if network_checkpoint_id is not None:
+            checkpoint = client.get_lan_network_checkpoint(network_id, network_checkpoint_id)
+            _print_lan_network_checkpoint(checkpoint, output)
+            return
+        checkpoints = client.list_lan_network_checkpoints(network_id)
+    except APIError as exc:
+        _lan_error(exc)
+    if output == "json":
+        output_data_as_json(
+            {"checkpoints": [c.model_dump(mode="json") for c in checkpoints]}, console
+        )
+        return
+    if not checkpoints:
+        console.print("No network checkpoints found.")
+        return
+    table = build_table(
+        "Network checkpoints",
+        [("ID", "cyan"), ("Status", "white"), ("Members", "white"), ("Age", "white")],
+    )
+    for c in checkpoints:
+        table.add_row(escape(c.id), escape(c.status), str(len(c.members)), human_age(c.created_at))
+    console.print(table)
 
 
 def _parse_localhost_forward(raw: str) -> LocalhostForward:

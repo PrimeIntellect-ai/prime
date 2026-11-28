@@ -413,6 +413,42 @@ class LanNetwork(BaseModel):
     members: Optional[List[LanNetworkMember]] = None
 
 
+class LanNetworkCheckpointMember(BaseModel):
+    """One member's pause checkpoint in a network checkpoint."""
+
+    sandbox_id: str
+    checkpoint_id: str
+    state: str
+    has_memory_durable: bool = False
+    error: Optional[str] = None
+
+
+class LanNetworkCheckpoint(BaseModel):
+    """A network pause: one pause checkpoint per member, taken together so the
+    members restore to a consistent cut.
+
+    ``status`` is derived from the member checkpoints: ``PENDING`` while any
+    member is still pausing (resumes are refused until every pause finished),
+    ``FROZEN`` once every member paused, ``DURABLE`` once every member's memory
+    and disk are stored, and ``FAILED`` if any member's checkpoint failed."""
+
+    id: str
+    network_id: str
+    status: str
+    members: List[LanNetworkCheckpointMember]
+    created_at: datetime
+    updated_at: datetime
+
+
+class LanNetworkResume(BaseModel):
+    """The members a network resume resumed, and those an earlier attempt had."""
+
+    network_id: str
+    network_checkpoint_id: str
+    sandbox_ids: List[str]
+    already_resumed_sandbox_ids: List[str] = Field(default_factory=list)
+
+
 class SSHSession(BaseModel):
     """Ephemeral SSH access to a VM sandbox."""
 

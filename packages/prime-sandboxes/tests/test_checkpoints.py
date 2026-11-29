@@ -175,7 +175,7 @@ def test_checkpoint_sync_requests_and_status(monkeypatch: pytest.MonkeyPatch) ->
     client = SandboxClient(APIClient(api_key="test-key"))
     calls = []
 
-    def request(method: str, path: str) -> dict:
+    def request(method: str, path: str, **kwargs) -> dict:
         calls.append((method, path))
         return checkpoint_response("PENDING" if method == "POST" else "DURABLE")
 
@@ -197,7 +197,7 @@ async def test_checkpoint_async_requests_and_status(monkeypatch: pytest.MonkeyPa
     async with AsyncSandboxClient(api_key="test-key") as client:
         calls = []
 
-        async def request(method: str, path: str) -> dict:
+        async def request(method: str, path: str, **kwargs) -> dict:
             calls.append((method, path))
             return checkpoint_response("PENDING" if method == "POST" else "DURABLE")
 
@@ -796,7 +796,7 @@ def test_delete_checkpoints_sync(monkeypatch: pytest.MonkeyPatch) -> None:
     client = SandboxClient(APIClient(api_key="test-key"))
     calls = []
 
-    def request(method: str, path: str) -> dict:
+    def request(method: str, path: str, **kwargs) -> dict:
         calls.append((method, path))
         return {} if "checkpoints/" in path else {"deleted": ["c1"], "errors": []}
 
@@ -814,7 +814,7 @@ async def test_delete_checkpoints_async(monkeypatch: pytest.MonkeyPatch) -> None
     async with AsyncSandboxClient(api_key="test-key") as client:
         calls = []
 
-        async def request(method: str, path: str) -> dict:
+        async def request(method: str, path: str, **kwargs) -> dict:
             calls.append((method, path))
             if "checkpoints/" in path:
                 return {}
@@ -848,7 +848,7 @@ def test_pause_and_resume_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     client = SandboxClient(APIClient(api_key="test-key"))
     calls = []
 
-    def request(method: str, path: str) -> dict:
+    def request(method: str, path: str, **kwargs) -> dict:
         calls.append((method, path))
         return {**sandbox_response(), "checkpointId": "pause-1"}
 
@@ -866,7 +866,7 @@ async def test_async_pause_and_resume_requests(monkeypatch: pytest.MonkeyPatch) 
     async with AsyncSandboxClient(api_key="test-key") as client:
         calls = []
 
-        async def request(method: str, path: str) -> dict:
+        async def request(method: str, path: str, **kwargs) -> dict:
             calls.append((method, path))
             return {**sandbox_response(), "checkpointId": "pause-1"}
 

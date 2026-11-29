@@ -1,6 +1,7 @@
 """Lightweight HTTP client for SDK packages."""
 
 import asyncio
+import random
 import sys
 from typing import Any, Dict, Optional
 
@@ -49,13 +50,15 @@ class _RateLimitAwareWait(wait_base):
     def __call__(self, retry_state: RetryCallState) -> float:
         exception = retry_state.outcome.exception() if retry_state.outcome else None
         if isinstance(exception, httpx.HTTPStatusError) and exception.response.status_code == 429:
-            return self._rate_limit_delays[
+            delay = self._rate_limit_delays[
                 min(retry_state.attempt_number - 1, len(self._rate_limit_delays) - 1)
             ]
+            # Spread retries: clients rejected by one burst must not return together.
+            return delay * random.uniform(0.5, 1.5)
         return self._default_wait(retry_state)
 
 
-# Three attempts permit only two sleeps, so 429s wait 10s then 30s (~40s total).
+# Three attempts permit only two sleeps, so 429s wait ~10s then ~30s (+/-50%).
 # Connection and 5xx errors keep the existing tight random-exponential budget.
 _PLATFORM_RETRY_WAIT = _RateLimitAwareWait(
     wait_random_exponential(multiplier=0.1, max=2),

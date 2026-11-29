@@ -161,7 +161,8 @@ class FactoryWorkloads(BaseModel):
 class FactoryNode(BaseModel):
     """One node in a dedicated factory cluster.
 
-    ``state`` is the coarse public state (ready/cordoned/offline/unknown);
+    ``state`` is the coarse public state
+    (ready/cordoned/tainted/draining/offline/unknown);
     ``assigned_to`` is the workload group the node is claimed by
     (training/inference/slurm) or ``None`` when unassigned. ``None`` GPU
     counts mean unobserved, never zero. ``slurm_bucket`` is the Slurm-specific

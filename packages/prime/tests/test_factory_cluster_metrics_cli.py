@@ -743,3 +743,20 @@ def test_sparkline_uses_the_step_grid_for_missing_timestamps() -> None:
     points = [MetricPoint(timestamp=t, value=100) for t in (0, 300, 1200)]
     assert sparkline(points, lo=0, hi=100, step_seconds=300) == "██  █"
     assert sparkline(points, lo=0, hi=100) == "███"
+
+
+def test_ib_health_flags_the_node_with_a_dead_rail() -> None:
+    """Without this column a dead rail renders identically to a healthy node."""
+    from prime_cli.api.factory_metrics import IbPortMetrics
+
+    def port(device: str, state: str = "active") -> IbPortMetrics:
+        return IbPortMetrics.model_validate({**_ib_port(device), "state": state})
+
+    healthy = [port(f"mlx5_{i}") for i in range(9)]
+    degraded = [port(f"mlx5_{i}") for i in range(8)] + [port("mlx5_8", state="down")]
+
+    assert "9/9" in factory_clusters._ib_health(healthy)
+    assert "8/9" in factory_clusters._ib_health(degraded)
+    assert "red" in factory_clusters._ib_health(degraded)
+    assert "red" not in factory_clusters._ib_health(healthy)
+    assert factory_clusters._ib_health([]) == factory_clusters.MISSING

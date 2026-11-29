@@ -270,6 +270,22 @@ def _trend(series: Dict[str, List[MetricPoint]], key: str, step: int, percent: b
     return f"[cyan]{line}[/cyan]" if line else MISSING
 
 
+def _ib_health(ports: Sequence[IbPortMetrics]) -> str:
+    """`8/8` when every rail is up, `7/8` in red when one is not.
+
+    Without this the cluster view has nothing about the fabric, so a node with
+    a dead rail renders identically to a healthy one and you can only find it
+    by already suspecting it and drilling in with `--node`.
+    """
+    if not ports:
+        return MISSING
+    up = sum(1 for p in ports if p.state in ("active", "active_defer"))
+    text = f"{up}/{len(ports)}"
+    if up == len(ports):
+        return text if is_plain_mode() else f"[dim]{text}[/dim]"
+    return text if is_plain_mode() else f"[bold red]{text}[/bold red]"
+
+
 def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
     show_trend = trends and _wide()
     table = Table(
@@ -289,6 +305,9 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
     table.add_column("MEM", no_wrap=True)
     table.add_column("NET IN/OUT", justify="right")
     table.add_column("IB IN/OUT", justify="right")
+    has_ib = any(n.ib_ports for n in metrics.nodes)
+    if has_ib:
+        table.add_column("IB UP", justify="right", no_wrap=True)
     if show_trend:
         table.add_column("GPU UTIL TREND", no_wrap=True)
     for node in metrics.nodes:
@@ -307,6 +326,8 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
             _pair(cur.network_rx_bytes_per_second, cur.network_tx_bytes_per_second, "/s"),
             _pair(cur.ib_rx_bytes_per_second, cur.ib_tx_bytes_per_second, "/s"),
         ]
+        if has_ib:
+            row.append(_ib_health(node.ib_ports))
         if show_trend:
             row.append(_trend(node.series, "gpu_util_percent", metrics.step_seconds))
         table.add_row(*row)

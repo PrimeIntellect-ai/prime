@@ -2831,7 +2831,7 @@ class SandboxClient:
 
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        response = self.client.request("POST", f"/sandbox/{sandbox_id}/pause")
+        response = self.client.request("POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True)
         return PausedSandbox.model_validate(response)
 
     def resume(self, sandbox_id: str) -> Sandbox:
@@ -3098,7 +3098,9 @@ class SandboxClient:
         """
         _validate_timeout(timeout_seconds)
         try:
-            response = self.client.request("POST", f"/sandbox/{sandbox_id}/snapshot")
+            response = self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/snapshot", idempotent_post=True
+            )
         except APIError as error:
             if not _snapshot_route_missing(error):
                 raise
@@ -5060,7 +5062,9 @@ class AsyncSandboxClient:
 
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        response = await self.client.request("POST", f"/sandbox/{sandbox_id}/pause")
+        response = await self.client.request(
+            "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
+        )
         return PausedSandbox.model_validate(response)
 
     async def resume(self, sandbox_id: str) -> Sandbox:
@@ -5333,7 +5337,9 @@ class AsyncSandboxClient:
         """
         _validate_timeout(timeout_seconds)
         try:
-            response = await self.client.request("POST", f"/sandbox/{sandbox_id}/snapshot")
+            response = await self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/snapshot", idempotent_post=True
+            )
         except APIError as error:
             if not _snapshot_route_missing(error):
                 raise

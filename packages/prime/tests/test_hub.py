@@ -283,6 +283,7 @@ def test_members(hub):
     assert "not versions" in run("add", "my-set", "t00@1", ok=False).output
     run("add", "my-set", "nope", ok=False)
     run("add", "new-set", "t00", "nope", ok=False)
+    run("add", "new-set", "-", input="t00 nope", ok=False)
     assert list(hub.tasksets) == ["research/my-set"]
 
 

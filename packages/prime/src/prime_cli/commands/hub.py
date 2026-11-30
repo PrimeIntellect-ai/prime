@@ -20,7 +20,6 @@ from prime_hub import (
     parse_many,
 )
 from prime_hub.refs import check_taskset_name
-from prime_hub.transfer import ordered
 from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
 
@@ -635,9 +634,9 @@ def add(
             client.tasksets.get(ref.owner, ref.name)
         except NotFoundError:
             # A taskset can't be deleted, so a mistyped task shouldn't leave one behind.
-            # Names from stdin were made by another command, and can be thousands.
-            if tasks != ["-"]:
-                list(ordered(members, client.tasks.archive_link, 10))
+            for link in client.tasks.archive_links(members):
+                if isinstance(link, PrimeHubError):
+                    raise link from None
             client.tasksets.get_or_create(ref.owner, ref.name)
         result = client.tasksets.add(ref.owner, ref.name, members)
     if output == "json":

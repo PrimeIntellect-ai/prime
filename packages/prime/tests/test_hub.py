@@ -143,6 +143,9 @@ def test_push_refuses_before_uploading(hub):
     make("hello")
     run("push", "hello", "--taskset", "Bad_Name", ok=False)
     run("push", "hello", "--taskset", "my-set@2", ok=False)
+    run("push", "hello", "--name", "taken")
+    assert "is a task" in run("push", "hello", "--taskset", "taken", ok=False).output
+    assert list(hub.tasks) == ["research/taken"]
     assert "isn't a folder" in run("push", "nowhere", ok=False).output
     Path("empty").mkdir()
     assert "--max-depth" in run("push", "empty", ok=False).output
@@ -182,9 +185,26 @@ def test_show_finds_out_what_a_name_is(hub):
     assert [m["task"]["name"] for m in shown["members"]] == ["t00", "t01"]
     assert "research/t01" in run("show", "my-set").stdout
     run("release", "my-set")
-    assert data("show", "my-set@1")["releases"][0]["release"] == 1
+    Path("all/t00/instruction.md").write_text("new")
+    run("push", "all/t00")
+    run("remove", "my-set", "t01")
+    sealed = data("show", "my-set@1")
+    assert (sealed["kind"], sealed["release"]["member_count"]) == ("release", 2)
+    assert [(t["name"], t["version"]) for t in sealed["tasks"]] == [("t00", 1), ("t01", 1)]
+    assert "research/t01" in run("show", "my-set@1").stdout
     run("show", "my-set@2", ok=False)
-    run("show", "t00@2", ok=False)
+    run("show", "t00@3", ok=False)
+
+
+def test_show_shortens_tables_and_not_json(hub):
+    make("all", 25)
+    run("push", "all", "--taskset", "my-set", "--yes")
+    run("release", "my-set")
+    for name in ("my-set", "my-set@1"):
+        assert "5 more" in run("show", name).stdout
+        assert "5 more" not in run("show", name, "--members").stdout
+    assert len(data("show", "my-set")["members"]) == 25
+    assert len(data("show", "my-set@1")["tasks"]) == 25
 
 
 def test_a_name_that_is_not_there_explains_owners(hub):

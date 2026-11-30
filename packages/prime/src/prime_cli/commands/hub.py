@@ -71,10 +71,12 @@ LIST_JSON_HELP = json_output_help(
     " latest_release, archived_at, created_at, updated_at}",
 )
 SHOW_JSON_HELP = json_output_help(
-    ".kind = task | taskset",
+    ".kind = task | taskset | release",
     "task: .task = {owner, name, labels[], version{...}, versions[], version_count, ...}",
     "taskset: .taskset = {owner, name, member_count, latest{...}, ...}, .releases[],"
     " .members[] = {position, task{owner, name, latest_version}}",
+    "release: .release = {release, member_count, ...}, .tasks[] = {position, owner, name,"
+    " version, version_id, content_hash, archive_sha256, archive_size}",
 )
 MEMBERS_JSON_HELP = json_output_help(". = {added, removed, member_count}")
 RELEASE_JSON_HELP = json_output_help(
@@ -410,11 +412,15 @@ def push(
 
 
 def _require_open(client: HubClient, taskset: Ref) -> None:
-    """Find out that the taskset is archived before the uploads, not after."""
+    """Find out before the uploads, not after, that they can't go in this taskset."""
     try:
         found = client.tasksets.get(taskset.owner, taskset.name)
     except NotFoundError:
-        return
+        try:
+            client.tasks.archive_link(taskset)
+        except NotFoundError:
+            return
+        raise TaskFolderError(f"{taskset} is a task, so a taskset can't have that name.") from None
     if found.archived_at is not None:
         raise TaskFolderError(
             f"The taskset {taskset} is archived. Bring it back with `prime hub restore {taskset}`."
@@ -505,13 +511,19 @@ def show(
         def taskset() -> dict:
             found = client.tasksets.get(ref.owner, ref.name)
             if ref.version is not None:
-                made = client.tasksets.get_release(ref.owner, ref.name, ref.version)
-                return {"kind": "taskset", "taskset": found, "members": [], "releases": [made]}
+                sealed = client.tasksets.manifest(ref.owner, ref.name, ref.version)
+                return {
+                    "kind": "release",
+                    "release": sealed.release,
+                    "tasks": sealed.manifest.tasks,
+                }
             return {
                 "kind": "taskset",
                 "taskset": found,
                 "members": client.tasksets.members(
-                    ref.owner, ref.name, limit=None if all_members else views.MEMBERS_SHOWN
+                    ref.owner,
+                    ref.name,
+                    limit=None if all_members or output == "json" else views.MEMBERS_SHOWN,
                 ),
                 "releases": client.tasksets.releases(
                     ref.owner,
@@ -525,6 +537,8 @@ def show(
         output_data_as_json(_plain(result), console)
     elif result["kind"] == "task":
         views.show_task(result["task"])
+    elif result["kind"] == "release":
+        views.show_release(result["release"], result["tasks"], all_members)
     else:
         views.show_taskset(result["taskset"], result["members"], result["releases"])
 

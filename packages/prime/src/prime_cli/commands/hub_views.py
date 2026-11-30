@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import List, Optional, Sequence
 
 from prime_hub import (
+    ManifestTask,
     Task,
     TaskDetail,
     Taskset,
@@ -191,6 +192,27 @@ def show_taskset(
                 escape(release.description or ""),
             )
         console.print(table)
+
+
+def show_release(release: TasksetRelease, tasks: List[ManifestTask], everything: bool) -> None:
+    _show_fields(
+        f"Release {escape(release.owner)}/{escape(release.name)}@{release.release}",
+        [
+            ("Description", release.description),
+            ("Tasks", release.member_count),
+            ("Made", _age(release.created_at)),
+            ("Manifest hash", release.manifest_sha256),
+        ],
+    )
+    table = build_table(
+        "Tasks", [("Position", "dim"), ("Task", "cyan"), ("Version", "white")], show_lines=False
+    )
+    shown = tasks if everything else tasks[:MEMBERS_SHOWN]
+    for task in shown:
+        table.add_row(str(task.position), escape(f"{task.owner}/{task.name}"), str(task.version))
+    console.print(table)
+    if len(shown) < len(tasks):
+        console.print(f"[dim]{len(tasks) - len(shown)} more. Use --members to list them all.[/dim]")
 
 
 def show_failures(report: TransferReport) -> None:

@@ -2,6 +2,7 @@
 
 import json
 import math
+import signal
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -699,6 +700,7 @@ def test_watch_refreshes_and_survives_a_failed_refresh(monkeypatch: pytest.Monke
 
 def test_watch_live_mode_renders_latest_frame(monkeypatch: pytest.MonkeyPatch) -> None:
     dummy = _install(monkeypatch, _payload(), _payload(nodes=[_node("gpu-01", util=12.0)]))
+    monkeypatch.setattr(factory_clusters.console, "_force_terminal", True)
     _stop_after(monkeypatch, 2)
 
     result, output = _run("pc_123", "--watch")
@@ -706,6 +708,36 @@ def test_watch_live_mode_renders_latest_frame(monkeypatch: pytest.MonkeyPatch) -
     assert result.exit_code == 0, result.output
     assert len(dummy.calls) == 2
     assert " 12%" in output and "refreshing every 10s" in output
+
+
+def test_watch_without_terminal_prints_every_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _payload(), _payload(nodes=[_node("gpu-01", util=12.0)]))
+    monkeypatch.setattr(factory_clusters.console, "_force_terminal", False)
+    _stop_after(monkeypatch, 2)
+
+    result, output = _run("pc_123", "--watch")
+
+    assert result.exit_code == 0, result.output
+    assert output.count("refreshing every 10s") == 2
+    assert " 12%" in output
+
+
+def test_watch_exits_cleanly_on_sigterm(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _payload())
+    monkeypatch.setattr(factory_clusters.console, "_force_terminal", True)
+    original = signal.getsignal(signal.SIGTERM)
+
+    def fake_sleep(seconds: int) -> None:
+        assert callable(signal.getsignal(signal.SIGTERM))
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(factory_clusters.time, "sleep", fake_sleep)
+
+    result, output = _run("pc_123", "--watch")
+
+    assert result.exit_code == 0, result.output
+    assert "refreshing every 10s" in output
+    assert signal.getsignal(signal.SIGTERM) == original
 
 
 def test_watch_keeps_node_view_when_node_disappears(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2,6 +2,7 @@
 
 import json
 import re
+import signal
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, NoReturn, Optional, Sequence, Tuple
@@ -635,6 +636,10 @@ def _strip_series(raw: Dict[str, Any]) -> Dict[str, Any]:
     return {**raw, "nodes": [drop(node) for node in raw["nodes"]]}
 
 
+def _raise_keyboard_interrupt(signum: int, frame: Any) -> NoReturn:
+    raise KeyboardInterrupt
+
+
 def _watch_footer(interval: int, error: Optional[str]) -> str:
     stamp = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
     footer = f"[dim]Updated {stamp} · refreshing every {interval}s · Ctrl+C to exit[/dim]"
@@ -744,8 +749,11 @@ def cluster_metrics(
         return
 
     error: Optional[str] = None
+    previous_sigterm = signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
     try:
-        if is_plain_mode():
+        # Live draws nothing when stdout is not a terminal, so a piped
+        # --watch would otherwise write no bytes at all.
+        if is_plain_mode() or not console.is_terminal:
             while True:
                 for item in render_metrics(metrics, node, trends):
                     console.print(item)
@@ -765,3 +773,5 @@ def cluster_metrics(
                     metrics, error = _refresh(fetch, metrics, cluster, node)
     except KeyboardInterrupt:
         return
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm or signal.SIG_DFL)

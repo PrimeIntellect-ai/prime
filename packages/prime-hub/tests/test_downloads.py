@@ -121,6 +121,22 @@ def test_a_selection(client, stored, tmp_path):
     assert {item.status for item in again.items} == {"skipped"}
 
 
+def test_progress_reaches_the_end_whatever_fails(client, hub, stored, tmp_path, monkeypatch):
+    seen = []
+    tell = lambda done, total: seen.append((done, total))  # noqa: E731
+    client.tasks.download_many(["research/a", "research/b"], tmp_path / "x", progress=tell)
+    assert seen == [(2, 2)]
+    monkeypatch.setattr("prime_hub.downloads._FIRST_LINKS", 1)
+
+    def intercept(request):
+        if request.url.path.endswith("/archives") and "cursor" in request.url.params:
+            return httpx.Response(500, json={"error": {"code": "internal_error", "message": "x"}})
+
+    hub.intercept = intercept
+    client.tasksets.download("research", "set", tmp_path / "out", progress=tell)
+    assert seen[-1] == (3, 3)
+
+
 def test_an_empty_selection(client, hub, tmp_path):
     assert client.tasks.download_many([], tmp_path / "out").items == []
     assert hub.requests == [] and not (tmp_path / "out").exists()

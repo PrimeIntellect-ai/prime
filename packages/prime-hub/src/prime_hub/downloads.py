@@ -90,6 +90,9 @@ def _unpack(source, target: Path, version: TaskVersion) -> None:
         if scanned.content_hash != version.content_hash:
             raise IntegrityError("The archive doesn't unpack to the version's content")
         try:
+            if target.is_dir():
+                # Free, so empty. Windows doesn't rename onto a folder.
+                target.rmdir()
             os.rename(unpacked, target)
         except OSError as exc:
             # Another download of the same task can have finished first.
@@ -233,6 +236,8 @@ def download_many(
             _failed(items[index], exc)
 
     finished = len(wanted) - len(found)
+    if progress and finished:
+        progress(finished, len(wanted))
     for _ in transfer.unordered(zip(found, folders), fetch, jobs):
         finished += 1
         if progress:
@@ -419,6 +424,8 @@ def download_release(
         for item in items.values():
             if item.status == "wanted":
                 _failed(item, exc)
+        # Counts those that failed here and those that were still on their way.
+        tell(len(tasks) - finished)
     return TransferReport([items[task.version_id] for task in tasks], str(destination))
 
 

@@ -10,7 +10,7 @@ import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any, Dict, Iterator, List, Optional, Tuple
+from typing import IO, Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from pathspec import GitIgnoreSpec
 
@@ -35,9 +35,10 @@ def is_task(folder: Path) -> bool:
     return (folder / CONFIG_FILE).is_file()
 
 
-def discover(folder: Path, max_depth: int = MAX_DEPTH) -> List[Path]:
+def discover(folder: Union[str, Path], max_depth: int = MAX_DEPTH) -> List[Path]:
     """The task folders at or under `folder`, searching `max_depth` levels down. The
     search stops at a task: a `task.toml` inside one is one of its files."""
+    folder = Path(folder)
     if folder.is_symlink() or not folder.is_dir():
         raise TaskFolderError(f"{folder} isn't a folder")
     if is_task(folder):
@@ -64,8 +65,9 @@ def read_config(folder: Path) -> Dict[str, Any]:
         raise TaskFolderError(f"{folder / CONFIG_FILE} isn't valid TOML: {exc}") from None
 
 
-def task_name(folder: Path) -> str:
+def task_name(folder: Union[str, Path]) -> str:
     """The name `task.toml` declares, or the folder's own."""
+    folder = Path(folder)
     task = read_config(folder).get("task", {})
     if not isinstance(task, dict):
         raise TaskFolderError(f"{folder / CONFIG_FILE}: `task` must be a table")
@@ -193,8 +195,9 @@ class PackedTask:
     content_hash: str
 
 
-def pack(folder: Path) -> PackedTask:
+def pack(folder: Union[str, Path]) -> PackedTask:
     """Pack a task folder and check it as the Hub will."""
+    folder = Path(folder)
     if not folder.is_dir():
         raise TaskFolderError(f"{folder} isn't a folder")
     output: IO[bytes] = tempfile.SpooledTemporaryFile(max_size=MEMORY_BYTES)
@@ -218,7 +221,7 @@ def pack(folder: Path) -> PackedTask:
     return PackedTask(output, size, scanned.sha256, scanned.content_hash)
 
 
-def content_hash(folder: Path) -> str:
+def content_hash(folder: Union[str, Path]) -> str:
     """The content hash of what is on disk now, with nothing left out."""
     directories: List[str] = []
     files: List[Dict[str, Any]] = []

@@ -192,7 +192,9 @@ def test_show_finds_out_what_a_name_is(hub):
     assert (sealed["kind"], sealed["release"]["member_count"]) == ("release", 2)
     assert [(t["name"], t["version"]) for t in sealed["tasks"]] == [("t00", 1), ("t01", 1)]
     assert "research/t01" in run("show", "my-set@1").stdout
-    run("show", "my-set@2", ok=False)
+    run("release", "my-set")
+    assert data("show", "my-set@latest")["release"]["release"] == 2
+    run("show", "my-set@3", ok=False)
     run("show", "t00@3", ok=False)
 
 

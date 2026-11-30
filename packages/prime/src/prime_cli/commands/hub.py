@@ -514,8 +514,8 @@ def show(
 
         def taskset() -> dict:
             found = client.tasksets.get(ref.owner, ref.name)
-            if ref.version is not None:
-                sealed = client.tasksets.manifest(ref.owner, ref.name, ref.version)
+            if "@" in name:
+                sealed = client.tasksets.manifest(ref.owner, ref.name, ref.version or "latest")
                 return {
                     "kind": "release",
                     "release": sealed.release,

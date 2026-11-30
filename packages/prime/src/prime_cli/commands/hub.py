@@ -351,10 +351,8 @@ def push(
         into: Optional[Ref] = None
         default = _Owner(owner)
         if taskset:
-            into = default.parse(taskset)
+            into = _taskset(default, taskset)
             check_taskset_name(into.name)
-            if into.version is not None:
-                raise TaskFolderError("--taskset takes a taskset's name, without @")
         under = default.slug
 
         if len(folders) >= _CONFIRM_FROM and not yes:
@@ -630,7 +628,7 @@ def add(
         ref = _taskset(owner, taskset)
         check_taskset_name(ref.name)
         members = owner.parse_all(tasks)
-        _require_no_versions(members, tasks)
+        _require_no_versions(tasks)
         if not members:
             raise TaskFolderError("There are no tasks to add")
         try:
@@ -667,7 +665,7 @@ def remove(
         owner = _Owner()
         ref = _taskset(owner, taskset)
         members = owner.parse_all(tasks or [])
-        _require_no_versions(members, tasks or [])
+        _require_no_versions(tasks or [])
         if not members and not positions:
             raise TaskFolderError("There are no tasks to remove")
         result = client.tasksets.remove(ref.owner, ref.name, members, positions=positions or [])
@@ -682,14 +680,14 @@ def remove(
 
 def _taskset(owner: _Owner, text: str) -> Ref:
     ref = owner.parse(text)
-    if ref.version is not None:
+    if "@" in text:
         raise TaskFolderError(f"{text!r}: give the taskset's name without @")
     return ref
 
 
-def _require_no_versions(refs: List[Ref], given: List[str]) -> None:
+def _require_no_versions(given: List[str]) -> None:
     # A task list's JSON carries versions without anyone having asked for one.
-    if given != ["-"] and any(ref.version is not None for ref in refs):
+    if any("@" in text for text in given):
         raise TaskFolderError(
             "A taskset's list holds tasks, not versions: leave out the @. "
             "`prime hub release` pins the latest version of each."
@@ -760,7 +758,7 @@ def edit(
             raise TaskFolderError("--name and --description change one task or taskset")
         if dry_run and (describing or not labelling):
             raise TaskFolderError("--dry-run is for --label and --remove-label")
-        if names != ["-"] and any(ref.version is not None for ref in refs):
+        if any("@" in name for name in names):
             raise TaskFolderError("Versions never change: leave out the @")
         result: dict = {}
         if labelling:

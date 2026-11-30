@@ -292,7 +292,14 @@ def test_release_says_when_nothing_changed(hub):
     assert "Released research/my-set@1 with 1 task" in run("release", "my-set").stdout
     assert "Nothing changed since research/my-set@1" in run("release", "my-set").stdout
     assert data("release", "my-set")["status"] == "unchanged"
-    run("release", "my-set@1", ok=False)
+    for at in ("my-set@1", "my-set@latest"):
+        for command in ("release", "archive"):
+            assert "without @" in run(command, at, ok=False).output
+        run("push", "hello", "--taskset", at, ok=False)
+        run("add", at, "hello", ok=False)
+        run("edit", at, "--description", "x", ok=False)
+    run("add", "my-set", "hello@latest", ok=False)
+    assert hub.tasksets["research/my-set"]["archived_at"] is None
 
 
 def test_edit(hub):

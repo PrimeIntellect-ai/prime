@@ -4,7 +4,7 @@ import json
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, NoReturn, Optional, Sequence, Tuple
+from typing import Any, Dict, List, NoReturn, Optional, Sequence, Tuple, Union
 
 import typer
 from rich.console import Group, RenderableType
@@ -17,9 +17,12 @@ from ..api.factory import FactoryClient
 from ..api.factory_metrics import (
     METRICS_WINDOWS,
     ClusterNodeMetrics,
+    Coverage,
     FactoryMetricsClient,
+    GpuMetrics,
     IbPortMetrics,
     MetricPoint,
+    MetricValues,
     NodeMetrics,
 )
 from ..client import APIClient, APIError, ServerError
@@ -35,18 +38,25 @@ console = get_console()
 METRICS_JSON_HELP = json_output_help(
     ". = {schema_version, cluster_id, cluster_display_name, window, step_seconds,",
     "     as_of, available, unavailable_reason, unavailable_code, nodes[]}",
-    ".nodes[] = {name, gpu_type, gpu_count, state, current, series, gpus[], ib_ports[]}",
-    ".gpus[] = {index, current, series} — filled only with --node",
+    ".nodes[] = {name, gpu_type, gpu_count, state, current, current_age_seconds,",
+    "            coverage, series, gpus[], ib_ports[]}",
+    ".gpus[] = {index, current, current_age_seconds, series} — filled only with --node",
     ".ib_ports[] = {device, port, state, physical_state, rate_bytes_per_second,",
     "               symbol_errors, link_downed, receive_errors, current, series}",
     "              (current/series only with --node)",
-    ".current = {gpu_util_percent, gpu_memory_used_bytes, gpu_memory_total_bytes,",
-    "            gpu_temperature_celsius, gpu_power_watts, cpu_util_percent,",
-    "            memory_used_bytes, memory_total_bytes, network_rx_bytes_per_second,",
-    "            network_tx_bytes_per_second, ib_rx_bytes_per_second,",
-    "            ib_tx_bytes_per_second, ib_errors_per_second}",
+    ".current = {gpu_util_percent, gpu_memory_used_bytes, gpu_temperature_celsius,",
+    "            gpu_power_watts, gpu_nvlink_bytes_per_second, gpu_sm_clock_mhz,",
+    "            gpu_memory_clock_mhz, cpu_util_percent, memory_used_bytes,",
+    "            memory_total_bytes, network_rx_bytes_per_second,",
+    "            network_tx_bytes_per_second, tcp_retransmits_per_second,",
+    "            ib_rx_bytes_per_second, ib_tx_bytes_per_second}",
+    "          Not yet populated by every server (null until then):",
+    "            gpu_memory_total_bytes, ib_errors_per_second",
     ".series = {<metric>: [{timestamp, value}]} keyed by .current field names, on the",
     "          step_seconds grid; a key is absent without data, value is null for a gap",
+    ".current_age_seconds = {<metric>: seconds} when current predates the final step",
+    ".coverage = {<metric>: {reporting, total}} GPUs/ports summed into a node value",
+    "  (both optional; tables mark old values `·30s` and partial sums `(4/8)`)",
     "Newer servers may add keys; they are passed through here and not rendered.",
     "--node: the server returns only that node in .nodes[]",
     "--current-only: series is dropped from nodes[], gpus[] and ib_ports[]",
@@ -76,6 +86,8 @@ SPARK_CHARS = "▁▂▃▄▅▆▇█"
 BAR_WIDTH = 8
 WIDE_COLUMNS = 120
 MISSING = "[dim]—[/dim]"
+# A null `current` falls back to a series point at most this many steps old.
+FALLBACK_STEPS = 3
 # Same styles and "under inspection" wording as `prime factory nodes`.
 STATE_STYLES = {
     "ready": "green",
@@ -243,7 +255,7 @@ def _used_of_total(used: Optional[float], total: Optional[float], bar: bool = Tr
     percent = _pct(used, total)
     if percent is None:
         return _amount(used)
-    label = _pair(used, total)
+    label = f"{_pair(used, total)} {percent:.0f}%"
     if not bar:
         style = _level_style(percent)
         return label if is_plain_mode() else f"[{style}]{label}[/{style}]"
@@ -286,6 +298,94 @@ def _ib_health(ports: Sequence[IbPortMetrics]) -> str:
     return text if is_plain_mode() else f"[bold red]{text}[/bold red]"
 
 
+def _age(seconds: float) -> str:
+    whole = round(seconds)
+    if whole >= 3600:
+        return f"{whole // 3600}h"
+    if whole >= 120:
+        return f"{whole // 60}min"
+    return f"{whole}s"
+
+
+def _per_second(value: Optional[float]) -> str:
+    if value is None:
+        return MISSING
+    return f"{value:.1f}/s" if value < 10 else f"{value:,.0f}/s"
+
+
+def _clocks(sm: Optional[float], memory: Optional[float]) -> str:
+    if sm is None and memory is None:
+        return MISSING
+    return "/".join("—" if v is None else f"{v:.0f}" for v in (sm, memory)) + " MHz"
+
+
+def _port_errors(ports: Sequence[IbPortMetrics]) -> Optional[int]:
+    """Errors in the window summed over every port's counters; ``None`` if none report."""
+    counts = [
+        count
+        for p in ports
+        for count in (p.symbol_errors, p.link_downed, p.receive_errors)
+        if count is not None
+    ]
+    return sum(counts) if counts else None
+
+
+class _Latest:
+    """``current`` with nulls filled from the last ``FALLBACK_STEPS`` series steps.
+
+    A single missed scrape at the final step would otherwise blank a metric
+    whose series has data right up to it. ``note(*keys)`` is the suffix for a
+    cell shown from those keys: a partial sum as ``(4/8)`` and a value from
+    before the final step as ``·30s``.
+    """
+
+    def __init__(self, entity: Union[NodeMetrics, GpuMetrics], step: int) -> None:
+        values = entity.current.model_dump()
+        self.ages = {k: v for k, v in (entity.current_age_seconds or {}).items() if v}
+        self.coverage: Dict[str, Coverage] = {}
+        if isinstance(entity, NodeMetrics):
+            self.coverage = {k: c for k, c in (entity.coverage or {}).items() if c}
+        end = max((points[-1].timestamp for points in entity.series.values() if points), default=0)
+        for key, value in values.items():
+            if value is not None:
+                continue
+            for point in reversed(entity.series.get(key) or []):
+                if end - point.timestamp > FALLBACK_STEPS * step:
+                    break
+                if point.value is not None:
+                    values[key] = point.value
+                    self.ages[key] = end - point.timestamp
+                    break
+        nvlink = "gpu_nvlink_bytes_per_second"
+        if isinstance(entity, NodeMetrics) and values[nvlink] is None and entity.gpus:
+            reported = [
+                v
+                for v in (getattr(_Latest(g, step).values, nvlink) for g in entity.gpus)
+                if v is not None
+            ]
+            if reported:
+                values[nvlink] = sum(reported)
+                total = entity.gpu_count or len(entity.gpus)
+                self.coverage[nvlink] = Coverage(reporting=len(reported), total=total)
+        self.values = MetricValues.model_construct(**values)
+
+    def note(self, *keys: str) -> str:
+        shown = [k for k in keys if getattr(self.values, k, None) is not None]
+        out = ""
+        partial = [
+            c
+            for c in (self.coverage.get(k) for k in shown)
+            if c and c.total and c.reporting is not None and c.reporting < c.total
+        ]
+        if partial:
+            least = min(partial, key=lambda c: c.reporting or 0)
+            out += f" [yellow]({least.reporting}/{least.total})[/yellow]"
+        age = max((self.ages[k] for k in shown if k in self.ages), default=0)
+        if age:
+            out += f" [dim]·{_age(age)}[/dim]"
+        return out
+
+
 def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
     show_trend = trends and _wide()
     table = Table(
@@ -308,26 +408,49 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
     has_ib = any(n.ib_ports for n in metrics.nodes)
     if has_ib:
         table.add_column("IB UP", justify="right", no_wrap=True)
+    latest = [_Latest(n, metrics.step_seconds) for n in metrics.nodes]
+    # Narrow terminals leave these to the --node view.
+    room = _wide() or is_plain_mode()
+    has_nvlink = room and any(c.values.gpu_nvlink_bytes_per_second is not None for c in latest)
+    has_tcp = room and any(c.values.tcp_retransmits_per_second is not None for c in latest)
+    if has_nvlink:
+        table.add_column("NVLINK", justify="right", no_wrap=True)
+    if has_tcp:
+        table.add_column("TCP RETX", justify="right", no_wrap=True)
     if show_trend:
         table.add_column("GPU UTIL TREND", no_wrap=True)
-    for node in metrics.nodes:
-        cur = node.current
+    for node, cur in zip(metrics.nodes, latest):
+        v = cur.values
+        gpu_mem = _pct(v.gpu_memory_used_bytes, v.gpu_memory_total_bytes)
         row = [
             escape(node.name),
             _state(node.state),
-            _bar(cur.gpu_util_percent),
-            _used_of_total(cur.gpu_memory_used_bytes, cur.gpu_memory_total_bytes, bar=False)
-            if _wide() or is_plain_mode()
-            else _bar(_pct(cur.gpu_memory_used_bytes, cur.gpu_memory_total_bytes)),
-            _num(cur.gpu_temperature_celsius, "°C"),
-            _num(cur.gpu_power_watts, " W"),
-            _bar(cur.cpu_util_percent),
-            _bar(_pct(cur.memory_used_bytes, cur.memory_total_bytes)),
-            _pair(cur.network_rx_bytes_per_second, cur.network_tx_bytes_per_second, "/s"),
-            _pair(cur.ib_rx_bytes_per_second, cur.ib_tx_bytes_per_second, "/s"),
+            _bar(v.gpu_util_percent) + cur.note("gpu_util_percent"),
+            (
+                _used_of_total(v.gpu_memory_used_bytes, v.gpu_memory_total_bytes, bar=False)
+                if room or gpu_mem is None
+                else _bar(gpu_mem)
+            )
+            + cur.note("gpu_memory_used_bytes"),
+            _num(v.gpu_temperature_celsius, "°C") + cur.note("gpu_temperature_celsius"),
+            _num(v.gpu_power_watts, " W") + cur.note("gpu_power_watts"),
+            _bar(v.cpu_util_percent) + cur.note("cpu_util_percent"),
+            _bar(_pct(v.memory_used_bytes, v.memory_total_bytes)) + cur.note("memory_used_bytes"),
+            _pair(v.network_rx_bytes_per_second, v.network_tx_bytes_per_second, "/s")
+            + cur.note("network_rx_bytes_per_second", "network_tx_bytes_per_second"),
+            _pair(v.ib_rx_bytes_per_second, v.ib_tx_bytes_per_second, "/s")
+            + cur.note("ib_rx_bytes_per_second", "ib_tx_bytes_per_second"),
         ]
         if has_ib:
             row.append(_ib_health(node.ib_ports))
+        if has_nvlink:
+            row.append(
+                _rate(v.gpu_nvlink_bytes_per_second) + cur.note("gpu_nvlink_bytes_per_second")
+            )
+        if has_tcp:
+            row.append(
+                _per_second(v.tcp_retransmits_per_second) + cur.note("tcp_retransmits_per_second")
+            )
         if show_trend:
             row.append(_trend(node.series, "gpu_util_percent", metrics.step_seconds))
         table.add_row(*row)
@@ -341,7 +464,8 @@ def _node_summary(node: NodeMetrics, step: int, trends: bool) -> Table:
     table.add_column(no_wrap=True)
     if show_trend:
         table.add_column(no_wrap=True)
-    cur = node.current
+    latest = _Latest(node, step)
+    cur = latest.values
     rows = [
         ("STATE", _state(node.state), None, False),
         ("CPU", _bar(cur.cpu_util_percent), "cpu_util_percent", True),
@@ -357,17 +481,44 @@ def _node_summary(node: NodeMetrics, step: int, trends: bool) -> Table:
             "gpu_memory_used_bytes",
             False,
         ),
+    ]
+    if cur.gpu_power_watts is not None:
+        rows.append(("GPU POWER", _num(cur.gpu_power_watts, " W"), "gpu_power_watts", False))
+    if cur.gpu_nvlink_bytes_per_second is not None:
+        rows.append(
+            (
+                "NVLINK",
+                _rate(cur.gpu_nvlink_bytes_per_second),
+                "gpu_nvlink_bytes_per_second",
+                False,
+            )
+        )
+    rows += [
         ("NET IN", _rate(cur.network_rx_bytes_per_second), "network_rx_bytes_per_second", False),
         ("NET OUT", _rate(cur.network_tx_bytes_per_second), "network_tx_bytes_per_second", False),
     ]
+    if cur.tcp_retransmits_per_second is not None:
+        rows.append(
+            (
+                "TCP RETRANS",
+                _per_second(cur.tcp_retransmits_per_second),
+                "tcp_retransmits_per_second",
+                False,
+            )
+        )
     if node.ib_ports or cur.ib_rx_bytes_per_second is not None:
+        ib_errors = (
+            _errors(_port_errors(node.ib_ports), " in window")
+            if cur.ib_errors_per_second is None
+            else _errors(cur.ib_errors_per_second, "/s")
+        )
         rows += [
             ("IB IN", _rate(cur.ib_rx_bytes_per_second), "ib_rx_bytes_per_second", False),
             ("IB OUT", _rate(cur.ib_tx_bytes_per_second), "ib_tx_bytes_per_second", False),
-            ("IB ERRORS", _errors(cur.ib_errors_per_second, "/s"), "ib_errors_per_second", False),
+            ("IB ERRORS", ib_errors, "ib_errors_per_second", False),
         ]
     for label, value, key, percent in rows:
-        cells = [label, value]
+        cells = [label, value + latest.note(key) if key else value]
         if show_trend:
             cells.append(_trend(node.series, key, step, percent) if key else "")
         table.add_row(*cells)
@@ -382,18 +533,38 @@ def _gpus_table(node: NodeMetrics, step: int, trends: bool) -> Table:
     table.add_column("MEMORY", no_wrap=True)
     table.add_column("TEMP", justify="right")
     table.add_column("POWER", justify="right")
+    gpus = sorted(node.gpus, key=lambda g: g.index)
+    latest = [_Latest(g, step) for g in gpus]
+    has_nvlink = any(c.values.gpu_nvlink_bytes_per_second is not None for c in latest)
+    has_clocks = any(
+        c.values.gpu_sm_clock_mhz is not None or c.values.gpu_memory_clock_mhz is not None
+        for c in latest
+    )
+    if has_nvlink:
+        table.add_column("NVLINK", justify="right", no_wrap=True)
+    if has_clocks:
+        table.add_column("SM/MEM CLOCK", justify="right", no_wrap=True)
     if show_trend:
         table.add_column("UTIL TREND", no_wrap=True)
         table.add_column("TEMP TREND", no_wrap=True)
-    for gpu in sorted(node.gpus, key=lambda g: g.index):
-        cur = gpu.current
+    for gpu, latest_gpu in zip(gpus, latest):
+        cur = latest_gpu.values
+        note = latest_gpu.note
         row = [
             str(gpu.index),
-            _bar(cur.gpu_util_percent),
-            _used_of_total(cur.gpu_memory_used_bytes, cur.gpu_memory_total_bytes),
-            _num(cur.gpu_temperature_celsius, "°C"),
-            _num(cur.gpu_power_watts, " W"),
+            _bar(cur.gpu_util_percent) + note("gpu_util_percent"),
+            _used_of_total(cur.gpu_memory_used_bytes, cur.gpu_memory_total_bytes)
+            + note("gpu_memory_used_bytes"),
+            _num(cur.gpu_temperature_celsius, "°C") + note("gpu_temperature_celsius"),
+            _num(cur.gpu_power_watts, " W") + note("gpu_power_watts"),
         ]
+        if has_nvlink:
+            row.append(_rate(cur.gpu_nvlink_bytes_per_second) + note("gpu_nvlink_bytes_per_second"))
+        if has_clocks:
+            row.append(
+                _clocks(cur.gpu_sm_clock_mhz, cur.gpu_memory_clock_mhz)
+                + note("gpu_sm_clock_mhz", "gpu_memory_clock_mhz")
+            )
         if show_trend:
             row.append(_trend(gpu.series, "gpu_util_percent", step))
             row.append(_trend(gpu.series, "gpu_temperature_celsius", step, percent=False))
@@ -516,7 +687,11 @@ def render_metrics(
         out.append(Text())
         out.append(_gpus_table(node, metrics.step_seconds, trends))
     else:
-        out.append(Text.from_markup("[dim]No per-GPU breakdown reported for this node.[/dim]"))
+        out.append(
+            Text.from_markup(
+                "[dim]No per-GPU breakdown was returned in this scrape; retry to fetch it.[/dim]"
+            )
+        )
     if node.ib_ports:
         out.append(Text())
         out.append(_ib_ports_table(node))

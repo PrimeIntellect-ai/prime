@@ -42,6 +42,9 @@ class MetricValues(_Model):
     hottest GPU. Host fields (cpu, memory, network) are always ``None`` on a
     GPU. InfiniBand fields sum the node's IB/RDMA ports; the error rate counts
     receive, symbol and link-down errors. On an IB port only ``ib_*`` is set.
+
+    ``gpu_memory_total_bytes`` and ``ib_errors_per_second`` are not yet
+    populated by every server and are ``None`` until they are.
     """
 
     gpu_util_percent: Optional[float] = None
@@ -57,13 +60,30 @@ class MetricValues(_Model):
     ib_rx_bytes_per_second: Optional[float] = None
     ib_tx_bytes_per_second: Optional[float] = None
     ib_errors_per_second: Optional[float] = None
+    gpu_nvlink_bytes_per_second: Optional[float] = None
+    gpu_sm_clock_mhz: Optional[float] = None
+    gpu_memory_clock_mhz: Optional[float] = None
+    tcp_retransmits_per_second: Optional[float] = None
+
+
+class Coverage(_Model):
+    """How many of a summed metric's sources (GPUs, IB ports) reported."""
+
+    reporting: Optional[int] = None
+    total: Optional[int] = None
 
 
 class GpuMetrics(_Model):
-    """One GPU on a node; ``series`` is keyed by ``MetricValues`` field names."""
+    """One GPU on a node; ``series`` is keyed by ``MetricValues`` field names.
+
+    ``current_age_seconds`` maps a metric to how far before the final step its
+    ``current`` value was taken; absent (older servers) or missing a key means
+    the value is from the final step.
+    """
 
     index: int
     current: MetricValues = MetricValues()
+    current_age_seconds: Optional[Dict[str, Optional[float]]] = None
     series: Dict[str, List[MetricPoint]] = {}
 
 
@@ -91,6 +111,8 @@ class NodeMetrics(_Model):
     """One node's current values and series.
 
     ``gpus`` is filled only when the request names this node (``?node=``).
+    ``coverage`` maps a summed metric to how many sources reported into the
+    sum; ``current_age_seconds`` is as on ``GpuMetrics``. Both are optional.
     """
 
     name: str
@@ -98,6 +120,8 @@ class NodeMetrics(_Model):
     gpu_count: Optional[int] = None
     state: str
     current: MetricValues = MetricValues()
+    current_age_seconds: Optional[Dict[str, Optional[float]]] = None
+    coverage: Optional[Dict[str, Optional[Coverage]]] = None
     series: Dict[str, List[MetricPoint]] = {}
     gpus: List[GpuMetrics] = []
     ib_ports: List[IbPortMetrics] = []

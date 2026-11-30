@@ -329,6 +329,12 @@ def test_labels_on_many(hub):
     dry = data("edit", "-", "--label", "x", "--dry-run", input=ids)["labels"]
     assert (dry["updated"], len(dry["changes"])) == (3, 3)
     assert hub.tasks["research/t00"]["labels"] == []
+    run("push", "all/t00", "--owner", "alice", "--name", "other")
+    run("edit", "t00", "alice/other", "alice/nope", "--label", "z", ok=False)
+    assert hub.tasks["research/t00"]["labels"] == []
+    run("edit", "t00", "alice/other", "--label", "z")
+    run("edit", "t00", "alice/other", "--remove-label", "z")
+    del hub.tasks["alice/other"]
     run("edit", "-", "--label", "x", input=ids)
     run("edit", "t00", "t01", "--remove-label", "x", "--label", "y")
     assert [task["labels"] for task in hub.tasks.values()] == [["y"], ["y"], ["x"]]

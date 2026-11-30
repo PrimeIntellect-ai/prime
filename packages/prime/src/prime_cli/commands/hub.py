@@ -19,6 +19,7 @@ from prime_hub import (
     parse,
     parse_many,
 )
+from prime_hub.client import MAX_PER_EDIT
 from prime_hub.refs import check_taskset_name
 from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
@@ -799,6 +800,11 @@ def edit(
 def _edit_labels(
     client: HubClient, refs: List[Ref], add: List[str], remove: List[str], dry_run: bool
 ) -> dict:
+    several = len({ref.owner for ref in refs}) > 1 or len(refs) > MAX_PER_EDIT
+    if several and not dry_run:
+        # The Hub changes one request's tasks together or not at all. This takes more
+        # than one, so find out first what any of them would refuse.
+        _edit_labels(client, refs, add, remove, True)
     changes: List[dict] = []
     total = {"total": 0, "updated": 0, "unchanged": 0}
     for slug in dict.fromkeys(ref.owner for ref in refs):

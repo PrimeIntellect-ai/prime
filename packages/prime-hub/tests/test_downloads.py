@@ -121,6 +121,41 @@ def test_a_selection(client, stored, tmp_path):
     assert {item.status for item in again.items} == {"skipped"}
 
 
+def test_folders_keep_their_names_when_a_lookup_fails(client, hub, stored, make_task, tmp_path):
+    client.tasks.upload(stored[0], owner="alice", name="org/t0")
+    broken = [True]
+
+    def intercept(request):
+        if broken[0] and request.url.path.endswith("/task-archives/alice/org/t0"):
+            return httpx.Response(500, json={"error": {"code": "internal_error", "message": "x"}})
+
+    hub.intercept = intercept
+    wanted = ["research/org/t0", "alice/org/t0"]
+    out = tmp_path / "out"
+    assert len(client.tasks.download_many(wanted, out).failures) == 1
+    broken[0] = False
+    again = client.tasks.download_many(wanted, out)
+    assert [item.status for item in again.items] == ["skipped", "downloaded"]
+    assert sorted(p.name for p in out.iterdir()) == ["org--t0--alice", "org--t0--research"]
+
+
+def test_an_empty_folder_taken_meanwhile(client, hub, stored, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    import prime_hub.downloads as downloads
+
+    rename = downloads.os.rename
+
+    def beaten(source, target):
+        monkeypatch.setattr(downloads.os, "rename", rename)
+        client.tasks.download("research/org/t1", tmp_path / "other")
+        rename(tmp_path / "other", target)
+        rename(source, target)
+
+    monkeypatch.setattr(downloads.os, "rename", beaten)
+    assert client.tasks.download("research/org/t1", out).status == "downloaded"
+
+
 def test_progress_reaches_the_end_whatever_fails(client, hub, stored, tmp_path, monkeypatch):
     seen = []
     tell = lambda done, total: seen.append((done, total))  # noqa: E731

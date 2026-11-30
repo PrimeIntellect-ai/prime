@@ -5,7 +5,7 @@ the hashes the Hub gave. A folder that is already there is checked the same way:
 left alone if it matches, and never written over if it doesn't.
 """
 
-import errno
+import contextlib
 import os
 import tempfile
 from collections import Counter
@@ -89,16 +89,14 @@ def _unpack(source, target: Path, version: TaskVersion) -> None:
             raise IntegrityError("The download isn't the archive the Hub described")
         if scanned.content_hash != version.content_hash:
             raise IntegrityError("The archive doesn't unpack to the version's content")
+        with contextlib.suppress(OSError):
+            # Free, so absent or empty. Windows doesn't rename onto a folder.
+            target.rmdir()
         try:
-            if target.is_dir():
-                # Free, so empty. Windows doesn't rename onto a folder.
-                target.rmdir()
             os.rename(unpacked, target)
-        except OSError as exc:
+        except OSError:
             # Another download of the same task can have finished first.
-            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not holds(
-                target, version.content_hash
-            ):
+            if not holds(target, version.content_hash):
                 raise
 
 
@@ -211,7 +209,11 @@ def download_many(
     wanted = list(dict.fromkeys(refs))
     destination = destination_of(destination)
     jobs = transfer.download_jobs(jobs)
-    # Every task is looked up first, because a folder's name depends on the others'.
+    # Named by what was asked for, so that a task that fails now leaves the others in
+    # the folders they will have when it is asked for again.
+    folders = folder_names(
+        [(ref.owner, ref.name, archive.digest(str(ref).encode())[:12]) for ref in wanted]
+    )
     items = [TransferItem(name=ref.name, owner=ref.owner, version=ref.version) for ref in wanted]
     links: List[Optional[ArchiveLink]] = [None] * len(wanted)
 
@@ -224,21 +226,18 @@ def download_many(
     for _ in transfer.unordered(range(len(wanted)), look_up, min(jobs, 32)):
         pass
     found = [(index, link) for index, link in enumerate(links) if link is not None]
-    folders = folder_names(
-        [(link.version.owner, link.version.name, link.version.id) for _, link in found]
-    )
 
-    def fetch(entry: Tuple[Tuple[int, ArchiveLink], str]) -> None:
-        (index, link), name = entry
+    def fetch(entry: Tuple[int, ArchiveLink]) -> None:
+        index, link = entry
         try:
-            items[index] = download(http, link, destination / name)
+            items[index] = download(http, link, destination / folders[index])
         except (PrimeHubError, OSError) as exc:
             _failed(items[index], exc)
 
     finished = len(wanted) - len(found)
     if progress and finished:
         progress(finished, len(wanted))
-    for _ in transfer.unordered(zip(found, folders), fetch, jobs):
+    for _ in transfer.unordered(found, fetch, jobs):
         finished += 1
         if progress:
             progress(finished, len(wanted))

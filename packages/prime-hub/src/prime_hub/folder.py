@@ -117,10 +117,12 @@ def files_of(folder: Path) -> Iterator[Path]:
             is_directory = path.is_dir() and not path.is_symlink()
             suffix = "/" if is_directory else ""
             relative = path.relative_to(root).as_posix() + suffix
-            excluded = _SECRETS.check_file(relative).include
+            excluded: Optional[bool] = None
             for base, spec in specs:
                 verdict = spec.check_file(path.relative_to(base).as_posix() + suffix).include
                 excluded = excluded if verdict is None else verdict
+            # After `.gitignore`, so a `!.env` there doesn't upload a secret.
+            excluded = excluded or _SECRETS.match_file(relative)
             if override is not None:
                 verdict = override.check_file(relative).include
                 excluded = excluded if verdict is None else verdict

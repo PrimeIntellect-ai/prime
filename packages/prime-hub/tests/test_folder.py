@@ -85,6 +85,16 @@ def test_ignored_files_are_left_out(make_task):
     assert not left_out & set(found)
 
 
+def test_a_gitignore_cannot_bring_a_secret_back(make_task):
+    root = make_task("t")
+    (root / ".gitignore").write_text("!.env\n!.env.local\n.env.example\n")
+    for name in (".env", ".env.local", ".env.example"):
+        (root / name).write_text("x")
+    assert not {".env", ".env.local", ".env.example"} & set(names(root))
+    (root / ".hubignore").write_text("!.env\n")
+    assert ".env" in names(root)
+
+
 def test_hubignore_has_the_last_word(make_task):
     root = make_task("t")
     (root / ".gitignore").write_text("*.bin\n")

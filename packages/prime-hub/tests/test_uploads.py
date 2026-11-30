@@ -4,7 +4,7 @@ import httpx
 import pytest
 from fake_hub import PART, error
 
-from prime_hub import ForbiddenError, TaskFolderError, TransferFailed
+from prime_hub import ForbiddenError, TaskFolderError, TransferFailed, folder
 
 
 def test_small_tasks_share_requests(client, hub, make_task):
@@ -57,6 +57,22 @@ def test_unreadable_ignore_rules_fail_that_task_alone(client, hub, make_task, na
     report = client.tasks.upload([bad, good], owner="research")
     assert [item.status for item in report.items] == ["failed", "created"]
     assert name in report.items[0].error
+
+
+def test_a_file_name_that_is_not_utf8_fails_that_task_alone(client, make_task, monkeypatch):
+    # Patched, because not every filesystem can hold such a name.
+    good, bad = make_task("good"), make_task("bad")
+    files_of = folder.files_of
+
+    def with_a_bad_name(root):
+        yield from files_of(root)
+        if root.name == "bad":
+            yield root / "name-\udcff"
+
+    monkeypatch.setattr(folder, "files_of", with_a_bad_name)
+    report = client.tasks.upload([bad, good], owner="research")
+    assert [item.status for item in report.items] == ["failed", "created"]
+    assert "surrogates" in report.items[0].error
 
 
 def test_the_hub_refusing_a_task_is_that_tasks_failure(client, hub, make_task):

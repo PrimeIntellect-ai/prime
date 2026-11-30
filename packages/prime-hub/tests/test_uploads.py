@@ -49,6 +49,16 @@ def test_one_bad_task_fails_alone(client, hub, make_task):
         report.raise_for_failures()
 
 
+@pytest.mark.parametrize("name", [".gitignore", ".hubignore"])
+@pytest.mark.parametrize("rules", [b"\xff\xfe", b"!\n"])
+def test_unreadable_ignore_rules_fail_that_task_alone(client, hub, make_task, name, rules):
+    good, bad = make_task("good"), make_task("bad")
+    (bad / name).write_bytes(rules)
+    report = client.tasks.upload([bad, good], owner="research")
+    assert [item.status for item in report.items] == ["failed", "created"]
+    assert name in report.items[0].error
+
+
 def test_the_hub_refusing_a_task_is_that_tasks_failure(client, hub, make_task):
     def intercept(request):
         if request.url.path.endswith("/tasks/research"):

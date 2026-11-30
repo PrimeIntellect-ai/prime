@@ -82,7 +82,11 @@ def task_name(folder: Union[str, Path]) -> str:
 def _rules(path: Path) -> Optional[GitIgnoreSpec]:
     if not path.is_file():
         return None
-    return GitIgnoreSpec.from_lines(path.read_text(encoding="utf-8").splitlines())
+    try:
+        return GitIgnoreSpec.from_lines(path.read_text(encoding="utf-8").splitlines())
+    except ValueError as exc:
+        # Not UTF-8, or a pattern that isn't one.
+        raise TaskFolderError(f"{path} can't be read: {exc}") from exc
 
 
 def files_of(folder: Path) -> Iterator[Path]:

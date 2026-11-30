@@ -108,11 +108,17 @@ def _client() -> HubClient:
 def _default_owner() -> str:
     """The selected team's slug, or your own username."""
     api = APIClient()
+    frontend = api.config.frontend_url.rstrip("/")
     team = (api.config.team_id or "").strip()
     if team:
         for item in fetch_teams(api):
-            if team in (item.get("teamId"), item.get("slug")) and item.get("slug"):
-                return str(item["slug"])
+            if team in (item.get("teamId"), item.get("slug")):
+                if item.get("slug"):
+                    return str(item["slug"])
+                raise TaskFolderError(
+                    f"The team {item.get('name')} has no handle yet. An admin can choose one "
+                    f"at {frontend}/dashboard/team-profile."
+                )
         raise TaskFolderError(
             "The selected team isn't one of yours. Change it with `prime switch`, or pass --owner."
         )
@@ -121,8 +127,8 @@ def _default_owner() -> str:
     slug = data.get("slug") if isinstance(data, dict) else None
     if not slug:
         raise TaskFolderError(
-            "You have no username yet. Choose one at https://app.primeintellect.ai/dashboard"
-            "/profile, or pass --owner."
+            f"You have no username yet. Choose one at {frontend}/dashboard/profile, "
+            "or select a team with `prime switch`."
         )
     return str(slug)
 

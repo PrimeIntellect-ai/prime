@@ -93,6 +93,19 @@ def test_a_team_that_is_not_yours(hub, monkeypatch):
     assert hub.tasks == {}
 
 
+def test_an_owner_without_a_name_is_told_where_to_choose_one(hub, monkeypatch):
+    monkeypatch.setenv("PRIME_FRONTEND_URL", "https://app.test")
+    make("hello")
+    hub.team_slug = None
+    result = run("push", "hello", ok=False)
+    assert "has no handle yet" in result.output
+    assert "https://app.test/dashboard/team-profile" in result.output
+    monkeypatch.delenv("PRIME_TEAM_ID")
+    hub.username = None
+    assert "https://app.test/dashboard/profile" in run("push", "hello", ok=False).output
+    assert hub.tasks == {}
+
+
 def test_push_many_into_a_taskset(hub):
     make("all", 12)
     report = data("push", "all", "--taskset", "my-set", "--label", "x", "--yes")

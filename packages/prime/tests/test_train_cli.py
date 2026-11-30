@@ -42,7 +42,7 @@ def _mock_discovery(monkeypatch) -> None:
     monkeypatch.setenv("PRIME_API_KEY", "test-key")
     monkeypatch.setattr(
         "prime_cli.api.training.HostedTrainingClient.get_available_fft",
-        lambda self, team_id=None: AvailableFFTModelsResponse(models=[]),
+        lambda self, team_id=None, **_: AvailableFFTModelsResponse(models=[]),
     )
 
 
@@ -921,7 +921,7 @@ def _mock_volumes(monkeypatch, existing, created_status="RUNNING", create_error=
         return HostedTrainingRunResponse(run_id="r1", token_value="t")
 
     p = "prime_cli.api.training.HostedTrainingClient."
-    monkeypatch.setattr(p + "list_volumes", lambda self, team_id=None: list(state["vols"]))
+    monkeypatch.setattr(p + "list_volumes", lambda self, team_id=None, **_: list(state["vols"]))
     monkeypatch.setattr(p + "create_volume", create_volume)
     monkeypatch.setattr(p + "create_run", create_run)
     monkeypatch.setattr("prime_cli.commands.rl.time.sleep", lambda s: None)
@@ -1745,7 +1745,7 @@ def _mock_capacity_discovery(monkeypatch, *, reserved: tuple[str, ...] = ()) -> 
     }
     monkeypatch.setattr(
         "prime_cli.api.training.HostedTrainingClient.get_available_fft",
-        lambda self, team_id=None: AvailableFFTModelsResponse.model_validate(payload),
+        lambda self, team_id=None, **_: AvailableFFTModelsResponse.model_validate(payload),
     )
 
 
@@ -2029,7 +2029,7 @@ def test_train_rejected_pin_shows_the_backend_detail(monkeypatch, tmp_path: Path
     lookups: list[Any] = []
     monkeypatch.setattr(
         "prime_cli.api.training.HostedTrainingClient.get_available_fft",
-        lambda self, team_id=None: lookups.append(team_id),
+        lambda self, team_id=None, **_: lookups.append(team_id),
     )
 
     result = _pin_dispatch(tmp_path, "--cluster-id", "c1", "--gpu-type", "B200_180GB")
@@ -2041,3 +2041,216 @@ def test_train_rejected_pin_shows_the_backend_detail(monkeypatch, tmp_path: Path
     assert "HTTP 400" not in result.output
     # The GPU-type capacity lookup would misattribute a rejected pin.
     assert lookups == []
+
+
+# --- explicit on-demand placement (ENG-8952) ---------------------------------
+
+
+def test_train_on_demand_flag_and_toml_key_send_placement(monkeypatch, tmp_path: Path) -> None:
+    captured = _capture_fft_dispatch(monkeypatch)
+    toml_on = "on_demand = true\n"
+
+    assert _pin_dispatch(tmp_path, "--on-demand", "-o", "json").exit_code == 0
+    assert _pin_dispatch(tmp_path, "-o", "json", toml_extra=toml_on).exit_code == 0
+    assert _pin_dispatch(tmp_path, "-o", "json").exit_code == 0
+    assert _pin_dispatch(tmp_path, "-o", "json", toml_extra="on_demand = false\n").exit_code == 0
+
+    assert [p.get("placement") for p in captured] == ["on_demand", "on_demand", None, None]
+    # Unset means the key is absent, so older backends see the same request.
+    assert all("placement" not in p for p in captured[2:])
+    assert all("on_demand" not in p["config"] for p in captured)
+
+
+def test_train_on_demand_flag_wins_over_toml(monkeypatch, tmp_path: Path) -> None:
+    captured = _capture_fft_dispatch(monkeypatch)
+
+    off = _pin_dispatch(tmp_path, "--no-on-demand", "-o", "json", toml_extra="on_demand = true\n")
+    on = _pin_dispatch(tmp_path, "--on-demand", "-o", "json", toml_extra="on_demand = false\n")
+
+    assert off.exit_code == 0, off.output
+    assert on.exit_code == 0, on.output
+    assert [p.get("placement") for p in captured] == [None, "on_demand"]
+
+
+@pytest.mark.parametrize("value", ['"yes"', "1"], ids=["string", "int"])
+def test_train_non_bool_on_demand_in_toml_fails_before_dispatch(
+    monkeypatch, tmp_path: Path, value
+) -> None:
+    captured = _capture_fft_dispatch(monkeypatch)
+
+    result = _pin_dispatch(tmp_path, toml_extra=f"on_demand = {value}\n")
+
+    assert result.exit_code == 1, result.output
+    assert "on_demand in" in result.output
+    assert "must be true or false" in result.output
+    assert captured == []
+
+
+@pytest.mark.parametrize(
+    ("args", "toml_extra", "message"),
+    [
+        (
+            ["--on-demand", "--image-tag", "v1"],
+            "",
+            "--on-demand can't be combined with --image-tag",
+        ),
+        (["--on-demand"], 'image_tag = "v1"\n', "--on-demand can't be combined with image_tag in"),
+        (["--image-tag", "v1"], "on_demand = true\n", "can't be combined with --image-tag"),
+        (["--on-demand", "--ref", "my-branch"], "", "--on-demand can't be combined with --ref"),
+        (["--on-demand"], 'source_ref = "b"\n', "--on-demand can't be combined with source_ref in"),
+        (["--on-demand", "--pr", "42"], "", "--on-demand can't be combined with --pr"),
+        (["--pr", "42"], "on_demand = true\n", "can't be combined with --pr"),
+    ],
+    ids=["image-flag", "image-toml", "toml-on-demand", "ref", "ref-toml", "pr", "pr-toml-on"],
+)
+def test_train_on_demand_rejects_image_and_source_pins(
+    monkeypatch, tmp_path: Path, args, toml_extra, message
+) -> None:
+    captured = _capture_fft_dispatch(monkeypatch)
+
+    def never(pr_number):
+        raise AssertionError("the PR must not be resolved for a conflicting dispatch")
+
+    monkeypatch.setattr("prime_cli.commands.rl.resolve_pull_request_head", never)
+
+    result = _pin_dispatch(tmp_path, *args, toml_extra=toml_extra)
+
+    assert result.exit_code == 1, result.output
+    plain = " ".join(result.output.split())
+    assert message in plain
+    assert "on-demand capacity only runs the default prime-rl image" in plain
+    assert captured == []
+
+
+def test_train_on_demand_with_cluster_id_is_left_to_the_backend(
+    monkeypatch, tmp_path: Path
+) -> None:
+    captured = _capture_fft_dispatch(monkeypatch)
+
+    result = _pin_dispatch(tmp_path, "--on-demand", "--cluster-id", "od-1", "-o", "json")
+
+    assert result.exit_code == 0, result.output
+    assert (captured[0]["placement"], captured[0]["clusterId"]) == ("on_demand", "od-1")
+
+
+def test_train_on_demand_prints_billing_notice_and_rate(monkeypatch, tmp_path: Path) -> None:
+    _mock_run_post(monkeypatch, _BILLED_RESPONSE)
+
+    result = _pin_dispatch(tmp_path, "--on-demand")
+
+    assert result.exit_code == 0, result.output
+    plain = " ".join(result.output.split())
+    assert "billed per GPU-hour even if your team has reserved capacity" in plain
+    assert "$1.50/GPU-hr" in plain
+    assert "not honored" not in plain
+
+
+def test_train_on_demand_json_keeps_stdout_clean(monkeypatch, tmp_path: Path) -> None:
+    _mock_run_post(monkeypatch, _BILLED_RESPONSE)
+
+    result = _pin_dispatch(tmp_path, "--on-demand", "-o", "json")
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["run"]["onDemand"] is True
+    assert "billed per GPU-hour" in " ".join(result.stderr.split())
+    assert "not honored" not in result.stderr
+
+
+@pytest.mark.parametrize("output", ["table", "json"])
+def test_train_on_demand_unhonored_by_an_older_backend_warns(
+    monkeypatch, tmp_path: Path, output
+) -> None:
+    # An older backend drops `placement` and lands the run on reserved capacity.
+    _mock_run_post(monkeypatch, {"runId": "r1", "tokenValue": "t"})
+
+    result = _pin_dispatch(tmp_path, "--on-demand", "-o", output)
+
+    assert result.exit_code == 0, result.output
+    warning = " ".join(result.stderr.split())
+    assert (
+        "Warning: on-demand placement was not honored: run r1 was placed on reserved capacity"
+        in warning
+    )
+    assert "prime train stop r1" in warning
+    if output == "json":
+        assert json.loads(result.stdout) == {"run": {"runId": "r1"}}
+    else:
+        assert "not honored" not in result.stdout
+
+
+def test_train_on_demand_rejected_by_an_older_backend_shows_the_error(
+    monkeypatch, tmp_path: Path
+) -> None:
+    detail = "placement: Extra inputs are not permitted"
+    _fail_create_run(monkeypatch, APIError(f"HTTP 422: {detail}"))
+
+    result = _pin_dispatch(tmp_path, "--on-demand")
+
+    assert result.exit_code == 1, result.output
+    assert detail in result.output
+    assert "not honored" not in result.output
+
+
+def _mock_resume_post(monkeypatch, response: dict[str, Any]) -> list[tuple[str, Any]]:
+    calls: list[tuple[str, Any]] = []
+
+    def mock_request(self, method, endpoint, params=None, json=None, timeout=None):
+        calls.append((endpoint, json))
+        return response
+
+    monkeypatch.setattr("prime_cli.core.client.APIClient.request", mock_request)
+    return calls
+
+
+def _resume(*args: str):
+    return runner.invoke(
+        app,
+        ["train", "resume", "run-1", "-y", *args],
+        env={**TEST_ENV, "PRIME_API_KEY": "test-key", "COLUMNS": "200"},
+    )
+
+
+def test_train_resume_on_demand_sends_placement(monkeypatch) -> None:
+    calls = _mock_resume_post(monkeypatch, _BILLED_RESPONSE)
+
+    on = _resume("--on-demand")
+    inherited = _resume()
+
+    assert on.exit_code == 0, on.output
+    assert inherited.exit_code == 0, inherited.output
+    assert calls == [
+        ("/training/runs/run-1/resume", {"placement": "on_demand"}),
+        ("/training/runs/run-1/resume", {}),
+    ]
+    assert "billed per GPU-hour" in " ".join(on.output.split())
+    assert "billed per GPU-hour even if" not in " ".join(inherited.output.split())
+
+
+def test_train_resume_on_demand_rejects_image_tag(monkeypatch) -> None:
+    calls = _mock_resume_post(monkeypatch, _BILLED_RESPONSE)
+
+    result = _resume("--on-demand", "--image-tag", "v1")
+
+    assert result.exit_code == 1, result.output
+    assert "--on-demand can't be combined with --image-tag" in " ".join(result.output.split())
+    assert calls == []
+
+
+def test_train_resume_on_demand_unhonored_warns(monkeypatch) -> None:
+    _mock_resume_post(monkeypatch, {"runId": "run-2", "tokenValue": "t"})
+
+    result = _resume("--on-demand", "-o", "json")
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"run": {"runId": "run-2"}}
+    assert "prime train stop run-2" in " ".join(result.stderr.split())
+
+
+def test_train_validate_rejects_non_bool_on_demand(tmp_path: Path) -> None:
+    cfg = tmp_path / "rl.toml"
+    cfg.write_text('on_demand = "true"\n' + _FFT_BODY)
+
+    result = runner.invoke(app, ["train", "validate", str(cfg)], env=TEST_ENV)
+
+    assert result.exit_code == 1, result.output
+    assert "must be true or false" in result.output

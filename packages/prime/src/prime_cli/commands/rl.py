@@ -81,14 +81,16 @@ RL_DISPATCH_JSON_HELP = json_output_help(
 RL_MODELS_JSON_HELP = json_output_help(
     ".available_fft_models[] = {name, clusters[{cluster_id, cluster_name, gpu_type?}]}",
     ".on_demand[]? = {gpu_type, price_per_gpu_hour, available_now, discount_label?, is_beta, "
-    "at_capacity}",
+    "at_capacity, owned_type?}",
     # available_now = the backend reports some free pool headroom for the
     # GPU type; a run can still queue on GPU count/topology. at_capacity =
     # priced but no inventory at all; listed after the sellable types.
     ".on_demand_beta_access? = true | false — known on-demand beta enrollment; "
     "false means 'not enrolled', absent means the backend did not report it",
-    ".clusters[]? = {cluster_id, cluster_name, gpu_type?, on_demand} — clusters "
+    ".clusters[]? = {cluster_id, cluster_name, gpu_type?, on_demand, owned_type?} — clusters "
     "`--cluster-id` accepts; absent when the backend predates cluster pinning",
+    ".on_demand[].owned_type?, .clusters[].owned_type? = true — a GPU type you also "
+    "reserve, used only with `--on-demand`; absent otherwise",
 )
 
 
@@ -637,6 +639,7 @@ _CLI_ONLY_KEYS = frozenset(
         "image_tag",
         "gpu_type",
         "cluster_id",
+        "on_demand",
         "volume",
         "volume_size",
         "source_ref",
@@ -690,6 +693,34 @@ def _selected_cluster_id(
     return cluster_id or config_cluster_id
 
 
+def _selected_on_demand(
+    on_demand: Optional[bool], raw_cfg: Dict[str, Any], config_path: Any
+) -> tuple[bool, str]:
+    """`--on-demand/--no-on-demand` over top-level `on_demand`, and the label
+    of the source that decided it, for error messages."""
+    config_on_demand = raw_cfg.get("on_demand")
+    if config_on_demand is not None and not isinstance(config_on_demand, bool):
+        raise ValueError(
+            f"on_demand in {config_path} must be true or false, "
+            f"got {type(config_on_demand).__name__}."
+        )
+    if on_demand is not None:
+        return on_demand, "--on-demand"
+    return bool(config_on_demand), f"on_demand in {config_path}"
+
+
+def _on_demand_conflict(on_demand_label: str, pins: List[tuple[str, Any]]) -> Optional[str]:
+    """The on-demand pool only runs the default prime-rl image, so any image
+    or source pin is refused locally rather than by the backend."""
+    for label, value in pins:
+        if value:
+            return (
+                f"{on_demand_label} can't be combined with {label}: on-demand "
+                "capacity only runs the default prime-rl image."
+            )
+    return None
+
+
 def _selected_source_ref(ref: Optional[str], config_ref: Any, config_path: Any) -> Optional[str]:
     if config_ref is not None and not isinstance(config_ref, str):
         raise ValueError(
@@ -733,6 +764,7 @@ def _dispatch_dedicated_run(
     image_tag: Optional[str] = None,
     gpu_type: Optional[str] = None,
     cluster_id: Optional[str] = None,
+    on_demand: Optional[bool] = None,
     volume: Optional[str] = None,
     volume_size: Optional[str] = None,
     mode: Optional[str] = None,
@@ -745,7 +777,9 @@ def _dispatch_dedicated_run(
     (mode=None/"rl") and SFT mega-TOMLs (mode="sft" — same endpoint).
 
     The backend picks the cluster unless `cluster_id` pins one; the
-    backend validates the pin against the caller's pin-able clusters."""
+    backend validates the pin against the caller's pin-able clusters.
+    `on_demand` asks for billed on-demand capacity even when the team
+    reserves the GPU type; unset, the backend derives the placement."""
     from ..utils.training_compiler import (
         CompilationError,
         SchemaEnvironmentUnavailable,
@@ -788,6 +822,9 @@ def _dispatch_dedicated_run(
         resolved_cluster_id = _selected_cluster_id(
             cluster_id, _config_string(raw_cfg, "cluster_id", config_label), config_label
         )
+        # `--on-demand/--no-on-demand` or top-level `on_demand = true`,
+        # CLI flag wins.
+        resolved_on_demand, on_demand_label = _selected_on_demand(on_demand, raw_cfg, config_label)
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
         raise typer.Exit(1) from exc
@@ -825,6 +862,21 @@ def _dispatch_dedicated_run(
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(1) from exc
+    if resolved_on_demand:
+        conflict = _on_demand_conflict(
+            on_demand_label,
+            [
+                (
+                    "--image-tag" if image_tag else f"image_tag in {config_label}",
+                    resolved_image_tag,
+                ),
+                ("--ref" if source_ref else f"source_ref in {config_label}", resolved_source_ref),
+                ("--pr", source_pr),
+            ],
+        )
+        if conflict:
+            console.print(f"[red]Error:[/red] {rich_escape(conflict)}")
+            raise typer.Exit(1)
     if source_pr is not None:
         # Resolved here, after the local checks above, so a run that would
         # fail on a bad secret, image tag or volume never pays the GitHub
@@ -845,6 +897,7 @@ def _dispatch_dedicated_run(
         hf_token=secrets.get("HF_TOKEN"),
         gpu_type=resolved_gpu_type,
         cluster_id=resolved_cluster_id,
+        on_demand=resolved_on_demand,
         volume=resolved_volume,
         mode=mode,
         source_ref=resolved_source_ref,
@@ -929,6 +982,8 @@ def _dispatch_dedicated_run(
             f"[cyan]Pinned to cluster[/cyan] [bold]{rich_escape(resolved_cluster_id)}[/bold]\n",
             highlight=False,
         )
+    if resolved_on_demand:
+        _print_on_demand_notice(get_console(stderr=True) if output == "json" else console)
 
     # `--output json` is a formatting switch: still dispatch the run,
     # then print the result as JSON ("create then format"), which
@@ -979,6 +1034,34 @@ def _dispatch_dedicated_run(
         output=output,
         source_ref=resolved_source_ref,
         requested_cluster_id=resolved_cluster_id,
+        requested_on_demand=resolved_on_demand,
+    )
+
+
+def _print_on_demand_notice(out: Any) -> None:
+    """Shown before the launch confirmation: the rate itself is only known
+    once the backend places the run, and is printed with the result."""
+    out.print(
+        "[yellow]On-demand[/yellow] placement requested: the run is billed per "
+        "GPU-hour even if your team has reserved capacity of this GPU type. "
+        "Rates: `prime train models`.\n",
+        highlight=False,
+    )
+
+
+def _warn_unhonored_on_demand(result: HostedTrainingRunResponse, requested_on_demand: bool) -> None:
+    """Older backends drop an unknown `placement` and derive it as usual,
+    so a team with reserved capacity of the GPU type lands there. Always
+    on stderr so it is seen in both output modes; the run exists, so like
+    an unhonored pin this warns rather than failing."""
+    if not requested_on_demand or result.on_demand:
+        return
+    get_console(stderr=True).print(
+        f"[bold yellow]Warning:[/bold yellow] on-demand placement was not honored: "
+        f"run {result.run_id} was placed on reserved capacity, likely because this "
+        "backend does not support on-demand placement yet. If that is not what "
+        f"you want, stop it with `prime train stop {result.run_id}`.",
+        highlight=False,
     )
 
 
@@ -1011,9 +1094,11 @@ def _report_dispatch(
     output: str,
     source_ref: Optional[str] = None,
     requested_cluster_id: Optional[str] = None,
+    requested_on_demand: bool = False,
 ) -> None:
     if output == "json":
         _warn_unhonored_pin(result, requested_cluster_id, get_console(stderr=True))
+        _warn_unhonored_on_demand(result, requested_on_demand)
         # Don't expose token_value in JSON output either — the chart
         # binds it via secretKeyRef and printing it leaks credentials
         # into automation logs.
@@ -1041,6 +1126,7 @@ def _report_dispatch(
     if result.cluster_id:
         console.print(f"Cluster: {rich_escape(result.cluster_id)}", highlight=False)
     _warn_unhonored_pin(result, requested_cluster_id, console)
+    _warn_unhonored_on_demand(result, requested_on_demand)
 
     # Placement is derived server-side, so state what it resolved to and
     # what it costs. Without this the first time anyone sees the rate is
@@ -1362,6 +1448,7 @@ def validate_training_config(
         config_image_tag = _config_string(raw, "image_tag", config_label)
         _config_string(raw, "gpu_type", config_label)
         _selected_cluster_id(None, _config_string(raw, "cluster_id", config_label), config_label)
+        _selected_on_demand(None, raw, config_label)
         config_volume = _config_string(raw, "volume", config_label)
         config_volume_size = _config_string(raw, "volume_size", config_label)
         selected_image = image_tag or config_image_tag
@@ -1474,6 +1561,18 @@ def create_run(
             "backend's own placement."
         ),
     ),
+    on_demand: Optional[bool] = typer.Option(
+        None,
+        "--on-demand/--no-on-demand",
+        help=(
+            "Run on billed on-demand capacity (per GPU-hour, rates: `prime "
+            "train models`) even if your team has reserved capacity of the "
+            "GPU type. Runs the default prime-rl image, so it can't be "
+            "combined with --image-tag. Falls back to a "
+            "top-level `on_demand = true` in the TOML if unset, then to the "
+            "backend's own placement."
+        ),
+    ),
     volume: Optional[str] = typer.Option(
         None,
         "--volume",
@@ -1556,6 +1655,14 @@ def create_run(
     if ref is not None and pr is not None:
         console.print("[red]Error:[/red] --ref and --pr are mutually exclusive.")
         raise typer.Exit(1)
+    # Flag-only conflicts fail before a recipe is fetched; TOML-set ones are
+    # caught once the config is loaded.
+    conflict = on_demand and _on_demand_conflict(
+        "--on-demand", [("--image-tag", image_tag), ("--ref", ref), ("--pr", pr)]
+    )
+    if conflict:
+        console.print(f"[red]Error:[/red] {rich_escape(conflict)}")
+        raise typer.Exit(1)
     if resume_from is not None and not resume_from.strip():
         console.print("[red]Error:[/red] --resume-from needs the ID of a PAUSED run.")
         raise typer.Exit(1)
@@ -1601,6 +1708,7 @@ def create_run(
         image_tag=image_tag,
         gpu_type=gpu_type,
         cluster_id=cluster_id,
+        on_demand=on_demand,
         volume=volume,
         volume_size=volume_size,
         mode=mode,
@@ -1676,16 +1784,20 @@ def list_models(
 
     Shows the models pre-cached on dedicated dispatch clusters, plus
     purchasable on-demand capacity and the clusters `--cluster-id` can pin
-    a run to, when the backend reports them. The on-demand beta-enrollment
-    flag is tri-state: explicit false/true are reported as backend data;
-    unknown (field absent) is treated as no signal, never as a denial.
+    a run to, when the backend reports them. On-demand rates and clusters
+    of GPU types the team also reserves are marked: they need `--on-demand`.
+    The on-demand beta-enrollment flag is tri-state: explicit false/true are
+    reported as backend data; unknown (field absent) is treated as no
+    signal, never as a denial.
     """
     validate_output_format(output, console)
 
     try:
         config = Config()
         training_client = HostedTrainingClient(APIClient())
-        response = training_client.get_available_fft(team_id=config.team_id)
+        response = training_client.get_available_fft(
+            team_id=config.team_id, include_owned_types=True
+        )
     except APIError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
@@ -1700,13 +1812,13 @@ def list_models(
         # on `.available_fft_models[]` being present.
         payload: dict[str, Any] = {"available_fft_models": [m.model_dump() for m in fft_models]}
         if on_demand:
-            payload["on_demand"] = [o.model_dump() for o in on_demand]
+            payload["on_demand"] = [_dump_owned_type(o) for o in on_demand]
         if on_demand_beta_access is not None:
             # `is not None` so an explicit false survives (a denial is
             # data); unknown — older backend — is omitted.
             payload["on_demand_beta_access"] = on_demand_beta_access
         if clusters is not None:
-            payload["clusters"] = [c.model_dump() for c in clusters]
+            payload["clusters"] = [_dump_owned_type(c) for c in clusters]
         output_data_as_json(payload, console)
         return
 
@@ -1724,6 +1836,21 @@ def list_models(
         console.print()
         _render_clusters_table(clusters)
 
+    if any(entry.owned_type for entry in [*on_demand, *(clusters or [])]):
+        console.print(_OWNED_TYPE_NOTE)
+
+
+def _dump_owned_type(entry: Any) -> dict[str, Any]:
+    """`owned_type` only when set, so output from backends that never send
+    it stays as it was."""
+    return entry.model_dump(exclude=None if entry.owned_type else {"owned_type"})
+
+
+_OWNED_TYPE_NOTE = (
+    "[dim]Rows marked (--on-demand) are GPU types your team also reserves; a run "
+    "uses them only with `prime train <config> --on-demand`.[/dim]"
+)
+
 
 def _render_clusters_table(clusters: list) -> None:
     """Render the clusters `--cluster-id` accepts, reserved ones first."""
@@ -1738,11 +1865,17 @@ def _render_clusters_table(clusters: list) -> None:
             rich_escape(cluster.cluster_id),
             rich_escape(cluster.cluster_name),
             rich_escape(cluster.gpu_type or "-"),
-            "On-demand" if cluster.on_demand else "Reserved",
+            _cluster_capacity_label(cluster),
         )
 
     console.print(table)
     console.print("[dim]Pin a run to one with `prime train <config> --cluster-id <id>`.[/dim]")
+
+
+def _cluster_capacity_label(cluster: Any) -> str:
+    if not cluster.on_demand:
+        return "Reserved"
+    return "On-demand (--on-demand)" if cluster.owned_type else "On-demand"
 
 
 def _render_discovery_empty_state(on_demand_beta_access: bool | None) -> None:
@@ -1828,6 +1961,8 @@ def _render_on_demand_table(on_demand: list) -> None:
             capacity = "[green]Available[/green]"
         else:
             capacity = "[yellow]Busy[/yellow]"
+        if entry.owned_type:
+            capacity += " (--on-demand)"
         table.add_row(entry.gpu_type, f"${entry.price_per_gpu_hour:.2f}", capacity)
         if entry.discount_label:
             promos.append(entry.discount_label)
@@ -2342,6 +2477,13 @@ def resume_run(
         help="prime-rl image tag to resume with. Defaults to the paused run's. Only "
         "for runs on your team's own dedicated cluster.",
     ),
+    on_demand: bool = typer.Option(
+        False,
+        "--on-demand",
+        help="Resume on billed on-demand capacity even if your team has reserved "
+        "capacity of the GPU type. Unset, a run paused on on-demand capacity "
+        "resumes there. Can't be combined with --image-tag.",
+    ),
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
@@ -2356,18 +2498,25 @@ def resume_run(
         prime train resume <run_id> -e WANDB_API_KEY
     """
     validate_output_format(output, console)
+    conflict = on_demand and _on_demand_conflict("--on-demand", [("--image-tag", image_tag)])
+    if conflict:
+        console.print(f"[red]Error:[/red] {rich_escape(conflict)}")
+        raise typer.Exit(1)
     secrets = _collect_secrets(env, env_file or [])
     payload = {
         key: value
         for key, value in {
             "gpuType": gpu_type,
             "imageTag": image_tag,
+            "placement": "on_demand" if on_demand else None,
             "wandbApiKey": secrets.get("WANDB_API_KEY"),
             "hfToken": secrets.get("HF_TOKEN"),
         }.items()
         if value is not None
     }
 
+    if on_demand:
+        _print_on_demand_notice(get_console(stderr=True) if output == "json" else console)
     if not confirm_or_skip(f"Resume run {run_id} as a new Hosted Training run?", yes, default=True):
         console.print("\nRun cancelled")
         raise typer.Exit(0)
@@ -2385,7 +2534,7 @@ def resume_run(
         _report_dispatch_error(e, client, gpu_type, Config().team_id)
         raise typer.Exit(1)
 
-    _report_dispatch(result, output=output)
+    _report_dispatch(result, output=output, requested_on_demand=on_demand)
 
 
 @app.command("delete", rich_help_panel="Commands")

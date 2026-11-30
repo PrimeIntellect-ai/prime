@@ -6,7 +6,7 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Union
 import httpx
 
 from . import downloads, uploads
-from .exceptions import ConflictError, NotFoundError
+from .exceptions import ConflictError, NotFoundError, PrimeHubError
 from .http import HubHTTP, segment, task_path
 from .models import (
     ArchiveLink,
@@ -164,6 +164,12 @@ class Tasks(_Resource):
     def archive_link(self, task: Union[str, Ref]) -> ArchiveLink:
         """A link to the `tar.gz`, for a caller that downloads it its own way."""
         return downloads.archive_link(self._http, _ref(task))
+
+    def archive_links(
+        self, tasks: Iterable[Union[str, Ref]]
+    ) -> List[Union[ArchiveLink, PrimeHubError]]:
+        """The same for many tasks, in order. One that can't be had is its error."""
+        return downloads.archive_links(self._http, [_ref(task) for task in tasks])
 
     def update(
         self,

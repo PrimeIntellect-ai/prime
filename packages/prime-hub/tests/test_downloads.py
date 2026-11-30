@@ -126,7 +126,7 @@ def test_folders_keep_their_names_when_a_lookup_fails(client, hub, stored, make_
     broken = [True]
 
     def intercept(request):
-        if broken[0] and request.url.path.endswith("/task-archives/alice/org/t0"):
+        if broken[0] and request.url.path.endswith("/task-archives/alice"):
             return httpx.Response(500, json={"error": {"code": "internal_error", "message": "x"}})
 
     hub.intercept = intercept
@@ -170,6 +170,42 @@ def test_progress_reaches_the_end_whatever_fails(client, hub, stored, tmp_path, 
     hub.intercept = intercept
     client.tasksets.download("research", "set", tmp_path / "out", progress=tell)
     assert seen[-1] == (3, 3)
+
+
+def test_a_selection_is_looked_up_many_at_once(client, hub, make_task, tmp_path, monkeypatch):
+    monkeypatch.setattr("prime_hub.downloads._LINKS_PER_LOOK_UP", 5)
+    folders = [make_task(f"src/t{i:02}") for i in range(12)]
+    client.tasks.upload(folders, owner="research")
+    client.tasks.upload(folders[:2], owner="alice")
+    wanted = [f"research/t{i:02}" for i in range(12)] + ["alice/t00", "alice/t01@1"]
+    report = client.tasks.download_many(wanted, tmp_path / "out")
+    assert {item.status for item in report.items} == {"downloaded"}
+    assert [f"{item.owner}/{item.name}" for item in report.items] == [
+        ref.partition("@")[0] for ref in wanted
+    ]
+    assert hub.calls("POST", "/task-archives/") == 4
+
+
+def test_links_to_many_tasks(client, hub, stored):
+    hub.intercept = lambda request: (
+        httpx.Response(500, json={"error": {"code": "internal_error", "message": "x"}})
+        if request.url.path.endswith("/task-archives/broken")
+        else None
+    )
+    good, missing, no_version, failed = client.tasks.archive_links(
+        ["research/org/t1", "research/nope", "research/org/t1@9", "broken/t"]
+    )
+    assert (good.version.name, good.version.version) == ("org/t1", 1)
+    assert isinstance(missing, NotFoundError) and missing.code == "task_not_found"
+    assert no_version.code == "task_version_not_found"
+    assert failed.code == "internal_error"
+    assert client.tasks.archive_links([]) == []
+
+
+def test_an_answer_for_another_number_of_tasks(client, hub, stored):
+    hub.intercept = lambda request: httpx.Response(200, json={"results": [], "expires_at": "x"})
+    (failed,) = client.tasks.archive_links(["research/org/t1"])
+    assert "another number" in str(failed)
 
 
 def test_an_empty_selection(client, hub, tmp_path):

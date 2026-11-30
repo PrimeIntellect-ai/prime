@@ -61,6 +61,7 @@ class AsyncTasks(_AsyncResource[Tasks]):
     download_version = _awaitable(Tasks.download_version)
     download_many = _awaitable(Tasks.download_many)
     archive_link = _awaitable(Tasks.archive_link)
+    archive_links = _awaitable(Tasks.archive_links)
     update = _awaitable(Tasks.update)
     archive = _awaitable(Tasks.archive)
     restore = _awaitable(Tasks.restore)

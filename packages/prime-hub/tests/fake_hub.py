@@ -97,6 +97,8 @@ class FakeHub:
             return self._labels(rest[0], body)
         if head == "tasks":
             return self._task(method, "/".join(rest), params, body)
+        if head == "task-archives" and method == "POST":
+            return self._archives(rest[0], body)
         if head == "task-archives":
             return self._archive_by_name("/".join(rest), params)
         if head == "task-versions":
@@ -293,6 +295,16 @@ class FakeHub:
         if number > len(task["versions"]):
             return error(404, "task_version_not_found")
         return self._link(task["versions"][number - 1])
+
+    def _archives(self, owner: str, body: Dict[str, Any]) -> httpx.Response:
+        assert 1 <= len(body["tasks"]) <= 1000
+        results = []
+        for asked in body["tasks"]:
+            params = {"version": asked["version"]} if "version" in asked else {}
+            answer = self._archive_by_name(f"{owner}/{asked['name']}", params).json()
+            answer.pop("expires_at", None)
+            results.append({"version": None, "url": None, "error": None, **answer})
+        return httpx.Response(200, json={"results": results, "expires_at": NOW})
 
     def _archive_by_id(self, rest: List[str]) -> httpx.Response:
         for task in self.tasks.values():

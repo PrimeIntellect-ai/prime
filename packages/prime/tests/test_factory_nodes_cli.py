@@ -589,3 +589,93 @@ def test_nodes_malformed_success_body_is_clean_error(monkeypatch: pytest.MonkeyP
     assert result.exit_code == 1, result.output
     assert "malformed response body" in output
     assert "ValueError" not in result.output
+
+
+def test_nodes_tainted_shows_validation_reason_and_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _nodes_payload(
+        nodes=[
+            _node(
+                "gpu-01",
+                state="tainted",
+                taint_reason={
+                    "taints": ["primeintellect.ai/validation=pending"],
+                    "validation": "pending",
+                    "validation_failure": None,
+                    "validation_failure_at": None,
+                },
+            ),
+            _node(
+                "gpu-02",
+                state="tainted",
+                taint_reason={
+                    "taints": ["primeintellect.ai/validation=failed"],
+                    "validation": "failed",
+                    "validation_failure": "nccl all_reduce below threshold",
+                    "validation_failure_at": "2026-11-30T09:12:00Z",
+                },
+            ),
+            _node("gpu-03", state="tainted", taint_reason={"taints": ["nvidia.com/gpu=xid"]}),
+            _node("gpu-04", state="tainted"),
+        ]
+    )
+    _install(monkeypatch, payload)
+
+    result = runner.invoke(app, ["factory", "nodes"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert "tainted (validation=pending)" in output
+    assert "tainted (validation=failed)" in output
+    assert "tainted (nvidia.com/gpu=xid)" in output
+    assert (
+        "gpu-02: validation failed — nccl all_reduce below threshold (2026-11-30T09:12:00Z)"
+        in output
+    )
+    assert "gpu-01: validation" not in output
+
+    result = runner.invoke(app, ["factory", "nodes", "--json"], env=TEST_ENV)
+    nodes = json.loads(result.output)["clusters"][0]["nodes"]
+    assert nodes[1]["taint_reason"]["validation_failure"] == "nccl all_reduce below threshold"
+
+
+def test_nodes_no_partition_state_and_partitions_column(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _nodes_payload(
+        nodes=[
+            _node("gpu-01", partitions=["batch", "debug"], slurm_bucket="allocated"),
+            _node("gpu-02", state="no_partition", gpus_used=0, partitions=[]),
+            _node("gpu-03", assigned_to=None, gpus_used=0),
+        ]
+    )
+    _install(monkeypatch, payload)
+
+    result = runner.invoke(app, ["factory", "nodes"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert "PARTITIONS" in output
+    assert "batch, debug" in output
+    row = next(line for line in output.splitlines() if "gpu-02" in line)
+    assert "no partition" in row and "none" in row
+    assert "in Slurm but in no partition" in output
+
+    result = runner.invoke(
+        app, ["factory", "nodes", "--state", "no_partition", "--json"], env=TEST_ENV
+    )
+    nodes = json.loads(result.output)["clusters"][0]["nodes"]
+    assert [n["name"] for n in nodes] == ["gpu-02"]
+    assert nodes[0]["partitions"] == []
+
+
+def test_nodes_old_server_has_no_partitions_column(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _nodes_payload(nodes=[_node("gpu-01", state="tainted")]))
+
+    result = runner.invoke(app, ["factory", "nodes"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert "PARTITIONS" not in output
+    assert "tainted (" not in output

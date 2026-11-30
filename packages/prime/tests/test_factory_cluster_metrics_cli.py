@@ -1020,3 +1020,97 @@ def test_help_marks_unpopulated_keys() -> None:
     output = " ".join(strip_ansi(result.output).split())
     assert "Not yet populated by every server (null until then): gpu_memory_total_bytes" in output
     assert "gpu_nvlink_bytes_per_second" in output and ".coverage = {<metric>" in output
+
+
+def _xid(gpu: int, code: int, meaning: Optional[str], minutes_ago: int, active: bool):
+    from datetime import datetime, timedelta, timezone
+
+    seen = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    stamp = seen.isoformat().replace("+00:00", "Z")
+    return {
+        "gpu": gpu,
+        "code": code,
+        "meaning": meaning,
+        "first_seen": stamp,
+        "last_seen": stamp,
+        "active": active,
+    }
+
+
+def _xid_payload() -> Dict[str, Any]:
+    broken = _node("gpu-01")
+    broken["health"] = "gpu_error"
+    broken["xid_errors"] = [
+        _xid(5, 79, "GPU fell off the bus", 5, True),
+        _xid(2, 13, None, 120, False),
+    ]
+    healthy = _node("gpu-02")
+    healthy["health"] = "ok"
+    healthy["xid_errors"] = []
+    for node, sm in ((broken, 1410.0), (healthy, 1980.0)):
+        node["current"]["gpu_sm_clock_mhz"] = sm
+        node["current"]["gpu_nvlink_bytes_per_second"] = 120 * GIB
+        node["coverage"] = {"gpu_nvlink_bytes_per_second": {"reporting": 7, "total": 8}}
+    return _payload(nodes=[broken, healthy])
+
+
+def test_gpu_error_node_never_reads_ready_and_lists_xids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, _xid_payload())
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    rows: Dict[str, str] = {}
+    for line in output.splitlines():
+        if line.startswith("gpu-0"):
+            rows.setdefault(line.split()[0], line)
+    assert "GPU error" in rows["gpu-01"] and "ready" not in rows["gpu-01"]
+    assert "2 (1 active)" in rows["gpu-01"]
+    assert "ready" in rows["gpu-02"] and "GPU error" not in rows["gpu-02"]
+    for header in ("XIDS", "MEANING", "LAST SEEN"):
+        assert header in output
+    details = [line for line in output.splitlines() if line.startswith("gpu-01") and "ago" in line]
+    assert len(details) == 2
+    assert "79" in details[0] and "GPU fell off the bus" in details[0]
+    assert "5m ago" in details[0] and "active" in details[0]
+    assert "13" in details[1] and "2h ago" in details[1] and "recent" in details[1]
+
+
+def test_cluster_view_shows_sm_clock_and_nvlink(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _xid_payload())
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    assert "SM CLOCK" in output and "NVLINK" in output
+    assert "1410 MHz" in output and "1980 MHz" in output
+    assert "120 GiB/s (7/8)" in output
+
+
+def test_node_view_shows_health_and_xid_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _xid_payload()
+    payload["nodes"] = payload["nodes"][:1]
+    _install(monkeypatch, payload)
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+
+    assert result.exit_code == 0, result.output
+    assert "GPU error" in output and "2 (1 active)" in output
+    assert "SM CLOCK" in output and "1410 MHz" in output
+    assert "GPU fell off the bus" in output and "LAST SEEN" in output
+
+
+def test_xids_pass_through_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _xid_payload()
+    _install(monkeypatch, payload)
+
+    result = runner.invoke(
+        app, ["factory", "metrics", "pc_123", "--json", "--current-only"], env=TEST_ENV
+    )
+
+    assert result.exit_code == 0, result.output
+    nodes = json.loads(result.stdout)["nodes"]
+    assert nodes[0]["health"] == "gpu_error"
+    assert nodes[0]["xid_errors"] == payload["nodes"][0]["xid_errors"]

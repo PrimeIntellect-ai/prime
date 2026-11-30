@@ -282,6 +282,9 @@ def test_members(hub):
     run("remove", "my-set", ok=False)
     assert "not versions" in run("add", "my-set", "t00@1", ok=False).output
     run("add", "my-set", "nope", ok=False)
+    run("push", "all/t00", "--owner", "alice", "--name", "other")
+    run("add", "my-set", "alice/other", "nope", ok=False)
+    assert data("show", "my-set")["taskset"]["member_count"] == 1
     run("add", "new-set", "t00", "nope", ok=False)
     run("add", "new-set", "-", input="t00 nope", ok=False)
     assert list(hub.tasksets) == ["research/my-set"]

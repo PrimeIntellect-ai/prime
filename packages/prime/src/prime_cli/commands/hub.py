@@ -630,14 +630,12 @@ def add(
         _require_no_versions(tasks)
         if not members:
             raise TaskFolderError("There are no tasks to add")
-        try:
-            client.tasksets.get(ref.owner, ref.name)
-        except NotFoundError:
-            # A taskset can't be deleted, so a mistyped task shouldn't leave one behind.
-            for link in client.tasks.archive_links(members):
-                if isinstance(link, PrimeHubError):
-                    raise link from None
-            client.tasksets.get_or_create(ref.owner, ref.name)
+        # All of them before anything changes: a taskset can't be deleted, and a long list
+        # is added in several requests.
+        for link in client.tasks.archive_links(members):
+            if isinstance(link, PrimeHubError):
+                raise link from None
+        client.tasksets.get_or_create(ref.owner, ref.name)
         result = client.tasksets.add(ref.owner, ref.name, members)
     if output == "json":
         output_data_as_json(result.model_dump(mode="json"), console)

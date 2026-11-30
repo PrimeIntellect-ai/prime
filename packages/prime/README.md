@@ -161,6 +161,43 @@ prime env push my-environment
 
 Environments provide pre-configured setups for machine learning, data science, and development workflows, tested and verified by the Prime Intellect community.
 
+### Tasks and Tasksets
+
+Store Harbor-format tasks on the Hub, each with its own versions, and group them into
+tasksets with sealed releases. They are private to you or your team.
+
+```bash
+# Create a starter task, and upload it
+prime hub init ./hello
+prime hub push ./hello
+
+# Upload every task under a folder, into a taskset
+prime hub push ./tasks --taskset my-set --label swe
+
+# Find and look at them. NAME is yours; OWNER/NAME is anyone's you can read
+prime hub list --kind task
+prime hub list --kind taskset
+prime hub show my-set
+
+# Pin the latest version of every task, and download exactly that anywhere
+prime hub release my-set
+prime hub pull my-set@1 ./my-set
+
+# Download one task, or a selection
+prime hub pull my-team/hello ./hello-copy
+prime hub list --kind task --label swe --ids | prime hub pull - ./selection
+
+# Change a taskset's list, a name, a description or labels
+prime hub add my-set my-team/hello
+prime hub remove my-set my-team/hello
+prime hub edit my-team/hello --name greetings/hello --description "Says hello"
+prime hub list --kind task --ids | prime hub edit - --label reviewed
+
+# Hide, and bring back
+prime hub archive my-set
+prime hub restore my-set
+```
+
 ### GPU Pod Management
 
 Deploy and manage GPU compute instances:

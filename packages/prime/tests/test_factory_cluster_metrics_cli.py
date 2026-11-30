@@ -899,6 +899,43 @@ def test_a_gap_at_the_final_step_falls_back_to_the_series(monkeypatch: pytest.Mo
     assert "·" not in _row(output, "gpu-01")
 
 
+def test_a_series_fallback_drops_the_final_steps_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`coverage` counts what reported into the final step. Once the value on
+    screen comes from an earlier one, that count describes a different
+    timestamp, so a complete older sum must not be labelled `(0/8)`."""
+    node = _todays_node("gpu-01")
+    node["current"]["gpu_power_watts"] = None
+    node["series"]["gpu_power_watts"] = _series(4880, 10)
+    node["series"]["gpu_power_watts"][-1]["value"] = None
+    node["coverage"] = {"gpu_power_watts": {"reporting": 0, "total": 8}}
+    _install(monkeypatch, _payload(nodes=[node]), _payload(nodes=[node]))
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    power = _row(output, "GPU POWER")
+    assert "·60s" in power, "the fallback still says how old the value is"
+    assert "(0/8)" not in power and "/8)" not in power
+
+
+def test_synthesized_nvlink_is_only_as_fresh_as_its_stalest_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = _todays_node("gpu-01", with_gpus=True)
+    node["current"]["gpu_nvlink_bytes_per_second"] = None
+    for gpu in node["gpus"][:2]:
+        gpu["current"]["gpu_nvlink_bytes_per_second"] = 20 * GIB
+    node["gpus"][1]["current_age_seconds"] = {"gpu_nvlink_bytes_per_second": 120}
+    _install(monkeypatch, _payload(nodes=[node]), _payload(nodes=[node]))
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    nvlink = _row(output, "NVLINK")
+    assert "(2/8)" in nvlink, "only two GPUs reported into the sum"
+    assert "·2min" in nvlink, "the sum is as old as its stalest contributor"
+
+
 def test_new_metrics_render_in_node_and_gpu_tables(monkeypatch: pytest.MonkeyPatch) -> None:
     node = _todays_node("gpu-01", with_gpus=True)
     node["current"]["gpu_nvlink_bytes_per_second"] = 180 * GIB

@@ -356,18 +356,27 @@ class _Latest:
                 if point.value is not None:
                     values[key] = point.value
                     self.ages[key] = end - point.timestamp
+                    # `coverage` counts what reported into the final step. The
+                    # value on screen now comes from an earlier one, so that
+                    # count describes a different timestamp: a complete older
+                    # sum would still be labelled `(0/8)`.
+                    self.coverage.pop(key, None)
                     break
         nvlink = "gpu_nvlink_bytes_per_second"
         if isinstance(entity, NodeMetrics) and values[nvlink] is None and entity.gpus:
+            per_gpu = [_Latest(g, step) for g in entity.gpus]
             reported = [
-                v
-                for v in (getattr(_Latest(g, step).values, nvlink) for g in entity.gpus)
-                if v is not None
+                (getattr(c.values, nvlink), c.ages.get(nvlink, 0))
+                for c in per_gpu
+                if getattr(c.values, nvlink) is not None
             ]
             if reported:
-                values[nvlink] = sum(reported)
+                values[nvlink] = sum(v for v, _ in reported)
                 total = entity.gpu_count or len(entity.gpus)
                 self.coverage[nvlink] = Coverage(reporting=len(reported), total=total)
+                # The sum is only as fresh as its stalest contributor.
+                if age := max(age for _, age in reported):
+                    self.ages[nvlink] = age
         self.values = MetricValues.model_construct(**values)
 
     def note(self, *keys: str) -> str:
@@ -432,11 +441,12 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
                 if room or gpu_mem is None
                 else _bar(gpu_mem)
             )
-            + cur.note("gpu_memory_used_bytes"),
+            + cur.note("gpu_memory_used_bytes", "gpu_memory_total_bytes"),
             _num(v.gpu_temperature_celsius, "°C") + cur.note("gpu_temperature_celsius"),
             _num(v.gpu_power_watts, " W") + cur.note("gpu_power_watts"),
             _bar(v.cpu_util_percent) + cur.note("cpu_util_percent"),
-            _bar(_pct(v.memory_used_bytes, v.memory_total_bytes)) + cur.note("memory_used_bytes"),
+            _bar(_pct(v.memory_used_bytes, v.memory_total_bytes))
+            + cur.note("memory_used_bytes", "memory_total_bytes"),
             _pair(v.network_rx_bytes_per_second, v.network_tx_bytes_per_second, "/s")
             + cur.note("network_rx_bytes_per_second", "network_tx_bytes_per_second"),
             _pair(v.ib_rx_bytes_per_second, v.ib_tx_bytes_per_second, "/s")
@@ -473,13 +483,13 @@ def _node_summary(node: NodeMetrics, step: int, trends: bool) -> Table:
         (
             "MEMORY",
             _used_of_total(cur.memory_used_bytes, cur.memory_total_bytes),
-            "memory_used_bytes",
+            ("memory_used_bytes", "memory_total_bytes"),
             False,
         ),
         (
             "GPU MEMORY",
             _used_of_total(cur.gpu_memory_used_bytes, cur.gpu_memory_total_bytes),
-            "gpu_memory_used_bytes",
+            ("gpu_memory_used_bytes", "gpu_memory_total_bytes"),
             False,
         ),
     ]
@@ -519,9 +529,12 @@ def _node_summary(node: NodeMetrics, step: int, trends: bool) -> Table:
             ("IB ERRORS", ib_errors, "ib_errors_per_second", False),
         ]
     for label, value, key, percent in rows:
-        cells = [label, value + latest.note(key) if key else value]
+        # A cell derived from more than one metric (used of total) is annotated
+        # from all of them; the first is the one the trend is drawn from.
+        keys = (key,) if isinstance(key, str) else key
+        cells = [label, value + latest.note(*keys) if keys else value]
         if show_trend:
-            cells.append(_trend(node.series, key, step, percent) if key else "")
+            cells.append(_trend(node.series, keys[0], step, percent) if keys else "")
         table.add_row(*cells)
     return table
 
@@ -555,7 +568,7 @@ def _gpus_table(node: NodeMetrics, step: int, trends: bool) -> Table:
             str(gpu.index),
             _bar(cur.gpu_util_percent) + note("gpu_util_percent"),
             _used_of_total(cur.gpu_memory_used_bytes, cur.gpu_memory_total_bytes)
-            + note("gpu_memory_used_bytes"),
+            + note("gpu_memory_used_bytes", "gpu_memory_total_bytes"),
             _num(cur.gpu_temperature_celsius, "°C") + note("gpu_temperature_celsius"),
             _num(cur.gpu_power_watts, " W") + note("gpu_power_watts"),
         ]

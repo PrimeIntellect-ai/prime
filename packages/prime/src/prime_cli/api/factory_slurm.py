@@ -133,7 +133,7 @@ class FactorySlurmClient:
             team_id: The team ID that owns the cluster
             cluster_id: The cluster/job identifier (id field from list_clusters)
             num_nodes: The desired total node count (absolute target, not delta)
-                       Must be >= 1 and <= max(64, current_size)
+                       Must be >= 1 and <= 512
             timeout: Optional request timeout in seconds
 
         Returns:

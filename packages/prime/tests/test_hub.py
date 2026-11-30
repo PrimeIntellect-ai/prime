@@ -303,6 +303,7 @@ def test_edit(hub):
     run("edit", "my-set", "--description", "a set")
     assert hub.tasksets["research/my-set"]["description"] == "a set"
     assert "can't be renamed" in run("edit", "my-set", "--name", "x", ok=False).output
+    assert "no task or taskset" in run("edit", "nope", "--name", "x", ok=False).output
     run("edit", "t01", ok=False)
     run("edit", "t01", "research/org/new", "--description", "d", ok=False)
     run("edit", "t01@1", "--label", "x", ok=False)

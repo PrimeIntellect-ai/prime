@@ -779,6 +779,7 @@ def edit(
 
             def taskset() -> dict:
                 if new_name is not None:
+                    client.tasksets.get(ref.owner, ref.name)
                     raise TaskFolderError("A taskset can't be renamed")
                 edited = client.tasksets.update(ref.owner, ref.name, **changes)
                 return {"taskset": edited.model_dump(mode="json")}

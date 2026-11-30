@@ -218,7 +218,11 @@ def pack(folder: Union[str, Path]) -> PackedTask:
         )
         _check_layout(scanned)
         output.seek(0)
-    except archive.ArchiveError as exc:
+    except TaskFolderError:
+        output.close()
+        raise
+    except ValueError as exc:
+        # What the archive rules refuse, and a name that isn't UTF-8.
         output.close()
         raise TaskFolderError(str(exc)) from exc
     except BaseException:

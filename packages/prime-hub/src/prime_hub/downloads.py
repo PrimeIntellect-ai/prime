@@ -13,10 +13,18 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from threading import BoundedSemaphore
-from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 from . import archive, folder, transfer
-from .exceptions import HubError, IntegrityError, PrimeHubError, StorageError, TaskFolderError
+from .exceptions import (
+    HubError,
+    IntegrityError,
+    NotFoundError,
+    PrimeHubError,
+    StorageError,
+    TaskFolderError,
+    TransportError,
+)
 from .http import HubHTTP, segment, task_path
 from .models import ArchiveLink, Manifest, ManifestTask, TasksetRelease, TaskVersion
 from .refs import Ref
@@ -35,6 +43,9 @@ _LONGEST_FOLDER = 180
 # downloads going while the next is made.
 _FIRST_LINKS = 200
 _LINKS = 1000
+# For tasks by name, where the order of the answers doesn't matter.
+_LINKS_PER_LOOK_UP = 250
+_LOOK_UPS = 4
 # What storage answers to a link that is no longer good.
 _LINK_EXPIRED = frozenset({400, 401, 403})
 
@@ -130,6 +141,50 @@ def archive_link(http: HubHTTP, ref: Ref) -> ArchiveLink:
     )
 
 
+def archive_links(http: HubHTTP, refs: Sequence[Ref]) -> List[Union[ArchiveLink, PrimeHubError]]:
+    """A link for each task, or why there is none, in order. Many to a request."""
+    results: List[Union[ArchiveLink, PrimeHubError]] = [
+        TransportError("The Hub gave no answer for this task") for _ in refs
+    ]
+    by_owner: Dict[str, List[int]] = {}
+    for index, ref in enumerate(refs):
+        by_owner.setdefault(ref.owner, []).append(index)
+    groups = [
+        (owner, indices[start : start + _LINKS_PER_LOOK_UP])
+        for owner, indices in by_owner.items()
+        for start in range(0, len(indices), _LINKS_PER_LOOK_UP)
+    ]
+
+    def look_up(group: Tuple[str, List[int]]) -> None:
+        owner, indices = group
+        tasks = [
+            {"name": refs[i].name, **({"version": refs[i].version} if refs[i].version else {})}
+            for i in indices
+        ]
+        try:
+            answer = http.request("POST", f"/task-archives/{segment(owner)}", json={"tasks": tasks})
+            outcomes = answer.get("results")
+            if not isinstance(outcomes, list) or len(outcomes) != len(indices):
+                raise TransportError("The Hub answered for another number of tasks")
+            for index, outcome in zip(indices, outcomes):
+                error = outcome.get("error")
+                if error:
+                    results[index] = NotFoundError(
+                        404, error["code"], error["message"], error.get("details")
+                    )
+                else:
+                    results[index] = ArchiveLink.model_validate(
+                        {**outcome, "expires_at": answer["expires_at"]}
+                    )
+        except PrimeHubError as exc:
+            for index in indices:
+                results[index] = exc
+
+    for _ in transfer.unordered(groups, look_up, _LOOK_UPS):
+        pass
+    return results
+
+
 def version_link(http: HubHTTP, version_id: str) -> ArchiveLink:
     return ArchiveLink.model_validate(
         http.request("GET", f"/task-versions/{segment(version_id)}/archive")
@@ -215,17 +270,12 @@ def download_many(
         [(ref.owner, ref.name, archive.digest(str(ref).encode())[:12]) for ref in wanted]
     )
     items = [TransferItem(name=ref.name, owner=ref.owner, version=ref.version) for ref in wanted]
-    links: List[Optional[ArchiveLink]] = [None] * len(wanted)
-
-    def look_up(index: int) -> None:
-        try:
-            links[index] = archive_link(http, wanted[index])
-        except PrimeHubError as exc:
-            _failed(items[index], exc)
-
-    for _ in transfer.unordered(range(len(wanted)), look_up, min(jobs, 32)):
-        pass
-    found = [(index, link) for index, link in enumerate(links) if link is not None]
+    found: List[Tuple[int, ArchiveLink]] = []
+    for index, link in enumerate(archive_links(http, wanted)):
+        if isinstance(link, ArchiveLink):
+            found.append((index, link))
+        else:
+            _failed(items[index], link)
 
     def fetch(entry: Tuple[int, ArchiveLink]) -> None:
         index, link = entry

@@ -792,3 +792,231 @@ def test_ib_health_flags_the_node_with_a_dead_rail() -> None:
     assert "red" in factory_clusters._ib_health(degraded)
     assert "red" not in factory_clusters._ib_health(healthy)
     assert factory_clusters._ib_health([]) == factory_clusters.MISSING
+
+
+def _todays_node(name: str, **kwargs: Any) -> Dict[str, Any]:
+    """A node as today's server sends it: no GPU memory total, no IB error rate."""
+    node = _node(name, **kwargs)
+    node["current"]["gpu_memory_total_bytes"] = None
+    node["current"]["ib_errors_per_second"] = None
+    for gpu in node["gpus"]:
+        gpu["current"]["gpu_memory_total_bytes"] = None
+    for port in node["ib_ports"]:
+        port.get("current", {})["ib_errors_per_second"] = None
+    return node
+
+
+def _row(output: str, start: str) -> str:
+    return next(line for line in output.splitlines() if line.startswith(start))
+
+
+def test_todays_payload_renders_without_the_new_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _payload(nodes=[_todays_node("gpu-01"), _todays_node("gpu-02")]))
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    assert "488 GiB" in _row(output, "gpu-01")
+    assert "NVLINK" not in output and "TCP RETX" not in output
+    for name in ("gpu-01", "gpu-02"):
+        assert "(" not in _row(output, name) and "·" not in _row(output, name)
+
+
+def test_gpu_memory_shows_a_percentage_when_the_total_is_known(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, _payload(), _payload(nodes=[_node("gpu-01", with_gpus=True)]))
+
+    result, output = _run("pc_123")
+    assert result.exit_code == 0, result.output
+    assert "488/640 GiB 76%" in _row(output, "gpu-01")
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    assert "61/80 GiB 76%" in output
+
+
+def test_partial_coverage_is_shown_next_to_summed_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    partial = _todays_node("gpu-01", with_gpus=True)
+    partial["current"]["gpu_power_watts"] = 2017
+    partial["current"]["gpu_memory_used_bytes"] = 856 * GIB
+    partial["coverage"] = {
+        "gpu_power_watts": {"reporting": 4, "total": 8},
+        "gpu_memory_used_bytes": {"reporting": 7, "total": 8},
+        "ib_rx_bytes_per_second": {"reporting": 4, "total": 4},
+    }
+    complete = _todays_node("gpu-02")
+    complete["coverage"] = {"gpu_power_watts": {"reporting": 8, "total": 8}}
+    _install(monkeypatch, _payload(nodes=[partial, complete]), _payload(nodes=[partial]))
+
+    result, output = _run("pc_123")
+    assert result.exit_code == 0, result.output
+    assert "2017 W (4/8)" in _row(output, "gpu-01")
+    assert "856 GiB (7/8)" in _row(output, "gpu-01")
+    assert "42/41 GiB/s (" not in output
+    assert "(" not in _row(output, "gpu-02")
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    assert "2017 W (4/8)" in _row(output, "GPU POWER")
+    assert "856 GiB (7/8)" in _row(output, "GPU MEMORY")
+
+
+def test_server_reported_age_is_shown_subtly(monkeypatch: pytest.MonkeyPatch) -> None:
+    node = _todays_node("gpu-01", with_gpus=True)
+    node["current"]["gpu_memory_used_bytes"] = 412 * GIB
+    node["current_age_seconds"] = {"gpu_memory_used_bytes": 30, "gpu_util_percent": 0}
+    node["gpus"][3]["current_age_seconds"] = {"gpu_temperature_celsius": 120}
+    _install(monkeypatch, _payload(nodes=[node]), _payload(nodes=[node]))
+
+    result, output = _run("pc_123")
+    assert result.exit_code == 0, result.output
+    assert "412 GiB ·30s" in _row(output, "gpu-01")
+    assert _row(output, "gpu-01").count("·") == 1
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    assert "412 GiB ·30s" in _row(output, "GPU MEMORY")
+    assert "61°C ·2min" in _row(output, "  3")
+
+
+def test_a_gap_at_the_final_step_falls_back_to_the_series(monkeypatch: pytest.MonkeyPatch) -> None:
+    node = _todays_node("gpu-01")
+    node["current"]["memory_used_bytes"] = None
+    node["series"]["memory_used_bytes"][-1]["value"] = None
+    node["current"]["network_rx_bytes_per_second"] = None
+    for point in node["series"]["network_rx_bytes_per_second"][-4:]:
+        point["value"] = None
+    _install(monkeypatch, _payload(nodes=[node]), _payload(nodes=[_without_series(node)]))
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    assert "TiB" in _row(output, "MEMORY") and "·60s" in _row(output, "MEMORY")
+    assert "—" in _row(output, "NET IN") and "·" not in _row(output, "NET IN")
+
+    result, output = _run("pc_123", "--current-only")
+    assert result.exit_code == 0, result.output
+    assert "·" not in _row(output, "gpu-01")
+
+
+def test_a_series_fallback_drops_the_final_steps_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`coverage` counts what reported into the final step. Once the value on
+    screen comes from an earlier one, that count describes a different
+    timestamp, so a complete older sum must not be labelled `(0/8)`."""
+    node = _todays_node("gpu-01")
+    node["current"]["gpu_power_watts"] = None
+    node["series"]["gpu_power_watts"] = _series(4880, 10)
+    node["series"]["gpu_power_watts"][-1]["value"] = None
+    node["coverage"] = {"gpu_power_watts": {"reporting": 0, "total": 8}}
+    _install(monkeypatch, _payload(nodes=[node]), _payload(nodes=[node]))
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    power = _row(output, "GPU POWER")
+    assert "·60s" in power, "the fallback still says how old the value is"
+    assert "(0/8)" not in power and "/8)" not in power
+
+
+def test_synthesized_nvlink_is_only_as_fresh_as_its_stalest_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = _todays_node("gpu-01", with_gpus=True)
+    node["current"]["gpu_nvlink_bytes_per_second"] = None
+    for gpu in node["gpus"][:2]:
+        gpu["current"]["gpu_nvlink_bytes_per_second"] = 20 * GIB
+    node["gpus"][1]["current_age_seconds"] = {"gpu_nvlink_bytes_per_second": 120}
+    _install(monkeypatch, _payload(nodes=[node]), _payload(nodes=[node]))
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    nvlink = _row(output, "NVLINK")
+    assert "(2/8)" in nvlink, "only two GPUs reported into the sum"
+    assert "·2min" in nvlink, "the sum is as old as its stalest contributor"
+
+
+def test_new_metrics_render_in_node_and_gpu_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    node = _todays_node("gpu-01", with_gpus=True)
+    node["current"]["gpu_nvlink_bytes_per_second"] = 180 * GIB
+    node["current"]["tcp_retransmits_per_second"] = 2.5
+    for gpu in node["gpus"]:
+        gpu["current"]["gpu_nvlink_bytes_per_second"] = 22.5 * GIB
+        gpu["current"]["gpu_sm_clock_mhz"] = 1980
+        gpu["current"]["gpu_memory_clock_mhz"] = 2619
+    gpu_only = _todays_node("gpu-02", with_gpus=True)
+    for gpu in gpu_only["gpus"][:6]:
+        gpu["current"]["gpu_nvlink_bytes_per_second"] = 20 * GIB
+    _install(
+        monkeypatch,
+        _payload(nodes=[node, _todays_node("gpu-03")]),
+        _payload(nodes=[node]),
+        _payload(nodes=[gpu_only]),
+    )
+
+    result, output = _run("pc_123")
+    assert result.exit_code == 0, result.output
+    assert "NVLINK" in output and "TCP RETX" in output
+    assert "180 GiB/s" in _row(output, "gpu-01") and "2.5/s" in _row(output, "gpu-01")
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    assert "180 GiB/s" in _row(output, "NVLINK")
+    assert "2.5/s" in _row(output, "TCP RETRANS")
+    assert "SM/MEM CLOCK" in output
+    assert "22.5 GiB/s" in _row(output, "  0") and "1980/2619 MHz" in _row(output, "  0")
+
+    result, output = _run("pc_123", "--node", "gpu-02")
+    assert result.exit_code == 0, result.output
+    assert "120 GiB/s (6/8)" in _row(output, "NVLINK")
+    assert "SM/MEM CLOCK" not in output
+
+
+def test_narrow_terminal_leaves_new_columns_to_the_node_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = _todays_node("gpu-01")
+    node["current"]["gpu_nvlink_bytes_per_second"] = 180 * GIB
+    node["current"]["tcp_retransmits_per_second"] = 2.5
+    node["coverage"] = {"gpu_power_watts": {"reporting": 4, "total": 8}}
+    _install(monkeypatch, _payload(nodes=[node]))
+    monkeypatch.setattr(factory_clusters.console, "width", 80)
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    assert "NVLINK" not in output and "TCP RETX" not in output
+    assert max(len(line) for line in output.splitlines()) <= 80
+
+
+def test_ib_errors_fall_back_to_port_counters(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(
+        monkeypatch,
+        _payload(nodes=[_todays_node("gpu-01", with_gpus=True, receive_errors=3)]),
+        _payload(nodes=[_todays_node("gpu-01", with_gpus=True)]),
+    )
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    assert "3 in window" in _row(output, "IB ERRORS")
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    assert "0 in window" in _row(output, "IB ERRORS")
+
+
+def test_empty_gpu_breakdown_says_to_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _payload(nodes=[_todays_node("gpu-01")]))
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+
+    assert result.exit_code == 0, result.output
+    assert "No per-GPU breakdown was returned in this scrape; retry" in output
+
+
+def test_help_marks_unpopulated_keys() -> None:
+    result = runner.invoke(app, ["factory", "metrics", "--help"], env=TEST_ENV)
+
+    output = " ".join(strip_ansi(result.output).split())
+    assert "Not yet populated by every server (null until then): gpu_memory_total_bytes" in output
+    assert "gpu_nvlink_bytes_per_second" in output and ".coverage = {<metric>" in output

@@ -102,7 +102,7 @@ def test_discover_stops_at_a_task(make_task, tmp_path):
     make_task("all/b/c/e/f")
     make_task("all/.hidden/x")
     assert folder.discover(tmp_path / "all") == [first, deep]
-    assert folder.discover(first) == [first]
+    assert folder.discover(str(first)) == [first]
     assert len(folder.discover(tmp_path / "all", max_depth=4)) == 3
 
 

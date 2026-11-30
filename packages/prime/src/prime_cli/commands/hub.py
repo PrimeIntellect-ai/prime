@@ -50,8 +50,6 @@ _CONFIRM_FROM = 10
 _DOWNLOAD_JOBS = 128
 _UPLOAD_JOBS = 32
 _OPEN_FILES = 4096
-# Names someone typed. A longer list was made by another command.
-_CHECKED_MEMBERS = 20
 
 _REPORT_HELP = (
     ".total, .failed = numbers, .statuses = {status: number}",
@@ -639,7 +637,9 @@ def add(
             client.tasksets.get(ref.owner, ref.name)
         except NotFoundError:
             # A taskset can't be deleted, so a mistyped task shouldn't leave one behind.
-            list(ordered(members[:_CHECKED_MEMBERS], client.tasks.archive_link, 10))
+            # Names from stdin were made by another command, and can be thousands.
+            if tasks != ["-"]:
+                list(ordered(members, client.tasks.archive_link, 10))
             client.tasksets.get_or_create(ref.owner, ref.name)
         result = client.tasksets.add(ref.owner, ref.name, members)
     if output == "json":

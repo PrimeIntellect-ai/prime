@@ -213,6 +213,13 @@ def test_a_name_that_is_not_there_explains_owners(hub):
     assert "write" not in run("show", "nothing", ok=False).output
 
 
+def test_not_found_is_said_even_when_your_team_is_unknown(hub, monkeypatch):
+    monkeypatch.setenv("PRIME_TEAM_ID", "team-2")
+    result = run("show", "org/task", ok=False)
+    assert "no task or taskset 'org/task'" in result.output
+    assert "isn't one of yours" not in result.output
+
+
 def test_pull_a_task(hub):
     make("hello")
     run("push", "hello", "--name", "org/hello")
@@ -273,6 +280,8 @@ def test_members(hub):
     run("remove", "my-set", ok=False)
     assert "not versions" in run("add", "my-set", "t00@1", ok=False).output
     run("add", "my-set", "nope", ok=False)
+    run("add", "new-set", "t00", "nope", ok=False)
+    assert list(hub.tasksets) == ["research/my-set"]
 
 
 def test_release_says_when_nothing_changed(hub):

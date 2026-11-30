@@ -20,6 +20,7 @@ from prime_hub import (
     parse_many,
 )
 from prime_hub.refs import check_taskset_name
+from prime_hub.transfer import ordered
 from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
 
@@ -49,6 +50,8 @@ _CONFIRM_FROM = 10
 _DOWNLOAD_JOBS = 128
 _UPLOAD_JOBS = 32
 _OPEN_FILES = 4096
+# Names someone typed. A longer list was made by another command.
+_CHECKED_MEMBERS = 20
 
 _REPORT_HELP = (
     ".total, .failed = numbers, .statuses = {status: number}",
@@ -171,11 +174,14 @@ def _errors() -> Iterator[None]:
 
 def _not_found(text: str, ref: Ref, owner: _Owner) -> TaskFolderError:
     message = f"There is no task or taskset '{ref.owner}/{ref.name}' that you can read."
-    if "/" in text and ref.owner != owner.slug:
-        message += (
-            f" The part before the first `/` is the owner: for a task of yours with that name, "
-            f"write {owner.slug}/{text}."
-        )
+    if "/" in text:
+        # Only a hint: who you are may not be known, and isn't what went wrong.
+        with contextlib.suppress(PrimeHubError, APIError):
+            if ref.owner != owner.slug:
+                message += (
+                    " The part before the first `/` is the owner: for a task of yours with "
+                    f"that name, write {owner.slug}/{text}."
+                )
     return TaskFolderError(message + " (For a package, use `prime env info`.)")
 
 
@@ -629,7 +635,12 @@ def add(
         _require_no_versions(members, tasks)
         if not members:
             raise TaskFolderError("There are no tasks to add")
-        client.tasksets.get_or_create(ref.owner, ref.name)
+        try:
+            client.tasksets.get(ref.owner, ref.name)
+        except NotFoundError:
+            # A taskset can't be deleted, so a mistyped task shouldn't leave one behind.
+            list(ordered(members[:_CHECKED_MEMBERS], client.tasks.archive_link, 10))
+            client.tasksets.get_or_create(ref.owner, ref.name)
         result = client.tasksets.add(ref.owner, ref.name, members)
     if output == "json":
         output_data_as_json(result.model_dump(mode="json"), console)

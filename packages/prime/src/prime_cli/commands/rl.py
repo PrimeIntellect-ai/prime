@@ -1479,8 +1479,8 @@ def create_run(
         "--volume",
         help=(
             "Named volume for the run: outputs go under runs/<runId>/, and "
-            "for SFT the volume is mounted read-only at /volume, so "
-            "data.name must point at a path on the volume (e.g. "
+            "for SFT the volume is mounted at /volume, so each "
+            "[[data.source]] dataset must point at a path on the volume (e.g. "
             '/volume/datasets/<name> or the relative "datasets/<name>" — '
             "the platform resolves it). Upload a dataset with `prime volumes "
             "put`; accounts with a cluster allocation can also use `prime "
@@ -1585,8 +1585,8 @@ def create_run(
         console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
         raise typer.Exit(1) from exc
     # On SFT and pretrain the volume is also the dataset contract: it is
-    # mounted read-only at /volume, so `data.name` (SFT) or `data.paths`
-    # (pretrain shards) must point at paths on the volume; the platform
+    # mounted at /volume, so each `[[data.source]]` dataset (SFT) or path
+    # (pretrain shards) must point at a path on the volume; the platform
     # resolves relative ones. RL payloads omit the mode.
     if mode == "rl":
         mode = None

@@ -734,8 +734,8 @@ def build_payload_from_toml(
         cluster's; omitted, the cluster's type is used.
       - volume: a named volume the run writes its outputs to, under
         runs/<runId>/, instead of a per-run PVC. For SFT runs the volume
-        also supplies the dataset: it is mounted read-only at /volume,
-        so config data.name must point at a path on the volume (e.g.
+        also supplies the dataset: it is mounted at /volume, so each
+        [[data.source]] dataset must point at a path on the volume (e.g.
         "/volume/datasets/<name>" or the relative "datasets/<name>" —
         the platform resolves it).
       - mode: the prime-rl schema family the config belongs to ("rl",

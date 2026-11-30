@@ -418,7 +418,7 @@ RESIZE_JSON_HELP = json_output_help(
 
 
 RESIZE_ERROR_HINTS = {
-    "HTTP 400": ("Ensure numNodes is >= 1 and <= max(64, current size) with sufficient resources."),
+    "HTTP 400": ("Ensure numNodes is >= 1 and <= 512 with sufficient resources."),
     "HTTP 403": (
         "Resizing requires an API key with the factory:write scope, team admin "
         "privileges, and a cluster with self-service enabled."
@@ -499,10 +499,7 @@ def resize_cluster(
         ...,
         "--nodes",
         "-n",
-        help=(
-            "New total node count (absolute target, not delta; "
-            "must be >= 1 and <= max(64, current))"
-        ),
+        help=("New total node count (absolute target, not delta; must be >= 1 and <= 512)"),
     ),
     team: Optional[str] = TEAM_OPTION,
     yes: bool = typer.Option(

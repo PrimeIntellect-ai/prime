@@ -107,6 +107,14 @@ def test_a_team_id_is_refused_where_a_team_slug_is_taken(hub: FakeHub, pipeline)
     assert not hub.releases and not hub.calls
 
 
+def test_a_team_is_not_checked_when_an_owner_is_given(hub: FakeHub, pipeline):
+    result = _push("--path", str(pipeline), "--owner", "alice", "--team", "c" + "t" * 24)
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 0, output
+    assert "Pushed alice/math-loop@1.0.0" in output
+
+
 def test_a_folder_without_a_project_is_refused(hub: FakeHub, tmp_path):
     result = _push("--path", str(tmp_path))
 

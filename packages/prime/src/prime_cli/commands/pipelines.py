@@ -254,7 +254,8 @@ def push(
     as_json = output == "json"
     if visibility is not None and visibility.strip().lower() not in ("public", "private"):
         _fail(ValueError("--visibility must be PUBLIC or PRIVATE"))
-    if team and validate_team_id(team.strip()):
+    # With --owner the team isn't used: the package goes under the owner.
+    if not owner and team and validate_team_id(team.strip()):
         _fail(
             ValueError(
                 f"--team takes a team slug here, and {team.strip()!r} is a team ID. "

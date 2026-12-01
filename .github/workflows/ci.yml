@@ -42,7 +42,7 @@ jobs:
           "packages/prime-evals/src/prime_evals/__init__.py"
           "packages/prime-traces/src/prime_traces/__init__.py"
           "packages/prime-runs/src/prime_runs/__init__.py"
-          "packages/prime-tasks/src/prime_tasks/__init__.py"
+          "packages/prime-hub/src/prime_hub/__init__.py"
         )
 
         BUMPED_FILES=""
@@ -224,7 +224,7 @@ jobs:
       working-directory: packages/prime-evals
       run: uv run pytest tests/ -v
 
-  test-tasks:
+  test-hub:
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -243,12 +243,12 @@ jobs:
         version: "latest"
 
     - name: Install dependencies
-      working-directory: packages/prime-tasks
+      working-directory: packages/prime-hub
       run: uv sync --all-extras
 
-    # No secrets: the tasks SDK tests are hermetic (httpx.MockTransport + tmp dirs).
+    # No secrets: the hub tests are hermetic (httpx.MockTransport + tmp dirs).
     - name: Run tests
-      working-directory: packages/prime-tasks
+      working-directory: packages/prime-hub
       run: uv run pytest tests/ -v
 
   test-runs:

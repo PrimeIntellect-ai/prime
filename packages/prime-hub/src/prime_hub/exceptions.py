@@ -1,7 +1,7 @@
-"""Exceptions for the Prime Tasks SDK.
+"""Exceptions for the Prime Hub SDK.
 
 The Hub answers every error as `{"error": {"code", "message", "details"}}`, so
-branch on `APIError.code` rather than on the message.
+branch on `HubError.code` rather than on the message.
 """
 
 from typing import Any, Dict, Optional
@@ -9,19 +9,19 @@ from typing import Any, Dict, Optional
 import httpx
 
 
-class PrimeTasksError(Exception):
-    """Base exception for the Prime Tasks SDK."""
+class PrimeHubError(Exception):
+    """Base exception for the Prime Hub SDK."""
 
 
-class TaskFolderError(PrimeTasksError, ValueError):
+class TaskFolderError(PrimeHubError, ValueError):
     """A local folder or a name can't be used as it is."""
 
 
-class TransportError(PrimeTasksError):
+class TransportError(PrimeHubError):
     """No answer arrived from the Hub, or from the storage its links point at."""
 
 
-class StorageError(PrimeTasksError):
+class StorageError(PrimeHubError):
     """The storage refused a link the Hub signed."""
 
     def __init__(self, message: str, status_code: int):
@@ -29,11 +29,11 @@ class StorageError(PrimeTasksError):
         self.status_code = status_code
 
 
-class IntegrityError(PrimeTasksError):
+class IntegrityError(PrimeHubError):
     """Downloaded bytes aren't the ones the Hub described."""
 
 
-class APIError(PrimeTasksError):
+class HubError(PrimeHubError):
     """An error the Hub answered."""
 
     def __init__(
@@ -50,23 +50,23 @@ class APIError(PrimeTasksError):
         self.details = details or {}
 
 
-class UnauthorizedError(APIError):
+class UnauthorizedError(HubError):
     """401: no API key, or one that isn't accepted."""
 
 
-class ForbiddenError(APIError):
+class ForbiddenError(HubError):
     """403: the key is valid, but this isn't allowed."""
 
 
-class NotFoundError(APIError):
+class NotFoundError(HubError):
     """404: nothing by that name that you can read."""
 
 
-class ConflictError(APIError):
+class ConflictError(HubError):
     """409: the request doesn't fit what is stored, such as an archived task."""
 
 
-class RateLimitedError(APIError):
+class RateLimitedError(HubError):
     """429: still refused after waiting."""
 
 
@@ -79,7 +79,7 @@ _BY_STATUS = {
 }
 
 
-def error_from(response: httpx.Response) -> APIError:
+def error_from(response: httpx.Response) -> HubError:
     status = response.status_code
     try:
         error = response.json()["error"]
@@ -97,4 +97,4 @@ def error_from(response: httpx.Response) -> APIError:
         ]
         if problems:
             message = f"{message}: {'; '.join(problems)}"
-    return _BY_STATUS.get(status, APIError)(status, code, message, details)
+    return _BY_STATUS.get(status, HubError)(status, code, message, details)

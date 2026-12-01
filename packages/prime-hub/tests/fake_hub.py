@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
-from prime_tasks import archive
+from prime_hub import archive
 
 API = "https://api.test"
 STORAGE = "https://storage.test"

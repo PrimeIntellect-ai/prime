@@ -4,7 +4,7 @@ from typing import Callable
 import pytest
 from fake_hub import API, FakeHub
 
-from prime_tasks import TasksClient
+from prime_hub import HubClient
 
 
 @pytest.fixture(autouse=True)
@@ -13,8 +13,8 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     for name in ("PRIME_API_KEY", "PRIME_API_BASE_URL", "PRIME_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr("prime_tasks.http.time.sleep", lambda _: None)
-    monkeypatch.setattr("prime_tasks.uploads.time.sleep", lambda _: None)
+    monkeypatch.setattr("prime_hub.http.time.sleep", lambda _: None)
+    monkeypatch.setattr("prime_hub.uploads.time.sleep", lambda _: None)
 
 
 @pytest.fixture
@@ -24,7 +24,7 @@ def hub() -> FakeHub:
 
 @pytest.fixture
 def client(hub):
-    with TasksClient(api_key="test-key", base_url=API, transport=hub.transport) as made:
+    with HubClient(api_key="test-key", base_url=API, transport=hub.transport) as made:
         yield made
 
 

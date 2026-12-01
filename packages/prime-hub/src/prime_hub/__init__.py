@@ -1,15 +1,15 @@
-"""Prime Intellect Tasks SDK: store, version and download tasks and tasksets."""
+"""Prime Intellect Hub SDK: store, version and download tasks and tasksets."""
 
-from .async_client import AsyncTasks, AsyncTasksClient, AsyncTasksets
-from .client import KEEP, Tasks, TasksClient, Tasksets
+from .async_client import AsyncHubClient, AsyncTasks, AsyncTasksets
+from .client import KEEP, HubClient, Tasks, Tasksets
 from .downloads import ReleaseManifest, folder_names
 from .exceptions import (
-    APIError,
     ConflictError,
     ForbiddenError,
+    HubError,
     IntegrityError,
     NotFoundError,
-    PrimeTasksError,
+    PrimeHubError,
     RateLimitedError,
     StorageError,
     TaskFolderError,
@@ -42,13 +42,14 @@ __version__ = "0.1.0"
 
 __all__ = [
     "KEEP",
-    "APIError",
     "ArchiveLink",
+    "AsyncHubClient",
     "AsyncTasks",
-    "AsyncTasksClient",
     "AsyncTasksets",
     "ConflictError",
     "ForbiddenError",
+    "HubClient",
+    "HubError",
     "IntegrityError",
     "LabelChange",
     "LabelsResult",
@@ -57,7 +58,7 @@ __all__ = [
     "MemberTask",
     "MembersResult",
     "NotFoundError",
-    "PrimeTasksError",
+    "PrimeHubError",
     "RateLimitedError",
     "Ref",
     "ReleaseManifest",
@@ -69,7 +70,6 @@ __all__ = [
     "TaskVersion",
     "TaskVersionDetail",
     "Tasks",
-    "TasksClient",
     "Taskset",
     "TasksetDetail",
     "TasksetMember",

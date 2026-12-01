@@ -26,7 +26,7 @@ prime factory slurm resize <cluster_id> --nodes <count> [options]
 
 ### Options
 
-- `--nodes, -n`: **Required.** New total node count (absolute target, not delta; must be >= 1 and <= max(64, current size))
+- `--nodes, -n`: **Required.** New total node count (absolute target, not delta; must be >= 1 and <= 512)
 - `--yes, -y`: Skip confirmation prompt
 - `--wait, -w`: Wait until the cluster list reports the new GPU count (polls every 5 seconds; exits 1 after 5 minutes)
 - `--team, -t`: Team ID override (defaults to the selected account context)
@@ -163,7 +163,7 @@ The command provides clear error messages for common issues with helpful context
 
 ```
 Error: HTTP 400: Invalid numNodes
-Ensure numNodes is >= 1 and <= max(64, current size) with sufficient resources.
+Ensure numNodes is >= 1 and <= 512 with sufficient resources.
 ```
 
 ### 403: Permission Denied
@@ -248,7 +248,7 @@ The CLI calls the following endpoint (from [platform PR #6917](https://github.co
 
 ### Constraints
 
-- `numNodes` must be >= 1 and <= max(64, current_size)
+- `numNodes` must be >= 1 and <= 512
 - The target is an absolute node count, not a delta
 - Resize is asynchronous - the reconciler adds/removes nodes after the API returns
 - Only one resize operation can be in progress at a time per cluster

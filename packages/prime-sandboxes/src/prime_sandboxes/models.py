@@ -6,7 +6,14 @@ from datetime import datetime
 from enum import Enum
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    computed_field,
+    model_validator,
+)
 
 from .image_references import is_docker_hub_reference
 
@@ -406,6 +413,42 @@ class LanNetwork(BaseModel):
     members: Optional[List[LanNetworkMember]] = None
 
 
+class LanNetworkCheckpointMember(BaseModel):
+    """One member's pause checkpoint in a network checkpoint."""
+
+    sandbox_id: str
+    checkpoint_id: str
+    state: str
+    has_memory_durable: bool = False
+    error: Optional[str] = None
+
+
+class LanNetworkCheckpoint(BaseModel):
+    """A network pause: one pause checkpoint per member, taken together so the
+    members restore to a consistent cut.
+
+    ``status`` is derived from the member checkpoints: ``PENDING`` while any
+    member is still pausing (resumes are refused until every pause finished),
+    ``FROZEN`` once every member paused, ``DURABLE`` once every member's memory
+    and disk are stored, and ``FAILED`` if any member's checkpoint failed."""
+
+    id: str
+    network_id: str
+    status: str
+    members: List[LanNetworkCheckpointMember]
+    created_at: datetime
+    updated_at: datetime
+
+
+class LanNetworkResume(BaseModel):
+    """The members a network resume resumed, and those an earlier attempt had."""
+
+    network_id: str
+    network_checkpoint_id: str
+    sandbox_ids: List[str]
+    already_resumed_sandbox_ids: List[str] = Field(default_factory=list)
+
+
 class SSHSession(BaseModel):
     """Ephemeral SSH access to a VM sandbox."""
 
@@ -515,11 +558,15 @@ class SandboxCheckpoint(BaseModel):
     depth: int
     docker_image: str
     disk_size_bytes: Optional[int] = None
+    # Compressed packed disk bytes; see total_stored_bytes.
     stored_bytes: Optional[int] = None
-    # Quota-size measure: non-hole uncompressed bytes of the packed version.
-    # stored_bytes stays the compressed billing metric; do not conflate the two.
-    # 0 for grandfathered pre-measurement records; older responses omit it.
+    # Non-hole uncompressed bytes of the packed version: the volume quota
+    # measure. 0 for grandfathered pre-measurement records; older responses omit it.
     occupied_bytes: int = 0
+    # A committed pause's checkpoint: it carries memory a sandbox can resume.
+    has_memory: bool = False
+    # Stored bytes of a pause's memory snapshot; None until it is stored.
+    snapshot_bytes: Optional[int] = None
     error: Optional[str] = None
     # When the platform deletes it (set by a TTL at creation); None keeps it.
     expires_at: Optional[datetime] = None
@@ -529,6 +576,15 @@ class SandboxCheckpoint(BaseModel):
     merge_error: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+
+    @computed_field
+    @property
+    def total_stored_bytes(self) -> Optional[int]:
+        """Disk plus memory snapshot bytes: the size billed and counted against
+        the checkpoint storage limit. None until the disk is stored."""
+        if self.stored_bytes is None:
+            return None
+        return self.stored_bytes + (self.snapshot_bytes or 0)
 
 
 class CheckpointLookupError(BaseModel):
@@ -586,9 +642,21 @@ class BatchSandboxStatusResponse(BaseModel):
     errors: List[SandboxStatusLookupError]
 
 
+class VolumeVisibility(str, Enum):
+    """Who can mount a volume: any account (PUBLIC) or its owner scope only."""
+
+    PRIVATE = "PRIVATE"
+    PUBLIC = "PUBLIC"
+
+
 class VolumeMount(BaseModel):
-    """One volume to mount in the sandbox, resolved by name in the
-    caller's scope (team scope when team_id is set)."""
+    """One volume to mount in the sandbox.
+
+    A bare name resolves in the sandbox's own scope (team scope when team_id
+    is set). A ``<namespace>/<name>`` ref (a user id or slug, a team slug, or
+    ``team-<teamId>``) names a PUBLIC volume owned by another account;
+    recipient writes stay in the sandbox and cannot be published.
+    """
 
     name: str
     mount_path: str
@@ -596,10 +664,22 @@ class VolumeMount(BaseModel):
 
 
 class Volume(BaseModel):
-    """A sandbox volume, owned by exactly one of user/team scope."""
+    """A sandbox volume, owned by exactly one of user/team scope.
 
-    id: str
+    A foreign PUBLIC volume read by ref carries only name, namespace,
+    visibility, occupied_bytes, size_gb and created_at: it has no id, owner
+    fields or head checkpoint.
+    """
+
+    # None only for a foreign PUBLIC volume, whose GET never exposes ids.
+    id: Optional[str] = None
     name: str
+    # Display namespace of the owner: the user or team slug, or the id form
+    # (the user id, or ``team-<teamId>``) when the owner has no slug, its slug
+    # starts with ``team-``, or its slug is an existing user id, which would
+    # resolve to that user. ``namespace/name`` is the ref to share; refs accept
+    # both forms. Absent on responses from servers older than the field.
+    namespace: Optional[str] = None
     user_id: Optional[str] = None
     team_id: Optional[str] = None
     # Capacity in whole GiB (100 GiB unless set at create or grown via
@@ -608,6 +688,10 @@ class Volume(BaseModel):
     # Newest durable publish, or null for a volume that was never published.
     # Older responses may omit the field entirely.
     head_checkpoint_id: Optional[str] = None
+    # PUBLIC volumes mount from any account by ref; PRIVATE ones only in
+    # their owner scope. Older responses omit the field, which then reads as
+    # PRIVATE (the server default).
+    visibility: VolumeVisibility = VolumeVisibility.PRIVATE
     created_at: datetime
     # Occupied bytes of the latest published version (its checkpoint's
     # occupied_bytes); 0 until the first publish and for grandfathered
@@ -620,6 +704,27 @@ class Volume(BaseModel):
     # responses omit both.
     account_storage_used_bytes: Optional[int] = None
     account_storage_limit_gb: Optional[int] = None
+
+
+class VolumeSync(BaseModel):
+    """One sandbox attachment's current volume sync.
+
+    state is null before the first sync, then one of UNMOUNTING,
+    PUBLISHING, REMOUNTING, ROLLING_BACK, DONE, or FAILED; ROLLING_BACK means
+    the sync failed after the unmount and is re-attaching the volume at its
+    previous head (failure is already set). head_id is the attachment's
+    current head (the synced head once state is DONE); updated_at is the
+    last transition time. failure says why the sync failed or is rolling back
+    (BUSY, PUBLISH_FAILED, MERGE_FAILED, DEADLINE, NODE_ERROR or
+    ROLLBACK_FAILED) and is null otherwise. It stays set when the sandbox
+    leaves RUNNING mid-rollback.
+    """
+
+    sync_id: Optional[str] = None
+    state: Optional[str] = None
+    head_id: Optional[str] = None
+    updated_at: Optional[datetime] = None
+    failure: Optional[str] = None
 
 
 class VolumeListResponse(BaseModel):

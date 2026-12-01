@@ -5,8 +5,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import pytest
-from prime_cli.api.factory import FactoryClient
+from prime_cli.api.factory import FactoryClient, FactoryNode
 from prime_cli.client import APIError
+from prime_cli.commands.factory import _pool_usage
 from prime_cli.main import app
 from prime_cli.utils.formatters import strip_ansi
 from typer.testing import CliRunner
@@ -340,6 +341,37 @@ def test_nodes_filters_apply_to_json_envelope(monkeypatch: pytest.MonkeyPatch) -
     names = [n["name"] for n in data["clusters"][0]["nodes"]]
     assert names == ["gpu-01"]
     assert data["schema_version"] == 1
+
+
+def test_nodes_tainted_state_filters_and_renders(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _nodes_payload(
+        nodes=[
+            # A per-node reason field the model does not declare must be tolerated.
+            _node("gpu-01", state="tainted", reason="hardware validation pending"),
+            _node("gpu-02", state="ready"),
+        ]
+    )
+    _install(monkeypatch, payload)
+
+    result = runner.invoke(app, ["factory", "nodes", "--state", "tainted"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+    assert result.exit_code == 0, result.output
+    assert "gpu-01" in output and "tainted" in output
+    assert "gpu-02" not in output
+
+    result = runner.invoke(app, ["factory", "nodes", "--state", "tainted", "--json"], env=TEST_ENV)
+    data = json.loads(result.stdout)
+    assert result.exit_code == 0, result.output
+    assert [n["name"] for n in data["clusters"][0]["nodes"]] == ["gpu-01"]
+
+
+def test_tainted_node_counts_as_unavailable_not_free() -> None:
+    nodes = [
+        FactoryNode(name="gpu-01", state="tainted", gpus_total=8, gpus_used=0),
+        FactoryNode(name="gpu-02", state="ready", gpus_total=8, gpus_used=0),
+    ]
+    unassigned = dict(_pool_usage(nodes, [], []))["unassigned"]
+    assert (unassigned.nodes, unassigned.free, unassigned.unavailable) == (2, 1, 1)
 
 
 @pytest.mark.parametrize(

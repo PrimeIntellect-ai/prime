@@ -6,13 +6,14 @@ import functools
 import json
 import math
 import os
-import random
 import re
 import shlex
 import sys
+import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -54,6 +55,13 @@ from tenacity import (
 )
 
 from ._connectrpc import GOOGLE_PROTOBUF_BINARY_CODEC, raise_if_cancelled
+from ._polling import (
+    CHECKPOINT_POLL_FAST_DELAY,
+    CHECKPOINT_POLL_FAST_WINDOW,
+    _checkpoint_poll_delay,
+    _creation_poll_delay,
+    _jittered_poll_delay,
+)
 from .core import APIClient, APIError, AsyncAPIClient
 from .core.client import _RateLimitAwareWait
 from .exceptions import (
@@ -85,7 +93,9 @@ from .models import (
     FileUploadResponse,
     HeaderRule,
     LanNetwork,
+    LanNetworkCheckpoint,
     LanNetworkMember,
+    LanNetworkResume,
     LanRule,
     LocalhostForward,
     PausedSandbox,
@@ -151,6 +161,30 @@ _LAN_SYNC_POLL_SECONDS = 2.0
 # A memory restore continues the paused guest, so its shape comes from the paused
 # sandbox; the server refuses these fields when they differ from it.
 _MEMORY_RESTORE_SHAPE = ("cpu_cores", "memory_gb", "gpu_count", "gpu_type")
+
+# A pause's checkpoint carries its memory from FROZEN on; waiting for DURABLE
+# would add the snapshot upload to the paused source's downtime.
+_PAUSE_RESTORABLE_STATES = ("FROZEN", "DURABLE")
+
+
+def _validate_timeout(timeout_seconds: float) -> None:
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be finite and greater than zero")
+
+
+def _validate_fork_arguments(
+    with_memory: bool,
+    cpu_cores: Optional[float],
+    memory_gb: Optional[float],
+    timeout_seconds: float,
+) -> None:
+    """Reject arguments a fork cannot honour before it issues any request."""
+    _validate_timeout(timeout_seconds)
+    if with_memory and (cpu_cores is not None or memory_gb is not None):
+        raise ValueError(
+            "cpu_cores and memory_gb cannot be used with with_memory=True: "
+            "a memory fork keeps the paused sandbox's shape"
+        )
 
 
 def _omit_unset_memory_shape(request: CreateSandboxRequest, payload: Dict[str, Any]) -> None:
@@ -525,6 +559,7 @@ MAX_GATEWAY_ATTEMPTS = MAX_409_RETRIES + 1
 
 # Refresh cached gateway auth this many seconds before its reported expiry.
 AUTH_REFRESH_MARGIN_SECONDS = 60
+AUTH_CACHE_WRITE_INTERVAL_SECONDS = 1.0
 
 # Max bytes of stdout/stderr returned per background-job status check
 JOB_OUTPUT_TAIL_BYTES = 10 * 1024 * 1024
@@ -548,20 +583,6 @@ STATUS_BATCH_WINDOW_SECONDS = 0.025
 BACKGROUND_JOB_POLL_MAX_DELAY = 20.0
 BACKGROUND_JOB_POLL_BACKOFF_FACTOR = 1.5
 
-# Creation status-poll pacing. Sandbox creation is polled with exponential
-# backoff plus jitter rather than at a fixed interval
-CREATION_POLL_INITIAL_DELAY = 1.0
-CREATION_POLL_MAX_DELAY = 10.0
-CREATION_POLL_BACKOFF_FACTOR = 1.5
-# Fraction of the computed delay applied as +/- jitter.
-CREATION_POLL_JITTER = 0.25
-
-# Checkpoint-wait pacing. Checkpoint uploads and volume merges are short
-# server phases (a small merge runs ~4s end to end), so waiting clients poll
-# at a fixed fast cadence for the first seconds of a phase and only then fall
-# back to the creation backoff law.
-CHECKPOINT_POLL_FAST_DELAY = 1.0
-CHECKPOINT_POLL_FAST_WINDOW = 10.0
 # Legacy fixed schedule (1s for the first 5 polls, then 2s) that `max_attempts`
 # used to describe. Retained only to derive the same wall-clock budget.
 _LEGACY_FAST_POLLS = 5
@@ -1636,21 +1657,6 @@ class _AsyncBackgroundJobOutputCoordinator:
             raise
 
 
-def _jittered_poll_delay(delay: float) -> float:
-    """Apply the poll jitter law to a base delay."""
-    jitter = delay * CREATION_POLL_JITTER
-    return max(0.0, delay + random.uniform(-jitter, jitter))
-
-
-def _creation_poll_delay(poll_index: int) -> float:
-    """Jittered exponential backoff delay for the Nth creation status poll."""
-    delay = min(
-        CREATION_POLL_INITIAL_DELAY * (CREATION_POLL_BACKOFF_FACTOR**poll_index),
-        CREATION_POLL_MAX_DELAY,
-    )
-    return _jittered_poll_delay(delay)
-
-
 def _creation_timeout_seconds(max_attempts: int) -> float:
     """Wall-clock budget the legacy fixed-interval schedule gave `max_attempts`.
 
@@ -2066,6 +2072,58 @@ def _raise_local_forwards_error(sandbox_id: str, error: httpx.HTTPStatusError) -
     raise APIError(f"Localhost forwards failed (HTTP {status}): {error.response.text}") from error
 
 
+# A platform without POST /sandbox/{id}/snapshot answers FastAPI's bare route error.
+_SNAPSHOT_ROUTE_MISSING = ("HTTP 404: Not Found", "HTTP 405: Method Not Allowed")
+
+
+def _snapshot_route_missing(error: BaseException) -> bool:
+    """Whether a snapshot request failed only because the platform lacks the endpoint."""
+    return isinstance(error, APIError) and str(error) in _SNAPSHOT_ROUTE_MISSING
+
+
+def _error_with_hint(error: BaseException, hint: str) -> BaseException:
+    """Return ``error`` with ``hint`` appended to its message, keeping its type.
+
+    APIError, TimeoutError, RuntimeError, and SandboxNotRunningError all build
+    ``str()`` from ``args``, so callers keep their ``except`` branch and still
+    read the hint."""
+    error.args = (f"{error}; {hint}",)
+    return error
+
+
+_LIFECYCLE_FAILURES = {"PAUSED": "PAUSE_FAILED", "RUNNING": "RESUME_FAILED"}
+
+
+def _is_rate_limited(error: Exception) -> bool:
+    return isinstance(error, APIError) and str(error).startswith("HTTP 429")
+
+
+def _reached_lifecycle_status(sandbox_id: str, sandbox: SandboxStatusSnapshot, status: str) -> bool:
+    """Whether a pause or resume settled at ``status``; raises when it never will."""
+    if sandbox.status == status:
+        return True
+    if sandbox.error_type == _LIFECYCLE_FAILURES[status]:
+        raise RuntimeError(
+            f"Sandbox {sandbox_id} did not reach {status} ({sandbox.error_type}): "
+            f"{sandbox.error_message or 'no error details'}"
+        )
+    if sandbox.status in ("ERROR", "TERMINATED", "TIMEOUT"):
+        _raise_not_running_error(
+            sandbox_id,
+            {
+                "status": sandbox.status,
+                "error_type": sandbox.error_type,
+                "error_message": sandbox.error_message,
+            },
+        )
+    return False
+
+
+def _check_wait_timeout(timeout_seconds: float) -> None:
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be finite and greater than zero")
+
+
 def _raise_not_running_error(
     sandbox_id: str,
     ctx: dict,
@@ -2108,11 +2166,36 @@ def _auth_refresh_cutoff(auth_info: Dict[str, Any]) -> datetime:
 
 
 def _write_auth_cache(cache_file: Any, data: str) -> None:
+    """Atomically write the auth cache with 0600 permissions."""
     cache_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with os.fdopen(os.open(cache_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    fd, tmp_name = tempfile.mkstemp(
+        dir=cache_file.parent, prefix=f".{cache_file.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
         with contextlib.suppress(OSError):
-            cache_file.chmod(0o600)
-        f.write(data)
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, cache_file)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _prune_expired_auth(cache: Dict[str, Any]) -> int:
+    """Evict expired or malformed entries from `cache` in place; return removed count."""
+    now = datetime.now(timezone.utc)
+    stale = []
+    for sandbox_id, auth_info in list(cache.items()):
+        try:
+            if now >= _auth_refresh_cutoff(auth_info):
+                stale.append(sandbox_id)
+        except Exception:
+            stale.append(sandbox_id)
+    for sandbox_id in stale:
+        cache.pop(sandbox_id, None)
+    return len(stale)
 
 
 def _load_auth_cache(cache_file: Any) -> tuple[Dict[str, Any], bool]:
@@ -2121,19 +2204,115 @@ def _load_auth_cache(cache_file: Any) -> tuple[Dict[str, Any], bool]:
         if cache_file.exists():
             with open(cache_file, "r") as f:
                 cache = json.load(f)
-            cleaned_cache = {}
-            now = datetime.now(timezone.utc)
-            for sandbox_id, auth_info in cache.items():
-                try:
-                    if now < _auth_refresh_cutoff(auth_info):
-                        cleaned_cache[sandbox_id] = auth_info
-                except Exception:
-                    pass
-
-            return cleaned_cache, len(cleaned_cache) != len(cache)
+            if isinstance(cache, dict):
+                removed = _prune_expired_auth(cache)
+                return cache, removed > 0
     except Exception:
         pass
     return {}, False
+
+
+class _AuthCacheWriterState:
+    """Shared persistence state referenced by `_AuthCacheFile` and its `weakref.finalize` hook."""
+
+    def __init__(self, path: Any, owner_lock: Optional[threading.Lock] = None) -> None:
+        self.path = path
+        self.owner_lock = owner_lock
+        self.state_lock = threading.Lock()
+        self.write_lock = threading.Lock()
+        self.last_write = float("-inf")
+        self.pending: Optional[Dict[str, Any]] = None
+        self.seq = 0
+        self.written_seq = 0
+
+    def prepare_write(
+        self, cache: Dict[str, Any], force: bool = False
+    ) -> Optional[tuple[int, Dict[str, Any]]]:
+        with self.state_lock:
+            self.pending = cache
+            now = time.monotonic()
+            if force or now - self.last_write >= AUTH_CACHE_WRITE_INTERVAL_SECONDS:
+                _prune_expired_auth(cache)
+                self.pending = None
+                self.last_write = now
+                self.seq += 1
+                return self.seq, dict(cache)
+            return None
+
+    def write_snapshot(self, seq: int, snapshot: Dict[str, Any]) -> None:
+        with self.write_lock:
+            if seq <= self.written_seq:
+                return
+            try:
+                _write_auth_cache(self.path, json.dumps(snapshot))
+                self.written_seq = seq
+            except Exception:
+                pass
+
+    def save(self, cache: Dict[str, Any], force: bool = False) -> None:
+        prepared = self.prepare_write(cache, force)
+        if prepared is not None:
+            self.write_snapshot(*prepared)
+
+    def take_pending(self) -> Optional[tuple[int, Dict[str, Any]]]:
+        """Prune and snapshot any pending throttled cache under synchronization."""
+        if self.owner_lock is not None:
+            with self.owner_lock:
+                return self._take_pending_locked()
+        return self._take_pending_locked()
+
+    def _take_pending_locked(self) -> Optional[tuple[int, Dict[str, Any]]]:
+        with self.state_lock:
+            cache, self.pending = self.pending, None
+            if cache is None:
+                return None
+            _prune_expired_auth(cache)
+            self.last_write = time.monotonic()
+            self.seq += 1
+            return self.seq, dict(cache)
+
+    def flush(self) -> None:
+        prepared = self.take_pending()
+        if prepared is not None:
+            self.write_snapshot(*prepared)
+
+
+class _AuthCacheFile:
+    """Throttled, atomic persistence for the auth cache.
+
+    Writes run at most once per interval, prune expired entries before saving,
+    and serialize/write ordered snapshots so async callers never block the event
+    loop, hold the cache lock during disk I/O, or overwrite newer state out of order;
+    pending throttled writes flush on close, GC, or exit via `weakref.finalize`
+    without retaining dead clients or leaking `atexit` entries.
+    """
+
+    def __init__(self, path: Any, owner_lock: Optional[threading.Lock] = None) -> None:
+        self.path = path
+        self._state = _AuthCacheWriterState(path, owner_lock=owner_lock)
+        self._finalizer = weakref.finalize(self, self._state.flush)
+
+    def prepare_write(
+        self, cache: Dict[str, Any], force: bool = False
+    ) -> Optional[tuple[int, Dict[str, Any]]]:
+        """Record `cache` as pending; if due (or forced), prune and return `(seq, snapshot)`."""
+        return self._state.prepare_write(cache, force)
+
+    def write_snapshot(self, seq: int, snapshot: Dict[str, Any]) -> None:
+        """Serialize and atomically write `snapshot` unless a newer sequence already wrote."""
+        self._state.write_snapshot(seq, snapshot)
+
+    def save(self, cache: Dict[str, Any], force: bool = False) -> None:
+        self._state.save(cache, force)
+
+    def take_pending(self) -> Optional[tuple[int, Dict[str, Any]]]:
+        return self._state.take_pending()
+
+    def detach(self) -> None:
+        self._finalizer.detach()
+
+    def flush(self) -> None:
+        self._state.flush()
 
 
 def _check_cached_auth(cache: Dict[str, Any], sandbox_id: str) -> Optional[Dict[str, Any]]:
@@ -2153,17 +2332,15 @@ class SandboxAuthCache:
         self._cache_file = cache_file_path
         self.client = client
         self._lock = threading.Lock()
+        self._file = _AuthCacheFile(cache_file_path, owner_lock=self._lock)
         self._inflight: Dict[str, threading.Event] = {}
         self._auth_cache, needs_save = _load_auth_cache(self._cache_file)
         if needs_save:
             self._save_cache()
 
-    def _save_cache(self) -> None:
-        """Write current in-memory cache to disk. Must be called under self._lock."""
-        try:
-            _write_auth_cache(self._cache_file, json.dumps(self._auth_cache))
-        except Exception:
-            pass
+    def _save_cache(self, force: bool = False) -> None:
+        """Persist the in-memory cache (throttled). Must be called under self._lock."""
+        self._file.save(self._auth_cache, force)
 
     def get_or_refresh(self, sandbox_id: str) -> Dict[str, Any]:
         """Get cached auth or fetch a new token.
@@ -2221,7 +2398,7 @@ class SandboxAuthCache:
     def clear(self) -> None:
         with self._lock:
             self._auth_cache = {}
-            self._save_cache()
+            self._save_cache(force=True)
 
 
 class AsyncSandboxAuthCache:
@@ -2229,27 +2406,25 @@ class AsyncSandboxAuthCache:
 
     def __init__(self, cache_file_path: Any, client: Any) -> None:
         self._cache_file = cache_file_path
+        self._file = _AuthCacheFile(cache_file_path)
         self.client = client
         self._lock = asyncio.Lock()
         self._inflight: Dict[str, asyncio.Event] = {}
         self._auth_cache: Dict[str, Any] = {}
         self._loaded = False
 
-    async def _ensure_loaded(self) -> None:
+    async def _ensure_loaded(self) -> bool:
         if self._loaded:
-            return
+            return False
         self._auth_cache, needs_save = await asyncio.to_thread(_load_auth_cache, self._cache_file)
         self._loaded = True
-        if needs_save:
-            await self._save_cache()
+        return needs_save
 
-    async def _save_cache(self) -> None:
-        """Write current in-memory cache to disk. Must be called under self._lock."""
-        data = json.dumps(self._auth_cache)
-        try:
-            await asyncio.to_thread(_write_auth_cache, self._cache_file, data)
-        except Exception:
-            pass
+    async def _flush_snapshot(self, prepared: Optional[tuple[int, Dict[str, Any]]]) -> None:
+        """Write `prepared` off the event loop (must be called without holding `self._lock`)."""
+        if prepared is not None:
+            seq, snapshot = prepared
+            await asyncio.to_thread(self._file.write_snapshot, seq, snapshot)
 
     async def get_or_refresh(self, sandbox_id: str) -> Dict[str, Any]:
         """Get cached auth or fetch a new token.
@@ -2257,13 +2432,18 @@ class AsyncSandboxAuthCache:
         Coalesces concurrent requests for the same sandbox_id so only one
         auth POST is issued while others await the result.
         """
+        if not self._loaded:
+            load_prepared: Optional[tuple[int, Dict[str, Any]]] = None
+            async with self._lock:
+                if await self._ensure_loaded():
+                    load_prepared = self._file.prepare_write(self._auth_cache)
+            await self._flush_snapshot(load_prepared)
+
         while True:
             async with self._lock:
-                await self._ensure_loaded()
                 cached = _check_cached_auth(self._auth_cache, sandbox_id)
                 if cached:
                     return cached
-
                 if sandbox_id in self._inflight:
                     event = self._inflight[sandbox_id]
                 else:
@@ -2278,6 +2458,7 @@ class AsyncSandboxAuthCache:
                         return cached
                 continue
 
+            prepared: Optional[tuple[int, Dict[str, Any]]] = None
             try:
                 response = await self.client.request(
                     "POST",
@@ -2286,32 +2467,44 @@ class AsyncSandboxAuthCache:
                 )
                 async with self._lock:
                     self._auth_cache[sandbox_id] = response
-                    await self._save_cache()
-                return dict(response)
+                    prepared = self._file.prepare_write(self._auth_cache)
             finally:
                 async with self._lock:
                     ev = self._inflight.pop(sandbox_id, None)
                 if ev is not None:
                     ev.set()
+            await self._flush_snapshot(prepared)
+            return dict(response)
 
     async def set(self, sandbox_id: str, auth_info: Dict[str, Any]) -> None:
         async with self._lock:
             await self._ensure_loaded()
             self._auth_cache[sandbox_id] = auth_info
-            await self._save_cache()
+            prepared = self._file.prepare_write(self._auth_cache)
+        await self._flush_snapshot(prepared)
 
     async def invalidate(self, sandbox_id: str) -> None:
         """Drop cached auth for one sandbox (e.g. after a gateway 401)."""
+        prepared: Optional[tuple[int, Dict[str, Any]]] = None
         async with self._lock:
-            await self._ensure_loaded()
-            if self._auth_cache.pop(sandbox_id, None) is not None:
-                await self._save_cache()
+            needs_save = await self._ensure_loaded()
+            if self._auth_cache.pop(sandbox_id, None) is not None or needs_save:
+                prepared = self._file.prepare_write(self._auth_cache)
+        await self._flush_snapshot(prepared)
 
     async def clear(self) -> None:
         async with self._lock:
             self._auth_cache = {}
             self._loaded = True
-            await self._save_cache()
+            prepared = self._file.prepare_write(self._auth_cache, force=True)
+        await self._flush_snapshot(prepared)
+
+    async def aclose(self) -> None:
+        """Flush any pending throttled write off-loop and detach the finalizer."""
+        async with self._lock:
+            prepared = self._file.take_pending()
+        await self._flush_snapshot(prepared)
+        self._file.detach()
 
 
 def _is_waiting_for_image_build(sandbox: Sandbox | SandboxStatusSnapshot) -> bool:
@@ -2633,17 +2826,239 @@ class SandboxClient:
         return Sandbox.model_validate(response)
 
     def pause(self, sandbox_id: str) -> PausedSandbox:
-        """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously.
+        """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously
+        (``wait_for_pause`` waits for it).
 
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        response = self.client.request("POST", f"/sandbox/{sandbox_id}/pause")
+        response = self.client.request("POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True)
         return PausedSandbox.model_validate(response)
 
     def resume(self, sandbox_id: str) -> Sandbox:
-        """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously."""
+        """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously
+        (``wait_for_resume`` waits for it)."""
         response = self.client.request("POST", f"/sandbox/{sandbox_id}/resume")
         return Sandbox.model_validate(response)
+
+    def wait_for_pause(self, sandbox_id: str, timeout_seconds: float = 300) -> None:
+        """Wait until a requested pause leaves the sandbox PAUSED.
+
+        Concurrent waits share batched status lookups of up to 100 sandboxes and
+        back off like creation waits (1 s, growing to 10 s, jittered), so thousands
+        of waits stay near the platform's status rate limit; a rate-limited lookup
+        is retried until ``timeout_seconds``. Raises RuntimeError when the pause
+        failed (the sandbox keeps running), SandboxNotRunningError when the sandbox stopped, and
+        TimeoutError on expiry."""
+        self._wait_for_lifecycle_status(sandbox_id, "PAUSED", timeout_seconds)
+
+    def wait_for_resume(self, sandbox_id: str, timeout_seconds: float = 300) -> None:
+        """Wait until a requested resume leaves the sandbox RUNNING.
+
+        Concurrent waits share batched status lookups of up to 100 sandboxes and
+        back off like creation waits (1 s, growing to 10 s, jittered), so thousands
+        of waits stay near the platform's status rate limit; a rate-limited lookup
+        is retried until ``timeout_seconds``. Raises RuntimeError when the resume
+        failed (the sandbox stays paused), SandboxNotRunningError when the sandbox stopped, and
+        TimeoutError on expiry."""
+        self._wait_for_lifecycle_status(sandbox_id, "RUNNING", timeout_seconds)
+
+    def _wait_for_lifecycle_status(
+        self, sandbox_id: str, status: str, timeout_seconds: float
+    ) -> None:
+        _check_wait_timeout(timeout_seconds)
+        deadline = time.monotonic() + timeout_seconds
+        poll_index = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Sandbox {sandbox_id} did not reach {status} within {timeout_seconds:g}s"
+                )
+            # Sleep first: the request was just accepted, so an immediate lookup
+            # would only spend rate limit.
+            time.sleep(min(_creation_poll_delay(poll_index), remaining))
+            poll_index += 1
+            try:
+                sandbox = self._sandbox_status_batcher.get(sandbox_id)
+            except APIError as error:
+                if not _is_rate_limited(error):
+                    raise
+                continue
+            if _reached_lifecycle_status(sandbox_id, sandbox, status):
+                return
+
+    def fork(
+        self,
+        sandbox_id: str,
+        *,
+        name: Optional[str] = None,
+        timeout_minutes: Optional[int] = None,
+        labels: Optional[List[str]] = None,
+        cpu_cores: Optional[float] = None,
+        memory_gb: Optional[float] = None,
+        with_memory: bool = False,
+        timeout_seconds: float = 300,
+    ) -> Sandbox:
+        """Fork a running sandbox into a new sandbox that keeps its filesystem.
+
+        By default the source's disk is checkpointed, the wait runs until the
+        checkpoint is DURABLE, and the new sandbox takes the source's team,
+        region, shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
+        timeout, and labels; the source keeps running.
+
+        With ``with_memory=True`` the fork also continues the source's memory
+        and processes: the source is paused, the fork is created from that pause
+        with ``restore_memory=True``, and the source is resumed. That fork takes
+        the paused sandbox's shape, environment, and secrets, so ``cpu_cores``
+        and ``memory_gb`` are rejected. Pause and resume are asynchronous: the
+        source stays PAUSED until the platform reports it RUNNING, and a pause
+        wait that times out may still complete afterwards. The create is accepted
+        without waiting for the new sandbox to run; wait with
+        ``wait_for_creation``.
+
+        ``timeout_seconds`` bounds the checkpoint or pause wait; ``name`` defaults
+        to the source's name plus ``-fork``, and ``timeout_minutes`` and
+        ``labels`` to the source's. If a memory fork's pause wait or create
+        fails, the source is resumed on a best-effort basis; an error from that
+        resume is appended to the original one with the source's id. If the
+        create succeeds but the source does not resume, the raised error names
+        the new sandbox so it can be deleted. If the pause request itself fails
+        or its response is lost, the source may still become PAUSED: resume it
+        with ``resume`` (``prime sandbox resume <id>``). A memory fork copies
+        userspace random state and any keys or tokens already in the guest's
+        memory, so rekey or regenerate them in the workload.
+        """
+        _validate_fork_arguments(with_memory, cpu_cores, memory_gb, timeout_seconds)
+        if not with_memory:
+            source = self.get(sandbox_id)
+            checkpoint = self.checkpoint(sandbox_id)
+            checkpoint = self.wait_for_checkpoint(checkpoint.id, timeout_seconds=timeout_seconds)
+            return self.create(
+                CreateSandboxRequest(
+                    name=name or f"{source.name}-fork",
+                    checkpoint_id=checkpoint.id,
+                    team_id=source.team_id,
+                    region=source.region,
+                    cpu_cores=source.cpu_cores if cpu_cores is None else cpu_cores,
+                    memory_gb=source.memory_gb if memory_gb is None else memory_gb,
+                    gpu_count=source.gpu_count,
+                    gpu_type=source.gpu_type,
+                    timeout_minutes=(
+                        source.timeout_minutes if timeout_minutes is None else timeout_minutes
+                    ),
+                    labels=source.labels if labels is None else labels,
+                )
+            )
+        source, _ = self._pause_and_wait(sandbox_id, timeout_seconds)
+        request = CreateSandboxRequest(
+            name=name or f"{source.name}-fork",
+            checkpoint_id=source.checkpoint_id,
+            restore_memory=True,
+            team_id=source.team_id,
+            timeout_minutes=(
+                source.timeout_minutes if timeout_minutes is None else timeout_minutes
+            ),
+            labels=source.labels if labels is None else labels,
+        )
+        try:
+            forked = self.create(request)
+        except BaseException as error:
+            try:
+                self.resume(sandbox_id)
+            except Exception as resume_error:
+                if isinstance(error, Exception):
+                    raise _error_with_hint(
+                        error,
+                        f"the cleanup resume of sandbox {sandbox_id} failed "
+                        f"({resume_error}); if it is PAUSED, resume it with "
+                        f"'prime sandbox resume {sandbox_id}' (or resume())",
+                    )
+            raise
+        try:
+            self.resume(sandbox_id)
+        except Exception as resume_error:
+            raise _error_with_hint(
+                resume_error,
+                f"the fork {forked.id} was created but sandbox {sandbox_id} did not "
+                f"resume; retry with 'prime sandbox resume {sandbox_id}' (resume()), "
+                f"or delete the fork with delete()",
+            )
+        return forked
+
+    def _pause_and_wait(
+        self, sandbox_id: str, timeout_seconds: float
+    ) -> tuple[PausedSandbox, SandboxCheckpoint]:
+        """Pause a sandbox and wait until its memory checkpoint is restorable.
+
+        Returns the pause response and the checkpoint observed while the source
+        became PAUSED. If the wait fails, the source is resumed on a best-effort
+        basis and a failed cleanup resume is appended to the original error."""
+        try:
+            source = self.pause(sandbox_id)
+        except Exception as error:
+            raise _error_with_hint(
+                error,
+                f"the pause request for sandbox {sandbox_id} may have been accepted and "
+                f"may finish later; if the sandbox becomes PAUSED, resume it with "
+                f"'prime sandbox resume {sandbox_id}' (or resume())",
+            )
+        try:
+            return source, self._wait_for_pause_checkpoint(
+                sandbox_id, source.checkpoint_id, timeout_seconds
+            )
+        except BaseException as error:
+            try:
+                self.resume(sandbox_id)
+            except Exception as resume_error:
+                if isinstance(error, Exception):
+                    raise _error_with_hint(
+                        error,
+                        f"the cleanup resume of sandbox {sandbox_id} failed "
+                        f"({resume_error}); if it is PAUSED, resume it with "
+                        f"'prime sandbox resume {sandbox_id}' (or resume())",
+                    )
+            raise
+
+    def _wait_for_pause_checkpoint(
+        self, sandbox_id: str, checkpoint_id: str, timeout_seconds: float
+    ) -> SandboxCheckpoint:
+        """Wait until the pause checkpoint holds its memory and the source is PAUSED."""
+        deadline = time.monotonic() + timeout_seconds
+        phase_start = time.monotonic()
+        slow_index = 0
+        while time.monotonic() < deadline:
+            checkpoint = self._checkpoint_batcher.get(checkpoint_id)
+            if checkpoint.state in ("FAILED", "DELETING"):
+                raise RuntimeError(
+                    f"Pause checkpoint {checkpoint_id} cannot be restored "
+                    f"(state={checkpoint.state}): {checkpoint.error or 'no error details'}"
+                )
+            if checkpoint.state in _PAUSE_RESTORABLE_STATES:
+                sandbox = self._sandbox_status_batcher.get(sandbox_id)
+                if sandbox.status == "PAUSED":
+                    return checkpoint
+                if sandbox.status in ("ERROR", "TERMINATED", "TIMEOUT"):
+                    _raise_not_running_error(
+                        sandbox_id,
+                        {
+                            "status": sandbox.status,
+                            "error_type": sandbox.error_type,
+                            "error_message": sandbox.error_message,
+                        },
+                    )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if time.monotonic() - phase_start >= CHECKPOINT_POLL_FAST_WINDOW:
+                time.sleep(min(_creation_poll_delay(slow_index), remaining))
+                slow_index += 1
+            else:
+                time.sleep(min(_jittered_poll_delay(CHECKPOINT_POLL_FAST_DELAY), remaining))
+        raise TimeoutError(
+            f"Sandbox {sandbox_id} did not finish pausing within {timeout_seconds:g}s; "
+            f"the pause may still complete (checkpoint {checkpoint_id}), and if it "
+            "does the source stays PAUSED until resumed"
+        )
 
     def checkpoint(self, sandbox_id: str, ttl_seconds: Optional[int] = None) -> SandboxCheckpoint:
         """Request a filesystem checkpoint; use wait_for_checkpoint before restoring.
@@ -2657,6 +3072,85 @@ class SandboxClient:
             response = self.client.request("POST", path)
         return SandboxCheckpoint.model_validate(response)
 
+    def snapshot(self, sandbox_id: str, *, timeout_seconds: float = 300) -> SandboxCheckpoint:
+        """Capture a memory snapshot of a running sandbox; the sandbox keeps running.
+
+        The platform pauses the VM for a few seconds while it captures memory and
+        disk into a checkpoint, then resumes the same VM, so the sandbox stays
+        RUNNING throughout. The wait runs until that checkpoint is FROZEN or
+        DURABLE. On a platform without the snapshot endpoint, the source is
+        instead paused, the wait also runs until it is PAUSED, and it is resumed
+        (accepted asynchronously; it reaches RUNNING when the platform reports
+        it). The returned checkpoint is the one observed then, so it is not
+        necessarily DURABLE: a non-durable snapshot is restorable on the
+        snapshotted node while the source exists, and ``wait_for_checkpoint``
+        waits for disk durability, not proof that the memory snapshot was
+        stored. ``timeout_seconds`` bounds the wait.
+
+        No sandbox is created. Restore the checkpoint with ``create`` and
+        ``restore_memory=True``, which creates a new sandbox and needs the source
+        sandbox record to exist. A pause checkpoint has no TTL. GPU sandboxes and
+        sandboxes with volumes cannot be snapshotted. A memory snapshot copies
+        userspace random state and any keys or tokens already in the guest's
+        memory, so rekey or regenerate them in the workload. If the source does
+        not resume after the capture, the raised error names the checkpoint and
+        the source.
+        """
+        _validate_timeout(timeout_seconds)
+        try:
+            response = self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/snapshot", idempotent_post=True
+            )
+        except APIError as error:
+            if not _snapshot_route_missing(error):
+                raise
+            return self._snapshot_by_pause(sandbox_id, timeout_seconds)
+        checkpoint = SandboxCheckpoint.model_validate(response)
+        return self._wait_for_snapshot_checkpoint(checkpoint.id, timeout_seconds)
+
+    def _wait_for_snapshot_checkpoint(
+        self, checkpoint_id: str, timeout_seconds: float
+    ) -> SandboxCheckpoint:
+        """Wait until a snapshot checkpoint holds its memory (FROZEN or DURABLE)."""
+        deadline = time.monotonic() + timeout_seconds
+        phase_start = time.monotonic()
+        slow_index = 0
+        while time.monotonic() < deadline:
+            checkpoint = self._checkpoint_batcher.get(checkpoint_id)
+            if checkpoint.state in ("FAILED", "DELETING"):
+                raise RuntimeError(
+                    f"Snapshot checkpoint {checkpoint_id} cannot be restored "
+                    f"(state={checkpoint.state}): {checkpoint.error or 'no error details'}"
+                )
+            if checkpoint.state in _PAUSE_RESTORABLE_STATES:
+                return checkpoint
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if time.monotonic() - phase_start >= CHECKPOINT_POLL_FAST_WINDOW:
+                time.sleep(min(_creation_poll_delay(slow_index), remaining))
+                slow_index += 1
+            else:
+                time.sleep(min(_jittered_poll_delay(CHECKPOINT_POLL_FAST_DELAY), remaining))
+        raise TimeoutError(
+            f"Snapshot checkpoint {checkpoint_id} was not captured within "
+            f"{timeout_seconds:g}s; it may still complete, and the sandbox keeps running"
+        )
+
+    def _snapshot_by_pause(self, sandbox_id: str, timeout_seconds: float) -> SandboxCheckpoint:
+        """Snapshot through pause and resume, for a platform without the snapshot endpoint."""
+        _, checkpoint = self._pause_and_wait(sandbox_id, timeout_seconds)
+        try:
+            self.resume(sandbox_id)
+        except Exception as error:
+            raise _error_with_hint(
+                error,
+                f"snapshot checkpoint {checkpoint.id} was captured and stays restorable, "
+                f"but sandbox {sandbox_id} did not resume; retry with "
+                f"'prime sandbox resume {sandbox_id}' (or resume())",
+            )
+        return checkpoint
+
     def list_all_checkpoints(
         self,
         team_id: Optional[str] = None,
@@ -2665,20 +3159,26 @@ class SandboxClient:
         created_before: Optional[datetime] = None,
         user_id: Optional[str] = None,
         labels: Optional[List[str]] = None,
+        limit: Optional[int] = None,
     ) -> List[SandboxCheckpoint]:
         """List every rootfs checkpoint of your account (or team_id), oldest first.
 
         Includes checkpoints of deleted sandboxes. user_id keeps one creator's
         checkpoints; labels keeps those whose sandbox had ALL these labels.
+        limit stops after that many (oldest first) instead of paging through all.
         """
         team_id = team_id if team_id is not None else self.client.config.team_id
         params = _owner_checkpoint_params(
             team_id, sandbox_id, states, created_before, user_id, labels
         )
+        if limit is not None:
+            params["limit"] = min(limit, 500)
         results: List[SandboxCheckpoint] = []
         while True:
             response = self.client.request("GET", "/sandbox/checkpoints", params=params)
             results += [SandboxCheckpoint.model_validate(c) for c in response["checkpoints"]]
+            if limit is not None and len(results) >= limit:
+                return results[:limit]
             if not response.get("next_cursor"):
                 return results
             params["cursor"] = response["next_cursor"]
@@ -2803,6 +3303,10 @@ class SandboxClient:
         DELETING, or a failed merge (merge_error in the message) and
         TimeoutError on expiry.
         In-flight requests follow the API client's timeout and retry policy.
+        A rate-limited lookup (HTTP 429) does not end the wait: it keeps
+        polling until timeout_seconds, with creation's slower backoff (up to
+        10 s) from then on, so thousands of concurrent waits do not fail when
+        they spend the token's checkpoint lookup budget.
         """
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and greater than zero")
@@ -2812,34 +3316,46 @@ class SandboxClient:
         slow_index = 0
         merge_phase = False
         merge_pending = False
+        rate_limited = False
         while time.monotonic() < deadline:
-            checkpoint = self._checkpoint_batcher.get(checkpoint_id)
-            if checkpoint.state == "DURABLE":
-                if checkpoint.merge == "failed":
+            try:
+                checkpoint = self._checkpoint_batcher.get(checkpoint_id)
+            except APIError as error:
+                if not _is_rate_limited(error):
+                    raise
+                # The token's lookup budget is spent, not the checkpoint:
+                # keep waiting, at the slower creation backoff from here on.
+                rate_limited = True
+            else:
+                if checkpoint.state == "DURABLE":
+                    if checkpoint.merge == "failed":
+                        raise RuntimeError(
+                            f"Checkpoint {checkpoint_id}'s volume merge failed: "
+                            f"{checkpoint.merge_error or 'no error details'}"
+                        )
+                    if checkpoint.merge != "pending":
+                        return checkpoint
+                    if not merge_phase:
+                        # The volume merge is a fresh server phase with its own
+                        # short budget, so re-arm the fast cadence for it once.
+                        merge_phase = True
+                        phase_start = time.monotonic()
+                        slow_index = 0
+                    merge_pending = True
+                elif checkpoint.state in ("FAILED", "DELETING"):
                     raise RuntimeError(
-                        f"Checkpoint {checkpoint_id}'s volume merge failed: "
-                        f"{checkpoint.merge_error or 'no error details'}"
+                        f"Checkpoint {checkpoint_id} cannot become durable "
+                        f"(state={checkpoint.state}): "
+                        f"{checkpoint.error or 'no error details'}"
                     )
-                if checkpoint.merge != "pending":
-                    return checkpoint
-                if not merge_phase:
-                    # The volume merge is a fresh server phase with its own
-                    # short budget, so re-arm the fast cadence for it once.
-                    merge_phase = True
-                    phase_start = time.monotonic()
-                    slow_index = 0
-                merge_pending = True
-            elif checkpoint.state in ("FAILED", "DELETING"):
-                raise RuntimeError(
-                    f"Checkpoint {checkpoint_id} cannot become durable "
-                    f"(state={checkpoint.state}): "
-                    f"{checkpoint.error or 'no error details'}"
-                )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            if time.monotonic() - phase_start >= CHECKPOINT_POLL_FAST_WINDOW:
+            if rate_limited:
                 time.sleep(min(_creation_poll_delay(slow_index), remaining))
+                slow_index += 1
+            elif time.monotonic() - phase_start >= CHECKPOINT_POLL_FAST_WINDOW:
+                time.sleep(min(_checkpoint_poll_delay(slow_index), remaining))
                 slow_index += 1
             else:
                 time.sleep(min(_jittered_poll_delay(CHECKPOINT_POLL_FAST_DELAY), remaining))
@@ -3034,6 +3550,40 @@ class SandboxClient:
     def remove_lan_member(self, network_id: str, sandbox_id: str) -> None:
         """Remove a sandbox from a LAN network."""
         self.client.request("DELETE", f"/sandbox/networks/{network_id}/members/{sandbox_id}")
+
+    def pause_lan_network(self, network_id: str) -> LanNetworkCheckpoint:
+        """Pause every member of a LAN network together, so their pause checkpoints
+        form a consistent cut: every member's pause is queued, or none is. Members
+        pause on their own; a member's resume is refused until every member's pause
+        has finished (``status`` leaves ``PENDING``)."""
+        response = self.client.request("POST", f"/sandbox/networks/{network_id}/pause")
+        return LanNetworkCheckpoint.model_validate(response)
+
+    def resume_lan_network(self, network_id: str, network_checkpoint_id: str) -> LanNetworkResume:
+        """Resume every paused member of a LAN network from one network checkpoint.
+        Not atomic: when a member is refused, the others still resume and this raises
+        ``APIError`` listing both; calling it again resumes only the members still
+        paused."""
+        response = self.client.request(
+            "POST",
+            f"/sandbox/networks/{network_id}/resume",
+            json={"network_checkpoint_id": network_checkpoint_id},
+        )
+        return LanNetworkResume.model_validate(response)
+
+    def list_lan_network_checkpoints(self, network_id: str) -> List[LanNetworkCheckpoint]:
+        """List a LAN network's network checkpoints, newest first."""
+        response = self.client.request("GET", f"/sandbox/networks/{network_id}/checkpoints")
+        return [LanNetworkCheckpoint.model_validate(c) for c in response["checkpoints"]]
+
+    def get_lan_network_checkpoint(
+        self, network_id: str, network_checkpoint_id: str
+    ) -> LanNetworkCheckpoint:
+        """Get one network checkpoint with its status and member checkpoints."""
+        response = self.client.request(
+            "GET", f"/sandbox/networks/{network_id}/checkpoints/{network_checkpoint_id}"
+        )
+        return LanNetworkCheckpoint.model_validate(response)
 
     def create_ssh_session(
         self, sandbox_id: str, public_key: str, ttl_seconds: Optional[int] = None
@@ -4507,17 +5057,245 @@ class AsyncSandboxClient:
         return Sandbox.model_validate(response)
 
     async def pause(self, sandbox_id: str) -> PausedSandbox:
-        """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously.
+        """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously
+        (``wait_for_pause`` waits for it).
 
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        response = await self.client.request("POST", f"/sandbox/{sandbox_id}/pause")
+        response = await self.client.request(
+            "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
+        )
         return PausedSandbox.model_validate(response)
 
     async def resume(self, sandbox_id: str) -> Sandbox:
-        """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously."""
+        """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously
+        (``wait_for_resume`` waits for it)."""
         response = await self.client.request("POST", f"/sandbox/{sandbox_id}/resume")
         return Sandbox.model_validate(response)
+
+    async def wait_for_pause(self, sandbox_id: str, timeout_seconds: float = 300) -> None:
+        """Wait until a requested pause leaves the sandbox PAUSED.
+
+        Concurrent waits share batched status lookups of up to 100 sandboxes and
+        back off like creation waits (1 s, growing to 10 s, jittered), so thousands
+        of waits stay near the platform's status rate limit; a rate-limited lookup
+        is retried until ``timeout_seconds``. Raises RuntimeError when the pause
+        failed (the sandbox keeps running), SandboxNotRunningError when the sandbox stopped, and
+        TimeoutError on expiry."""
+        await self._wait_for_lifecycle_status(sandbox_id, "PAUSED", timeout_seconds)
+
+    async def wait_for_resume(self, sandbox_id: str, timeout_seconds: float = 300) -> None:
+        """Wait until a requested resume leaves the sandbox RUNNING.
+
+        Concurrent waits share batched status lookups of up to 100 sandboxes and
+        back off like creation waits (1 s, growing to 10 s, jittered), so thousands
+        of waits stay near the platform's status rate limit; a rate-limited lookup
+        is retried until ``timeout_seconds``. Raises RuntimeError when the resume
+        failed (the sandbox stays paused), SandboxNotRunningError when the sandbox stopped, and
+        TimeoutError on expiry."""
+        await self._wait_for_lifecycle_status(sandbox_id, "RUNNING", timeout_seconds)
+
+    async def _wait_for_lifecycle_status(
+        self, sandbox_id: str, status: str, timeout_seconds: float
+    ) -> None:
+        _check_wait_timeout(timeout_seconds)
+        deadline = time.monotonic() + timeout_seconds
+        poll_index = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Sandbox {sandbox_id} did not reach {status} within {timeout_seconds:g}s"
+                )
+            # Sleep first: the request was just accepted, so an immediate lookup
+            # would only spend rate limit.
+            await asyncio.sleep(min(_creation_poll_delay(poll_index), remaining))
+            poll_index += 1
+            try:
+                sandbox = await self._sandbox_status_batcher.get(sandbox_id)
+            except APIError as error:
+                if not _is_rate_limited(error):
+                    raise
+                continue
+            if _reached_lifecycle_status(sandbox_id, sandbox, status):
+                return
+
+    async def fork(
+        self,
+        sandbox_id: str,
+        *,
+        name: Optional[str] = None,
+        timeout_minutes: Optional[int] = None,
+        labels: Optional[List[str]] = None,
+        cpu_cores: Optional[float] = None,
+        memory_gb: Optional[float] = None,
+        with_memory: bool = False,
+        timeout_seconds: float = 300,
+    ) -> Sandbox:
+        """Fork a running sandbox into a new sandbox that keeps its filesystem.
+
+        By default the source's disk is checkpointed, the wait runs until the
+        checkpoint is DURABLE, and the new sandbox takes the source's team,
+        region, shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
+        timeout, and labels; the source keeps running.
+
+        With ``with_memory=True`` the fork also continues the source's memory
+        and processes: the source is paused, the fork is created from that pause
+        with ``restore_memory=True``, and the source is resumed. That fork takes
+        the paused sandbox's shape, environment, and secrets, so ``cpu_cores``
+        and ``memory_gb`` are rejected. Pause and resume are asynchronous: the
+        source stays PAUSED until the platform reports it RUNNING, and a pause
+        wait that times out may still complete afterwards. The create is accepted
+        without waiting for the new sandbox to run; wait with
+        ``wait_for_creation``.
+
+        ``timeout_seconds`` bounds the checkpoint or pause wait; ``name`` defaults
+        to the source's name plus ``-fork``, and ``timeout_minutes`` and
+        ``labels`` to the source's. If a memory fork's pause wait or create
+        fails, the source is resumed on a best-effort basis; an error from that
+        resume is appended to the original one with the source's id. If the
+        create succeeds but the source does not resume, the raised error names
+        the new sandbox so it can be deleted. If the pause request itself fails
+        or its response is lost, the source may still become PAUSED: resume it
+        with ``resume`` (``prime sandbox resume <id>``). A memory fork copies
+        userspace random state and any keys or tokens already in the guest's
+        memory, so rekey or regenerate them in the workload.
+        """
+        _validate_fork_arguments(with_memory, cpu_cores, memory_gb, timeout_seconds)
+        if not with_memory:
+            source = await self.get(sandbox_id)
+            checkpoint = await self.checkpoint(sandbox_id)
+            checkpoint = await self.wait_for_checkpoint(
+                checkpoint.id, timeout_seconds=timeout_seconds
+            )
+            return await self.create(
+                CreateSandboxRequest(
+                    name=name or f"{source.name}-fork",
+                    checkpoint_id=checkpoint.id,
+                    team_id=source.team_id,
+                    region=source.region,
+                    cpu_cores=source.cpu_cores if cpu_cores is None else cpu_cores,
+                    memory_gb=source.memory_gb if memory_gb is None else memory_gb,
+                    gpu_count=source.gpu_count,
+                    gpu_type=source.gpu_type,
+                    timeout_minutes=(
+                        source.timeout_minutes if timeout_minutes is None else timeout_minutes
+                    ),
+                    labels=source.labels if labels is None else labels,
+                )
+            )
+        source, _ = await self._pause_and_wait(sandbox_id, timeout_seconds)
+        request = CreateSandboxRequest(
+            name=name or f"{source.name}-fork",
+            checkpoint_id=source.checkpoint_id,
+            restore_memory=True,
+            team_id=source.team_id,
+            timeout_minutes=(
+                source.timeout_minutes if timeout_minutes is None else timeout_minutes
+            ),
+            labels=source.labels if labels is None else labels,
+        )
+        try:
+            forked = await self.create(request)
+        except BaseException as error:
+            try:
+                await self.resume(sandbox_id)
+            except Exception as resume_error:
+                if isinstance(error, Exception):
+                    raise _error_with_hint(
+                        error,
+                        f"the cleanup resume of sandbox {sandbox_id} failed "
+                        f"({resume_error}); if it is PAUSED, resume it with "
+                        f"'prime sandbox resume {sandbox_id}' (or resume())",
+                    )
+            raise
+        try:
+            await self.resume(sandbox_id)
+        except Exception as resume_error:
+            raise _error_with_hint(
+                resume_error,
+                f"the fork {forked.id} was created but sandbox {sandbox_id} did not "
+                f"resume; retry with 'prime sandbox resume {sandbox_id}' (resume()), "
+                f"or delete the fork with delete()",
+            )
+        return forked
+
+    async def _pause_and_wait(
+        self, sandbox_id: str, timeout_seconds: float
+    ) -> tuple[PausedSandbox, SandboxCheckpoint]:
+        """Pause a sandbox and wait until its memory checkpoint is restorable.
+
+        Returns the pause response and the checkpoint observed while the source
+        became PAUSED. If the wait fails, the source is resumed on a best-effort
+        basis and a failed cleanup resume is appended to the original error."""
+        try:
+            source = await self.pause(sandbox_id)
+        except Exception as error:
+            raise _error_with_hint(
+                error,
+                f"the pause request for sandbox {sandbox_id} may have been accepted and "
+                f"may finish later; if the sandbox becomes PAUSED, resume it with "
+                f"'prime sandbox resume {sandbox_id}' (or resume())",
+            )
+        try:
+            return source, await self._wait_for_pause_checkpoint(
+                sandbox_id, source.checkpoint_id, timeout_seconds
+            )
+        except BaseException as error:
+            try:
+                await self.resume(sandbox_id)
+            except Exception as resume_error:
+                if isinstance(error, Exception):
+                    raise _error_with_hint(
+                        error,
+                        f"the cleanup resume of sandbox {sandbox_id} failed "
+                        f"({resume_error}); if it is PAUSED, resume it with "
+                        f"'prime sandbox resume {sandbox_id}' (or resume())",
+                    )
+            raise
+
+    async def _wait_for_pause_checkpoint(
+        self, sandbox_id: str, checkpoint_id: str, timeout_seconds: float
+    ) -> SandboxCheckpoint:
+        """Wait until the pause checkpoint holds its memory and the source is PAUSED."""
+        deadline = time.monotonic() + timeout_seconds
+        phase_start = time.monotonic()
+        slow_index = 0
+        while time.monotonic() < deadline:
+            checkpoint = await self._checkpoint_batcher.get(checkpoint_id)
+            if checkpoint.state in ("FAILED", "DELETING"):
+                raise RuntimeError(
+                    f"Pause checkpoint {checkpoint_id} cannot be restored "
+                    f"(state={checkpoint.state}): {checkpoint.error or 'no error details'}"
+                )
+            if checkpoint.state in _PAUSE_RESTORABLE_STATES:
+                sandbox = await self._sandbox_status_batcher.get(sandbox_id)
+                if sandbox.status == "PAUSED":
+                    return checkpoint
+                if sandbox.status in ("ERROR", "TERMINATED", "TIMEOUT"):
+                    _raise_not_running_error(
+                        sandbox_id,
+                        {
+                            "status": sandbox.status,
+                            "error_type": sandbox.error_type,
+                            "error_message": sandbox.error_message,
+                        },
+                    )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if time.monotonic() - phase_start >= CHECKPOINT_POLL_FAST_WINDOW:
+                await asyncio.sleep(min(_creation_poll_delay(slow_index), remaining))
+                slow_index += 1
+            else:
+                await asyncio.sleep(
+                    min(_jittered_poll_delay(CHECKPOINT_POLL_FAST_DELAY), remaining)
+                )
+        raise TimeoutError(
+            f"Sandbox {sandbox_id} did not finish pausing within {timeout_seconds:g}s; "
+            f"the pause may still complete (checkpoint {checkpoint_id}), and if it "
+            "does the source stays PAUSED until resumed"
+        )
 
     async def checkpoint(
         self, sandbox_id: str, ttl_seconds: Optional[int] = None
@@ -4533,6 +5311,89 @@ class AsyncSandboxClient:
             response = await self.client.request("POST", path)
         return SandboxCheckpoint.model_validate(response)
 
+    async def snapshot(self, sandbox_id: str, *, timeout_seconds: float = 300) -> SandboxCheckpoint:
+        """Capture a memory snapshot of a running sandbox; the sandbox keeps running.
+
+        The platform pauses the VM for a few seconds while it captures memory and
+        disk into a checkpoint, then resumes the same VM, so the sandbox stays
+        RUNNING throughout. The wait runs until that checkpoint is FROZEN or
+        DURABLE. On a platform without the snapshot endpoint, the source is
+        instead paused, the wait also runs until it is PAUSED, and it is resumed
+        (accepted asynchronously; it reaches RUNNING when the platform reports
+        it). The returned checkpoint is the one observed then, so it is not
+        necessarily DURABLE: a non-durable snapshot is restorable on the
+        snapshotted node while the source exists, and ``wait_for_checkpoint``
+        waits for disk durability, not proof that the memory snapshot was
+        stored. ``timeout_seconds`` bounds the wait.
+
+        No sandbox is created. Restore the checkpoint with ``create`` and
+        ``restore_memory=True``, which creates a new sandbox and needs the source
+        sandbox record to exist. A pause checkpoint has no TTL. GPU sandboxes and
+        sandboxes with volumes cannot be snapshotted. A memory snapshot copies
+        userspace random state and any keys or tokens already in the guest's
+        memory, so rekey or regenerate them in the workload. If the source does
+        not resume after the capture, the raised error names the checkpoint and
+        the source.
+        """
+        _validate_timeout(timeout_seconds)
+        try:
+            response = await self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/snapshot", idempotent_post=True
+            )
+        except APIError as error:
+            if not _snapshot_route_missing(error):
+                raise
+            return await self._snapshot_by_pause(sandbox_id, timeout_seconds)
+        checkpoint = SandboxCheckpoint.model_validate(response)
+        return await self._wait_for_snapshot_checkpoint(checkpoint.id, timeout_seconds)
+
+    async def _wait_for_snapshot_checkpoint(
+        self, checkpoint_id: str, timeout_seconds: float
+    ) -> SandboxCheckpoint:
+        """Wait until a snapshot checkpoint holds its memory (FROZEN or DURABLE)."""
+        deadline = time.monotonic() + timeout_seconds
+        phase_start = time.monotonic()
+        slow_index = 0
+        while time.monotonic() < deadline:
+            checkpoint = await self._checkpoint_batcher.get(checkpoint_id)
+            if checkpoint.state in ("FAILED", "DELETING"):
+                raise RuntimeError(
+                    f"Snapshot checkpoint {checkpoint_id} cannot be restored "
+                    f"(state={checkpoint.state}): {checkpoint.error or 'no error details'}"
+                )
+            if checkpoint.state in _PAUSE_RESTORABLE_STATES:
+                return checkpoint
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if time.monotonic() - phase_start >= CHECKPOINT_POLL_FAST_WINDOW:
+                await asyncio.sleep(min(_creation_poll_delay(slow_index), remaining))
+                slow_index += 1
+            else:
+                await asyncio.sleep(
+                    min(_jittered_poll_delay(CHECKPOINT_POLL_FAST_DELAY), remaining)
+                )
+        raise TimeoutError(
+            f"Snapshot checkpoint {checkpoint_id} was not captured within "
+            f"{timeout_seconds:g}s; it may still complete, and the sandbox keeps running"
+        )
+
+    async def _snapshot_by_pause(
+        self, sandbox_id: str, timeout_seconds: float
+    ) -> SandboxCheckpoint:
+        """Snapshot through pause and resume, for a platform without the snapshot endpoint."""
+        _, checkpoint = await self._pause_and_wait(sandbox_id, timeout_seconds)
+        try:
+            await self.resume(sandbox_id)
+        except Exception as error:
+            raise _error_with_hint(
+                error,
+                f"snapshot checkpoint {checkpoint.id} was captured and stays restorable, "
+                f"but sandbox {sandbox_id} did not resume; retry with "
+                f"'prime sandbox resume {sandbox_id}' (or resume())",
+            )
+        return checkpoint
+
     async def list_all_checkpoints(
         self,
         team_id: Optional[str] = None,
@@ -4541,16 +5402,21 @@ class AsyncSandboxClient:
         created_before: Optional[datetime] = None,
         user_id: Optional[str] = None,
         labels: Optional[List[str]] = None,
+        limit: Optional[int] = None,
     ) -> List[SandboxCheckpoint]:
         """List every rootfs checkpoint of your account (or team_id), oldest first."""
         team_id = team_id if team_id is not None else self.client.config.team_id
         params = _owner_checkpoint_params(
             team_id, sandbox_id, states, created_before, user_id, labels
         )
+        if limit is not None:
+            params["limit"] = min(limit, 500)
         results: List[SandboxCheckpoint] = []
         while True:
             response = await self.client.request("GET", "/sandbox/checkpoints", params=params)
             results += [SandboxCheckpoint.model_validate(c) for c in response["checkpoints"]]
+            if limit is not None and len(results) >= limit:
+                return results[:limit]
             if not response.get("next_cursor"):
                 return results
             params["cursor"] = response["next_cursor"]
@@ -4667,6 +5533,10 @@ class AsyncSandboxClient:
         the checkpoint first reports a pending volume merge. Raises
         RuntimeError on FAILED or DELETING and TimeoutError on expiry.
         In-flight requests follow the API client's timeout and retry policy.
+        A rate-limited lookup (HTTP 429) does not end the wait: it keeps
+        polling until timeout_seconds, with creation's slower backoff (up to
+        10 s) from then on, so thousands of concurrent waits do not fail when
+        they spend the token's checkpoint lookup budget.
         """
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and greater than zero")
@@ -4676,34 +5546,46 @@ class AsyncSandboxClient:
         slow_index = 0
         merge_phase = False
         merge_pending = False
+        rate_limited = False
         while time.monotonic() < deadline:
-            checkpoint = await self._checkpoint_batcher.get(checkpoint_id)
-            if checkpoint.state == "DURABLE":
-                if checkpoint.merge == "failed":
+            try:
+                checkpoint = await self._checkpoint_batcher.get(checkpoint_id)
+            except APIError as error:
+                if not _is_rate_limited(error):
+                    raise
+                # The token's lookup budget is spent, not the checkpoint:
+                # keep waiting, at the slower creation backoff from here on.
+                rate_limited = True
+            else:
+                if checkpoint.state == "DURABLE":
+                    if checkpoint.merge == "failed":
+                        raise RuntimeError(
+                            f"Checkpoint {checkpoint_id}'s volume merge failed: "
+                            f"{checkpoint.merge_error or 'no error details'}"
+                        )
+                    if checkpoint.merge != "pending":
+                        return checkpoint
+                    if not merge_phase:
+                        # The volume merge is a fresh server phase with its own
+                        # short budget, so re-arm the fast cadence for it once.
+                        merge_phase = True
+                        phase_start = time.monotonic()
+                        slow_index = 0
+                    merge_pending = True
+                elif checkpoint.state in ("FAILED", "DELETING"):
                     raise RuntimeError(
-                        f"Checkpoint {checkpoint_id}'s volume merge failed: "
-                        f"{checkpoint.merge_error or 'no error details'}"
+                        f"Checkpoint {checkpoint_id} cannot become durable "
+                        f"(state={checkpoint.state}): "
+                        f"{checkpoint.error or 'no error details'}"
                     )
-                if checkpoint.merge != "pending":
-                    return checkpoint
-                if not merge_phase:
-                    # The volume merge is a fresh server phase with its own
-                    # short budget, so re-arm the fast cadence for it once.
-                    merge_phase = True
-                    phase_start = time.monotonic()
-                    slow_index = 0
-                merge_pending = True
-            elif checkpoint.state in ("FAILED", "DELETING"):
-                raise RuntimeError(
-                    f"Checkpoint {checkpoint_id} cannot become durable "
-                    f"(state={checkpoint.state}): "
-                    f"{checkpoint.error or 'no error details'}"
-                )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            if time.monotonic() - phase_start >= CHECKPOINT_POLL_FAST_WINDOW:
+            if rate_limited:
                 await asyncio.sleep(min(_creation_poll_delay(slow_index), remaining))
+                slow_index += 1
+            elif time.monotonic() - phase_start >= CHECKPOINT_POLL_FAST_WINDOW:
+                await asyncio.sleep(min(_checkpoint_poll_delay(slow_index), remaining))
                 slow_index += 1
             else:
                 await asyncio.sleep(
@@ -4912,6 +5794,42 @@ class AsyncSandboxClient:
         """Remove a sandbox from a LAN network."""
         await self.client.request("DELETE", f"/sandbox/networks/{network_id}/members/{sandbox_id}")
 
+    async def pause_lan_network(self, network_id: str) -> LanNetworkCheckpoint:
+        """Pause every member of a LAN network together, so their pause checkpoints
+        form a consistent cut: every member's pause is queued, or none is. Members
+        pause on their own; a member's resume is refused until every member's pause
+        has finished (``status`` leaves ``PENDING``)."""
+        response = await self.client.request("POST", f"/sandbox/networks/{network_id}/pause")
+        return LanNetworkCheckpoint.model_validate(response)
+
+    async def resume_lan_network(
+        self, network_id: str, network_checkpoint_id: str
+    ) -> LanNetworkResume:
+        """Resume every paused member of a LAN network from one network checkpoint.
+        Not atomic: when a member is refused, the others still resume and this raises
+        ``APIError`` listing both; calling it again resumes only the members still
+        paused."""
+        response = await self.client.request(
+            "POST",
+            f"/sandbox/networks/{network_id}/resume",
+            json={"network_checkpoint_id": network_checkpoint_id},
+        )
+        return LanNetworkResume.model_validate(response)
+
+    async def list_lan_network_checkpoints(self, network_id: str) -> List[LanNetworkCheckpoint]:
+        """List a LAN network's network checkpoints, newest first."""
+        response = await self.client.request("GET", f"/sandbox/networks/{network_id}/checkpoints")
+        return [LanNetworkCheckpoint.model_validate(c) for c in response["checkpoints"]]
+
+    async def get_lan_network_checkpoint(
+        self, network_id: str, network_checkpoint_id: str
+    ) -> LanNetworkCheckpoint:
+        """Get one network checkpoint with its status and member checkpoints."""
+        response = await self.client.request(
+            "GET", f"/sandbox/networks/{network_id}/checkpoints/{network_checkpoint_id}"
+        )
+        return LanNetworkCheckpoint.model_validate(response)
+
     async def create_ssh_session(
         self, sandbox_id: str, public_key: str, ttl_seconds: Optional[int] = None
     ) -> SSHSession:
@@ -5103,13 +6021,6 @@ class AsyncSandboxClient:
             if timeout is None
             else min(timeout * 1000, _LIVE_PROCESS_NO_TIMEOUT_MS)
         )
-
-        await self._auth_cache.get_or_refresh(sandbox_id)
-
-        auth = await self._auth_cache.get_or_refresh(sandbox_id)
-        gateway_url = auth["gateway_url"].rstrip("/")
-        base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
-        headers = {"Authorization": f"Bearer {auth['token']}"}
         # session_uuid is the Start idempotency key: re-issuing the same request
         # attaches to (or replays) the session instead of spawning a second
         # process.
@@ -5123,6 +6034,45 @@ class AsyncSandboxClient:
             after_sequence=0,
             user=user,
         )
+        return await self._live_process(sandbox_id, session_uuid, timeout_ms, start=request)
+
+    async def attach_process(
+        self, sandbox_id: str, session_uuid: str, timeout: Optional[int] = None
+    ) -> AsyncSandboxProcess:
+        """Attach to a live process that ``open_process`` started, by the handle's
+        ``session_uuid``: from another client, after the one that started it went away,
+        or in a sandbox created from a memory checkpoint of the one it started in.
+
+        The process keeps running while no client is attached. A sandboxd with output
+        replay sends the output it retains from the start of the process, and the
+        handle raises ProcessOutputLostError when part of it is gone. An older sandboxd
+        sends only the output from the attach on. A process that exited within
+        sandboxd's retention window reports its exit code. Pass the ``timeout`` the
+        process was opened with, since sandboxd applies the stream's deadline to the
+        process.
+        """
+        if timeout is not None and timeout <= 0:
+            raise ValueError("timeout must be a positive number of seconds")
+        timeout_ms = (
+            _LIVE_PROCESS_NO_TIMEOUT_MS
+            if timeout is None
+            else min(timeout * 1000, _LIVE_PROCESS_NO_TIMEOUT_MS)
+        )
+        return await self._live_process(sandbox_id, session_uuid, timeout_ms)
+
+    async def _live_process(
+        self,
+        sandbox_id: str,
+        session_uuid: str,
+        timeout_ms: int,
+        start: Optional[Message] = None,
+    ) -> AsyncSandboxProcess:
+        """Stream the live process ``session_uuid``: start it with ``start``, or
+        attach to it with Connect when ``start`` is None."""
+        auth = await self._auth_cache.get_or_refresh(sandbox_id)
+        gateway_url = auth["gateway_url"].rstrip("/")
+        base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
+        headers = {"Authorization": f"Bearer {auth['token']}"}
         # Lease one slot for the process lifetime, including reconnects. The
         # command pool limits long-lived streams per connection and leaves room
         # for control RPCs, without opening a connection for every command.
@@ -5142,8 +6092,18 @@ class AsyncSandboxClient:
                 http_client=http_client,
             )
             stream = rpc_client.execute_server_stream(
-                request=request,
-                method=COMMAND_SESSION_START_RPC_METHOD,
+                request=(
+                    build_command_session_connect_request(
+                        session_uuid=session_uuid, after_sequence=0
+                    )
+                    if start is None
+                    else start
+                ),
+                method=(
+                    COMMAND_SESSION_CONNECT_RPC_METHOD
+                    if start is None
+                    else COMMAND_SESSION_START_RPC_METHOD
+                ),
                 headers=headers,
                 timeout_ms=timeout_ms,
             )
@@ -5182,14 +6142,14 @@ class AsyncSandboxClient:
             # spawned, so retry Start (create-or-attach); afterwards Connect
             # re-attaches from the last output cursor, including after exit.
             # `started` is fixed for this invocation, so pick once.
-            if started:
+            if started or start is None:
                 method = COMMAND_SESSION_CONNECT_RPC_METHOD
                 reattach_request = build_command_session_connect_request(
                     session_uuid=session_uuid, after_sequence=after_sequence
                 )
             else:
                 method = COMMAND_SESSION_START_RPC_METHOD
-                reattach_request = request
+                reattach_request = start
             reauthed = False
             while True:
                 auth = await self._auth_cache.get_or_refresh(sandbox_id)
@@ -5229,6 +6189,8 @@ class AsyncSandboxClient:
                 transport=transport,
                 reconnect=reconnect,
                 release_transport=leases.close,
+                session_uuid=session_uuid,
+                attached=start is None,
             )
         except BaseException:
             leases.close()
@@ -6357,7 +7319,11 @@ class AsyncSandboxClient:
             for transport in self._command_transports:
                 await transport.aclose()
         finally:
-            await self.client.aclose()
+            try:
+                if isinstance(getattr(self, "_auth_cache", None), AsyncSandboxAuthCache):
+                    await self._auth_cache.aclose()
+            finally:
+                await self.client.aclose()
 
     async def aclose(self) -> None:
         """Close this client's batchers, leases, and gateway tasks."""

@@ -21,6 +21,7 @@ from prime_sandboxes import (
     EgressPolicyStatus,
     HeaderRule,
     LanNetwork,
+    LanNetworkCheckpoint,
     LanRule,
     LocalhostForward,
     PaymentRequiredError,
@@ -679,6 +680,102 @@ def lan_rules(
         _lan_error(exc)
 
 
+def _print_lan_network_checkpoint(checkpoint: LanNetworkCheckpoint, output: str) -> None:
+    if output == "json":
+        output_data_as_json(checkpoint.model_dump(mode="json"), console)
+        return
+    console.print(
+        f"Network checkpoint: [cyan]{escape(checkpoint.id)}[/cyan] "
+        f"({escape(checkpoint.status)}, network {escape(checkpoint.network_id)})"
+    )
+    if checkpoint.status == "PENDING":
+        console.print(
+            "[yellow]Members are still pausing; resumes are refused until every member "
+            "has paused.[/yellow]"
+        )
+    table = build_table(
+        "Members",
+        [("Sandbox", "cyan"), ("Checkpoint", "white"), ("State", "white"), ("Error", "white")],
+    )
+    for m in checkpoint.members:
+        table.add_row(
+            escape(m.sandbox_id), escape(m.checkpoint_id), escape(m.state), escape(m.error or "")
+        )
+    console.print(table)
+
+
+@network_app.command("pause", no_args_is_help=True)
+def lan_pause(
+    network_id: str,
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Pause every member of a network together, so their pause checkpoints form a
+    consistent cut. Resume them with 'network resume' once every member has paused."""
+    validate_output_format(output, console)
+    try:
+        checkpoint = SandboxClient(APIClient()).pause_lan_network(network_id)
+    except APIError as exc:
+        _lan_error(exc)
+    _print_lan_network_checkpoint(checkpoint, output)
+
+
+@network_app.command("resume", no_args_is_help=True)
+def lan_resume(
+    network_id: str,
+    network_checkpoint_id: str,
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Resume every paused member of a network from one network checkpoint. If a
+    member is refused, the others still resume; run it again to resume the rest."""
+    validate_output_format(output, console)
+    try:
+        resumed = SandboxClient(APIClient()).resume_lan_network(network_id, network_checkpoint_id)
+    except APIError as exc:
+        _lan_error(exc)
+    if output == "json":
+        output_data_as_json(resumed.model_dump(mode="json"), console)
+        return
+    console.print(f"Resuming: {escape(', '.join(resumed.sandbox_ids) or 'none')}")
+    if resumed.already_resumed_sandbox_ids:
+        console.print(f"Already resumed: {escape(', '.join(resumed.already_resumed_sandbox_ids))}")
+
+
+@network_app.command("checkpoints", no_args_is_help=True)
+def lan_checkpoints(
+    network_id: str,
+    network_checkpoint_id: Optional[str] = typer.Argument(
+        None, help="Show one network checkpoint with its members"
+    ),
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """List a network's checkpoints from network pauses, or show one."""
+    validate_output_format(output, console)
+    client = SandboxClient(APIClient())
+    try:
+        if network_checkpoint_id is not None:
+            checkpoint = client.get_lan_network_checkpoint(network_id, network_checkpoint_id)
+            _print_lan_network_checkpoint(checkpoint, output)
+            return
+        checkpoints = client.list_lan_network_checkpoints(network_id)
+    except APIError as exc:
+        _lan_error(exc)
+    if output == "json":
+        output_data_as_json(
+            {"checkpoints": [c.model_dump(mode="json") for c in checkpoints]}, console
+        )
+        return
+    if not checkpoints:
+        console.print("No network checkpoints found.")
+        return
+    table = build_table(
+        "Network checkpoints",
+        [("ID", "cyan"), ("Status", "white"), ("Members", "white"), ("Age", "white")],
+    )
+    for c in checkpoints:
+        table.add_row(escape(c.id), escape(c.status), str(len(c.members)), human_age(c.created_at))
+    console.print(table)
+
+
 def _parse_localhost_forward(raw: str) -> LocalhostForward:
     """Parse ``PORT:PEER_SANDBOX_ID``, e.g. ``5432:sbx-db``."""
     port, sep, peer = raw.partition(":")
@@ -737,7 +834,9 @@ app.add_typer(checkpoint_app, name="checkpoint")
 app.add_typer(sandbox_volumes_app, name="volumes")
 
 
-def _print_checkpoint(checkpoint: SandboxCheckpoint, output: str) -> None:
+def _print_checkpoint(
+    checkpoint: SandboxCheckpoint, output: str, *, memory_snapshot: bool = False
+) -> None:
     if output == "json":
         output_data_as_json(checkpoint.model_dump(mode="json"), console)
         return
@@ -745,6 +844,21 @@ def _print_checkpoint(checkpoint: SandboxCheckpoint, output: str) -> None:
     console.print(f"State: {escape(checkpoint.state)}")
     if checkpoint.error:
         console.print(f"Error: {escape(checkpoint.error)}")
+    elif memory_snapshot:
+        console.print(
+            "Memory snapshot captured. The source is resuming asynchronously; "
+            f"check with 'prime sandbox get {escape(checkpoint.sandbox_id)}'."
+        )
+        console.print(
+            f"Restore with 'prime sandbox checkpoint restore {escape(checkpoint.id)} --memory'."
+        )
+        if checkpoint.state != "DURABLE":
+            console.print(
+                "A non-DURABLE snapshot is usable on the pausing node while the source exists. "
+                "Wait for DURABLE "
+                f"('prime sandbox checkpoint get {escape(checkpoint.id)}') before deleting the "
+                "source; the public checkpoint model does not report whether memory is included."
+            )
     elif checkpoint.state != "DURABLE":
         console.print(
             "Restorable once DURABLE. Check with "
@@ -807,6 +921,12 @@ def checkpoint_list(
     label: Optional[List[str]] = typer.Option(
         None, "--label", "-l", help="Only checkpoints of sandboxes with this label (repeatable)"
     ),
+    limit: int = typer.Option(
+        100, "--limit", min=1, help="Account-wide: show at most this many, oldest first"
+    ),
+    all_: bool = typer.Option(
+        False, "--all", help="Account-wide: list every checkpoint (slow for large accounts)"
+    ),
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
     """List checkpoints of one sandbox, or of your whole account (incl. deleted sandboxes)."""
@@ -819,6 +939,7 @@ def checkpoint_list(
         )
         raise typer.Exit(1)
     client = SandboxClient(APIClient())
+    truncated = False
     try:
         if sandbox_id and not filtered:
             results = client.list_checkpoints(sandbox_id, checkpoint_id)
@@ -830,7 +951,11 @@ def checkpoint_list(
                 created_before=_older_than(older_than),
                 user_id=user_id,
                 labels=label,
+                # One extra tells whether more exist past the limit.
+                limit=None if all_ else limit + 1,
             )
+            truncated = len(results) > limit and not all_
+            results = results if all_ else results[:limit]
     except APIError as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
@@ -843,6 +968,8 @@ def checkpoint_list(
     # One sandbox: show lineage (Parent); account-wide: which sandbox it came from.
     # Expires only when some checkpoint has a TTL, to keep the table narrow.
     show_expiry = any(c.expires_at for c in results)
+    # Memory only when some checkpoint is a pause's, to keep the table narrow.
+    show_memory = any(c.has_memory for c in results)
     table = build_table(
         f"Checkpoints: {escape(sandbox_id or 'all sandboxes')}",
         [
@@ -850,29 +977,41 @@ def checkpoint_list(
             ("Parent" if sandbox_id else "Sandbox", "white"),
             ("State", "white"),
             ("Depth", "white"),
-            # Size is the quota measure (occupied bytes); Stored is the
-            # compressed billing metric — they differ by design.
+            # Size is the uncompressed disk data; Stored is the compressed disk
+            # plus any pause memory, the size counted against the storage limit.
             ("Size", "white"),
             ("Stored", "white"),
+            *([("Memory", "white")] if show_memory else []),
             ("Age", "white"),
             *([("Expires", "white")] if show_expiry else []),
             ("Error", "red"),
         ],
     )
     for c in results:
+        memory = [_mib(c.snapshot_bytes) if c.has_memory else "-"]
         expiry = [c.expires_at.strftime("%Y-%m-%d %H:%M UTC") if c.expires_at else "-"]
         table.add_row(
             escape(c.id),
             escape((c.parent_id or "-") if sandbox_id else c.sandbox_id),
             escape(c.state),
             str(c.depth),
-            f"{c.occupied_bytes / 1024**2:.1f} MiB",
-            f"{c.stored_bytes / 1024**2:.1f} MiB" if c.stored_bytes is not None else "-",
+            _mib(c.occupied_bytes),
+            _mib(c.total_stored_bytes),
+            *(memory if show_memory else []),
             human_age(c.created_at),
             *(expiry if show_expiry else []),
             escape(c.error or ""),
         )
     console.print(table)
+    if truncated:
+        console.print(
+            f"[yellow]Showing the oldest {limit}; narrow with --state/--older-than/--label, "
+            "or use --limit N / --all.[/yellow]"
+        )
+
+
+def _mib(size_bytes: Optional[int]) -> str:
+    return f"{size_bytes / 1024**2:.1f} MiB" if size_bytes is not None else "-"
 
 
 def _older_than(value: Optional[str]) -> Optional[datetime]:
@@ -904,7 +1043,11 @@ def checkpoint_get(
         console.print(f"Merge: {escape(checkpoint.merge)}")
         if checkpoint.merge_error:
             console.print(f"Merge error: {escape(checkpoint.merge_error)}")
-    console.print(f"Size: {checkpoint.occupied_bytes / 1024**2:.1f} MiB")
+    console.print(f"Size: {_mib(checkpoint.occupied_bytes)}")
+    stored = _mib(checkpoint.total_stored_bytes)
+    if checkpoint.has_memory:
+        stored += f" (incl. {_mib(checkpoint.snapshot_bytes)} memory)"
+    console.print(f"Stored: {stored}")
     if checkpoint.error:
         console.print(f"Error: {escape(checkpoint.error)}")
 
@@ -1058,10 +1201,24 @@ def checkpoint_restore(
             "sandbox continues from the paused state with its shape, environment and secrets"
         ),
     ),
+    volume: Optional[List[str]] = typer.Option(
+        None,
+        "--volume",
+        help=(
+            "Attach a volume as NAME:/mount/path[:ro|:rw], where NAME may be NAMESPACE/NAME "
+            "for another account's public volume. Can be specified multiple times."
+        ),
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
-    """Create a new sandbox from a checkpoint's disk, or with --memory fork a paused sandbox."""
+    """Create a new sandbox from a checkpoint's disk, or with --memory fork a paused sandbox.
+
+    A checkpoint holds only the root disk, so the new sandbox mounts no volume unless you pass
+    --volume. A volume is mounted at its latest published content, not the state at checkpoint
+    time. --volume cannot be combined with --memory.
+    """
     sandbox_name = name or f"restore-{checkpoint_id[:8]}"
+    volume_mounts = parse_volume_mount_specs(volume or [])
     try:
         shape = {
             field: value
@@ -1074,6 +1231,7 @@ def checkpoint_restore(
             restore_memory=True if memory else None,
             team_id=team_id,
             timeout_minutes=timeout_minutes,
+            volumes=volume_mounts or None,
             **shape,
         )
         if not confirm_or_skip(
@@ -1101,45 +1259,128 @@ def fork(
     timeout_minutes: Optional[int] = typer.Option(
         None, help="Timeout in minutes (default: source's)"
     ),
-    wait_timeout: float = typer.Option(300, help="Seconds to wait for the fork to be ready"),
+    wait_timeout: float = typer.Option(
+        300, help="Seconds to wait for the fork's snapshot to be ready"
+    ),
+    with_memory: bool = typer.Option(
+        False,
+        "--with-memory",
+        help=(
+            "Fork the source's memory and running processes too: pause it for the "
+            "snapshot, fork, then resume it asynchronously"
+        ),
+    ),
+    volume: Optional[List[str]] = typer.Option(
+        None,
+        "--volume",
+        help=(
+            "Attach a volume as NAME:/mount/path[:ro|:rw], where NAME may be NAMESPACE/NAME "
+            "for another account's public volume. Can be specified multiple times."
+        ),
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
-    """Fork a running sandbox into a new sandbox with the same filesystem."""
+    """Fork a running sandbox into a new sandbox with the same filesystem.
+
+    With --with-memory the fork also continues the source's processes, memory, and
+    disk; the source is paused for the snapshot and resumed afterwards.
+
+    A checkpoint holds only the root disk, so the fork mounts no volume unless you pass
+    --volume. A volume is mounted at its latest published content, not the state at
+    checkpoint time: sync the source first to include its unpublished writes.
+    --volume cannot be combined with --with-memory.
+    """
+    # Reject the incompatible options before any API request.
+    if with_memory and (cpu_cores is not None or memory_gb is not None):
+        console.print(
+            "[red]Error:[/red] --with-memory cannot be combined with --cpu-cores or "
+            "--memory-gb: a memory fork keeps the source's shape"
+        )
+        raise typer.Exit(1)
+    if with_memory and volume:
+        console.print("[red]Error:[/red] --with-memory cannot be combined with --volume")
+        raise typer.Exit(1)
+    volume_mounts = parse_volume_mount_specs(volume or [])
     client = SandboxClient(APIClient())
     try:
         source = client.get(sandbox_id)
         sandbox_name = name or f"{source.name}-fork"
         prompt = f"Fork sandbox {sandbox_id} into {sandbox_name}?"
+        if with_memory:
+            prompt += " The source is paused for the memory snapshot, then resumed asynchronously."
         if not confirm_or_skip(prompt, yes, default=True):
             return
-        with console.status("[bold blue]Forking sandbox...", spinner="dots"):
-            checkpoint = client.checkpoint(sandbox_id)
-            try:
-                checkpoint = client.wait_for_checkpoint(checkpoint.id, timeout_seconds=wait_timeout)
-            except TimeoutError as exc:
-                raise TimeoutError(
-                    f"Fork of {sandbox_id} was not ready within {wait_timeout:g}s"
-                ) from exc
-            except RuntimeError as exc:
-                raise RuntimeError(f"Fork of {sandbox_id} failed") from exc
-        request = CreateSandboxRequest(
-            name=sandbox_name,
-            checkpoint_id=checkpoint.id,
-            team_id=source.team_id,
-            region=source.region,
-            cpu_cores=cpu_cores if cpu_cores is not None else source.cpu_cores,
-            memory_gb=memory_gb if memory_gb is not None else source.memory_gb,
-            gpu_count=source.gpu_count,
-            gpu_type=source.gpu_type,
-            timeout_minutes=(
-                timeout_minutes if timeout_minutes is not None else source.timeout_minutes
-            ),
-            labels=source.labels,
-        )
-        with console.status("[bold blue]Forking sandbox...", spinner="dots"):
-            sandbox = client.create(request)
+        if with_memory:
+            with console.status("[bold blue]Forking sandbox...", spinner="dots"):
+                sandbox = client.fork(
+                    sandbox_id,
+                    name=sandbox_name,
+                    timeout_minutes=timeout_minutes,
+                    with_memory=True,
+                    timeout_seconds=wait_timeout,
+                )
+        else:
+            with console.status("[bold blue]Forking sandbox...", spinner="dots"):
+                checkpoint = client.checkpoint(sandbox_id)
+                try:
+                    checkpoint = client.wait_for_checkpoint(
+                        checkpoint.id, timeout_seconds=wait_timeout
+                    )
+                except TimeoutError as exc:
+                    raise TimeoutError(
+                        f"Fork of {sandbox_id} was not ready within {wait_timeout:g}s"
+                    ) from exc
+                except RuntimeError as exc:
+                    raise RuntimeError(f"Fork of {sandbox_id} failed") from exc
+            request = CreateSandboxRequest(
+                name=sandbox_name,
+                checkpoint_id=checkpoint.id,
+                team_id=source.team_id,
+                region=source.region,
+                cpu_cores=cpu_cores if cpu_cores is not None else source.cpu_cores,
+                memory_gb=memory_gb if memory_gb is not None else source.memory_gb,
+                gpu_count=source.gpu_count,
+                gpu_type=source.gpu_type,
+                timeout_minutes=(
+                    timeout_minutes if timeout_minutes is not None else source.timeout_minutes
+                ),
+                labels=source.labels,
+                volumes=volume_mounts or None,
+            )
+            with console.status("[bold blue]Forking sandbox...", spinner="dots"):
+                sandbox = client.create(request)
         console.print(f"[green]Successfully forked into sandbox {escape(sandbox.id)}[/green]")
         console.print(f"Use 'prime sandbox get {escape(sandbox.id)}' to check its status")
+    except (APIError, ValueError, RuntimeError, TimeoutError) as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
+
+
+@app.command("snapshot")
+def snapshot(
+    sandbox_id: str,
+    wait_timeout: float = typer.Option(
+        300,
+        "--wait-timeout",
+        help="Seconds to wait for the memory snapshot to be captured",
+    ),
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Capture a memory snapshot of a running sandbox; it keeps running.
+
+    The VM is paused for a few seconds while its memory and disk are captured, then
+    resumes; on a platform without direct snapshots the source is paused and
+    resumed instead. The returned checkpoint restores with
+    'prime sandbox checkpoint restore <id> --memory'."""
+    validate_output_format(output, console)
+    client = SandboxClient(APIClient())
+    try:
+        if output == "json":
+            checkpoint = client.snapshot(sandbox_id, timeout_seconds=wait_timeout)
+        else:
+            with console.status("[bold blue]Capturing memory snapshot...", spinner="dots"):
+                checkpoint = client.snapshot(sandbox_id, timeout_seconds=wait_timeout)
+        _print_checkpoint(checkpoint, output, memory_snapshot=True)
     except (APIError, ValueError, RuntimeError, TimeoutError) as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
@@ -1254,7 +1495,10 @@ def create(
     volume: Optional[List[str]] = typer.Option(
         None,
         "--volume",
-        help="Attach a volume as NAME:/mount/path[:ro]. Can be specified multiple times.",
+        help=(
+            "Attach a volume as NAME:/mount/path[:ro|:rw], where NAME may be NAMESPACE/NAME "
+            "for another account's public volume. Can be specified multiple times."
+        ),
     ),
     gang: int = typer.Option(
         1,
@@ -2434,8 +2678,7 @@ def ssh_connect(
                 f"{transport.user}@{transport.host}",
                 "-p",
                 str(transport.port),
-                "-i",
-                transport.key_path,
+                *transport.identity_args(),
                 "-o",
                 f"ProxyCommand={transport.proxy_command}",
                 "-o",

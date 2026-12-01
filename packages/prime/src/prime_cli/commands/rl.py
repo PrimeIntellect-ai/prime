@@ -4,12 +4,13 @@ import copy
 import json
 import re
 import time
+import tomllib
+import unicodedata
 from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import toml
 import typer
 from click.exceptions import Abort
 from rich.markup import escape as rich_escape
@@ -32,7 +33,9 @@ from ..client import (
     APITimeoutError,
     MethodNotAllowedError,
     NotFoundError,
+    PaymentRequiredError,
     ServerError,
+    UnauthorizedError,
 )
 from ..utils import (
     DefaultCommandGroup,
@@ -46,6 +49,11 @@ from ..utils import (
 )
 from ..utils.env_vars import EnvParseError, collect_env_vars
 from ..utils.formatters import format_file_size, strip_ansi
+from ..utils.prime_rl_recipes import (
+    PrimeRLSource,
+    is_remote_config,
+    overlay_gpu_type,
+)
 from ..utils.prompt import confirm_or_skip
 from .feedback import submit_feedback
 from .inference_deploy import DEPLOYMENT_JSON_HELP, deploy_checkpoint_command
@@ -66,18 +74,37 @@ RESTARTS_SHOWN = 3
 LOG_TAIL_LINES = 10
 
 RL_DISPATCH_JSON_HELP = json_output_help(
-    ".run = {runId, sourceRef?, onDemand?, gpuType?, pricePerGpuHour?, "
+    ".run = {runId, sourceRef?, clusterId?, onDemand?, gpuType?, pricePerGpuHour?, "
     "estimatedCostPerHour?, isBeta?}",
 )
 
 RL_MODELS_JSON_HELP = json_output_help(
     ".available_fft_models[] = {name, clusters[{cluster_id, cluster_name, gpu_type?}]}",
-    ".on_demand[]? = {gpu_type, price_per_gpu_hour, available_now, discount_label?, is_beta}",
+    ".on_demand[]? = {gpu_type, price_per_gpu_hour, available_now, discount_label?, is_beta, "
+    "at_capacity}",
     # available_now = the backend reports some free pool headroom for the
-    # GPU type; a run can still queue on GPU count/topology.
+    # GPU type; a run can still queue on GPU count/topology. at_capacity =
+    # priced but no inventory at all; listed after the sellable types.
     ".on_demand_beta_access? = true | false — known on-demand beta enrollment; "
     "false means 'not enrolled', absent means the backend did not report it",
+    ".clusters[]? = {cluster_id, cluster_name, gpu_type?, on_demand} — clusters "
+    "`--cluster-id` accepts; absent when the backend predates cluster pinning",
 )
+
+
+def print_dedicated_capacity_hint() -> None:
+    """Point at the platform's Request Compute page (`/dashboard/quotes`).
+
+    The link is an OSC 8 hyperlink, which Rich only emits on a terminal."""
+    url = f"{Config().frontend_url}/dashboard/quotes"
+    console.print(
+        "[dim]Need a GPU type that's at capacity? "
+        f"[underline][link={url}]Request dedicated capacity[/link][/underline][/dim]"
+    )
+
+
+# The platform's launch rejection reads "<type> is at capacity ...".
+_PLACEMENT_FAILURE = re.compile(r"\bat capacity\b", re.IGNORECASE)
 
 RL_LIST_JSON_HELP = json_output_help(
     ".runs[] = {id, name?, status, base_model, environments[], max_steps, "
@@ -123,6 +150,9 @@ VOLUME_READY_MAX_SECONDS = 180
 VOLUME_DEFAULT_SIZE = "5Ti"  # same default as `prime volumes create`
 
 TERMINAL_RUN_STATUSES = {"STOPPED", "FAILED", "COMPLETED", "PAUSED"}
+
+RUN_NAME_MAX_LENGTH = 255
+LIST_NAME_MAX_WIDTH = 24
 
 # Log level colors for rich console
 LEVEL_STYLES = {
@@ -337,18 +367,120 @@ def _remove_deprecated_config_keys(data: Dict[str, Any], out: Any = console) -> 
 
 
 def _load_toml(config_path: str) -> Dict[str, Any]:
-    """Parse the run config. The raw table is shipped to the platform as-is
+    """Parse one run config. The raw table is shipped to the platform as-is
     (prime-rl's schema is validated server-side), so the CLI only checks
     that the file exists and is valid TOML."""
     p = Path(config_path)
-    if not p.exists():
-        console.print(f"[red]Error:[/red] Config file not found: {config_path}")
-        raise typer.Exit(1)
+    if not p.is_file():
+        raise ValueError(f"Config file not found: {config_path}")
     try:
-        return toml.load(p)
-    except toml.TomlDecodeError as e:
-        console.print(f"[red]Error:[/red] Invalid TOML in {config_path}: {e}")
-        raise typer.Exit(1)
+        with p.open("rb") as f:
+            return tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"Invalid TOML in {config_path}: {e}") from e
+
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """pydantic_config's merge for `uv run rl @ a.toml @ b.toml`, kept identical so
+    a stack resolves the same locally and hosted: tables merge key by key, and any
+    other value, arrays of tables included, replaces the earlier one."""
+    result = copy.deepcopy(base)
+    for key, value in override.items():
+        if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+# Keys prime-rl recipes carry for self-hosted (Slurm, local paths) runs that
+# have no meaning on Hosted Training; dropped from layers pulled from the repo.
+_SELF_HOSTED_ONLY_KEYS = ("slurm", "output_dir")
+
+
+def _strip_self_hosted_keys(cfg: Dict[str, Any]) -> None:
+    for key in _SELF_HOSTED_ONLY_KEYS:
+        cfg.pop(key, None)
+    env_vars = cfg.get("env_vars")
+    if isinstance(env_vars, dict):
+        env_vars.pop("HF_HOME", None)
+        if not env_vars:
+            cfg.pop("env_vars")
+
+
+def _config_layers(args: List[str]) -> List[tuple[str, Dict[str, Any], Optional[Path]]]:
+    """(label, table, directory for relative env files or None if remote) per
+    layer, in merge order. `recipe:` arguments are read from the prime-rl
+    repo at one commit; everything else is a local path."""
+    config_args = [arg.removeprefix("@") for arg in args if arg != "@"]
+    if not config_args:
+        raise ValueError("Pass at least one config file.")
+    source: Optional[PrimeRLSource] = None
+    layers: List[tuple[str, Dict[str, Any], Optional[Path]]] = []
+    for arg in config_args:
+        if not is_remote_config(arg):
+            layers.append((arg, _load_toml(arg), Path(arg).parent))
+            continue
+        if source is None:
+            source = PrimeRLSource()
+        for repo_path in source.expand(arg):
+            label = f"{source.label}:{repo_path}"
+            try:
+                cfg = tomllib.loads(source.read(repo_path))
+            except tomllib.TOMLDecodeError as e:
+                raise ValueError(f"Invalid TOML in {label}: {e}") from e
+            _strip_self_hosted_keys(cfg)
+            # Pin the run to the hardware the GPU overlay is sized for; a
+            # later file's `gpu_type` or `--gpu-type` still wins.
+            gpu_type = overlay_gpu_type(repo_path)
+            if gpu_type:
+                cfg.setdefault("gpu_type", gpu_type)
+            layers.append((label, cfg, None))
+    return layers
+
+
+def _load_config_stack(args: List[str]) -> tuple[Dict[str, Any], str]:
+    """Merge layered run configs, later files winning, as prime-rl does.
+
+    prime-rl's `@ a.toml @ b.toml` form pastes as-is: bare `@` separators are
+    dropped and an `@a.toml` prefix is stripped. Env files resolve against the
+    directory of the file that lists them and accumulate across files rather
+    than replacing each other, so a later file's secrets win on collision.
+    `recipe:<model>[/<data>]` layers come from prime-rl's latest release
+    (see `prime train recipes`).
+    Returns the merged table and a label naming its files for messages."""
+    merged: Dict[str, Any] = {}
+    env_files: List[str] = []
+    modes: Dict[str, Any] = {}
+    layers = _config_layers(args)
+    for config_path, cfg, config_dir in layers:
+        # `env_file` (deprecated, singular) comes first so `env_files`
+        # (canonical, plural) overrides it on key collision.
+        for key in ("env_file", "env_files"):
+            val = cfg.pop(key, None)
+            if val is not None and config_dir is None:
+                raise ValueError(
+                    f"{key} in {config_path}: env files can't come from the prime-rl repo; "
+                    "pass secrets with -e/--env-var or --env-file."
+                )
+            if isinstance(val, str):
+                val = [val]
+            if isinstance(val, list):
+                env_files.extend(str(config_dir / p) for p in val)  # type: ignore[operator]
+            elif val is not None:
+                raise ValueError(
+                    f"{key} in {config_path} must be a path or a list of paths, "
+                    f"got {type(val).__name__}."
+                )
+        if "mode" in cfg:
+            modes[config_path] = cfg["mode"]
+        merged = _deep_merge(merged, cfg)
+    if any(mode != next(iter(modes.values())) for mode in modes.values()):
+        files = "".join(f"\n  {path}: {mode}" for path, mode in modes.items())
+        raise ValueError(f"Config files set conflicting modes:{files}")
+    if env_files:
+        merged["env_files"] = env_files
+    return merged, " + ".join(label for label, _, _ in layers)
 
 
 def _looks_like_lora(cfg: Dict[str, Any]) -> bool:
@@ -504,6 +636,7 @@ _CLI_ONLY_KEYS = frozenset(
         "env_files",
         "image_tag",
         "gpu_type",
+        "cluster_id",
         "volume",
         "volume_size",
         "source_ref",
@@ -537,6 +670,26 @@ def _config_string(raw_cfg: Dict[str, Any], key: str, config_path: Any) -> Optio
     return value
 
 
+CLUSTER_ID_MAX_LENGTH = 64
+
+
+def _selected_cluster_id(
+    cluster_id: Optional[str], config_cluster_id: Optional[str], config_path: Any
+) -> Optional[str]:
+    """`--cluster-id` over top-level `cluster_id`, each checked against the
+    backend's 1-64 character limit where it was given."""
+    for label, candidate in (
+        ("--cluster-id", cluster_id),
+        (f"cluster_id in {config_path}", config_cluster_id),
+    ):
+        if candidate is not None and not 1 <= len(candidate) <= CLUSTER_ID_MAX_LENGTH:
+            raise ValueError(
+                f"{label} must be 1-{CLUSTER_ID_MAX_LENGTH} characters; "
+                "list clusters with `prime train models`."
+            )
+    return cluster_id or config_cluster_id
+
+
 def _selected_source_ref(ref: Optional[str], config_ref: Any, config_path: Any) -> Optional[str]:
     if config_ref is not None and not isinstance(config_ref, str):
         raise ValueError(
@@ -555,22 +708,31 @@ def _schema_input(config: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in config.items() if k != "name"}
 
 
-def _supports_local_validation(mode: Optional[str], config: Dict[str, Any]) -> bool:
+def _compiles_online_eval(
+    mode: Optional[str], config: Dict[str, Any], preparation: Dict[str, Any]
+) -> bool:
+    """Whether Platform deploys this config's online evals from the locally
+    compiled artifact. A supervised run's [eval], [inference] and
+    [weight_broadcast] need a Platform that runs them from components; older
+    ones validate those blocks themselves on submission."""
     from ..utils.training_compiler import SFT_ONLINE_EVAL_KEYS
 
-    return mode != "sft" or not SFT_ONLINE_EVAL_KEYS & config.keys()
+    if mode in (None, "rl") or not SFT_ONLINE_EVAL_KEYS & config.keys():
+        return True
+    return preparation.get("supervised_online_eval_supported") is True
 
 
 def _dispatch_dedicated_run(
     *,
     raw_cfg: Dict[str, Any],
-    config_path: str,
+    config_label: str,
     env: Optional[List[str]],
     env_file: Optional[List[str]],
     output: str,
     yes: bool,
     image_tag: Optional[str] = None,
     gpu_type: Optional[str] = None,
+    cluster_id: Optional[str] = None,
     volume: Optional[str] = None,
     volume_size: Optional[str] = None,
     mode: Optional[str] = None,
@@ -582,9 +744,8 @@ def _dispatch_dedicated_run(
     PrimeCluster). Serves both dedicated run kinds: full-FT RL mega-TOMLs
     (mode=None/"rl") and SFT mega-TOMLs (mode="sft" — same endpoint).
 
-    Backend always auto-picks the first uncordoned PrimeCluster — the
-    CLI never threads a cluster id, so a config that targets the wrong
-    cluster can't be a footgun."""
+    The backend picks the cluster unless `cluster_id` pins one; the
+    backend validates the pin against the caller's pin-able clusters."""
     from ..utils.training_compiler import (
         CompilationError,
         SchemaEnvironmentUnavailable,
@@ -601,22 +762,11 @@ def _dispatch_dedicated_run(
     app_config = Config()
     team_id = app_config.team_id
 
-    # Resolve env files relative to the config dir. We don't validate
-    # WANDB presence here — the chart wires WANDB_API_KEY via secretKeyRef
-    # only if `[wandb]` is configured AND the user passed --wandb-api-key,
-    # mirroring the platform's existing admin-dialog UX.
-    #
-    # `env_file` (deprecated, singular) is loaded first so `env_files`
-    # (canonical, plural) overrides it on key collision.
-    config_dir = Path(config_path).parent
-    cfg_env_files: List[str] = []
-    for key in ("env_file", "env_files"):
-        val = raw_cfg.get(key)
-        if isinstance(val, list):
-            cfg_env_files.extend(str(config_dir / p) for p in val)
-        elif isinstance(val, str):
-            cfg_env_files.append(str(config_dir / val))
-    all_env_files = cfg_env_files + (env_file or [])
+    # Config env files were resolved per file by `_load_config_stack`. We
+    # don't validate WANDB presence here — the chart wires WANDB_API_KEY via
+    # secretKeyRef only if `[wandb]` is configured AND the user passed
+    # --wandb-api-key, mirroring the platform's existing admin-dialog UX.
+    all_env_files = raw_cfg.get("env_files", []) + (env_file or [])
 
     secrets = _collect_secrets(env, all_env_files)
 
@@ -629,12 +779,17 @@ def _dispatch_dedicated_run(
     # set, so falling through to None is the right "use platform default"
     # signal.
     try:
-        config_image_tag = _config_string(raw_cfg, "image_tag", config_path)
-        config_gpu_type = _config_string(raw_cfg, "gpu_type", config_path)
-        config_volume = _config_string(raw_cfg, "volume", config_path)
-        config_volume_size = _config_string(raw_cfg, "volume_size", config_path)
+        config_image_tag = _config_string(raw_cfg, "image_tag", config_label)
+        config_gpu_type = _config_string(raw_cfg, "gpu_type", config_label)
+        config_volume = _config_string(raw_cfg, "volume", config_label)
+        config_volume_size = _config_string(raw_cfg, "volume_size", config_label)
+        # Request-level like gpu_type: `--cluster-id` or top-level
+        # `cluster_id = "..."`, CLI flag wins.
+        resolved_cluster_id = _selected_cluster_id(
+            cluster_id, _config_string(raw_cfg, "cluster_id", config_label), config_label
+        )
     except ValueError as exc:
-        console.print(f"[red]Error:[/red] {exc}")
+        console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
         raise typer.Exit(1) from exc
     resolved_image_tag = image_tag or config_image_tag
 
@@ -665,7 +820,7 @@ def _dispatch_dedicated_run(
     # on the run, so a branch name here never drifts mid-run.
     try:
         resolved_source_ref = _selected_source_ref(
-            source_ref, raw_cfg.get("source_ref"), config_path
+            source_ref, raw_cfg.get("source_ref"), config_label
         )
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {exc}")
@@ -679,7 +834,7 @@ def _dispatch_dedicated_run(
     config_payload = _hosted_config(
         raw_cfg, get_console(stderr=True) if output == "json" else console
     )
-    _warn_legacy_full_finetune_type(raw_cfg, config_path)
+    _warn_legacy_full_finetune_type(raw_cfg, config_label)
 
     payload = build_payload_from_toml(
         config_payload,
@@ -689,6 +844,7 @@ def _dispatch_dedicated_run(
         wandb_api_key=secrets.get("WANDB_API_KEY"),
         hf_token=secrets.get("HF_TOKEN"),
         gpu_type=resolved_gpu_type,
+        cluster_id=resolved_cluster_id,
         volume=resolved_volume,
         mode=mode,
         source_ref=resolved_source_ref,
@@ -711,16 +867,19 @@ def _dispatch_dedicated_run(
                 selection["sourceRef"] = resolved_source_ref
             preparation = None
             unavailable: Optional[Exception] = None
-            if _supports_local_validation(mode, config_payload):
-                try:
-                    preparation = client.prepare_local_validation(selection)
-                # A Platform without /prepare answers 405: the path matches
-                # DELETE /training/runs/{run_id}.
-                except (NotFoundError, MethodNotAllowedError):
-                    pass
-                except (ServerError, APITimeoutError) as exc:
-                    unavailable = exc
-            if preparation is not None and preparation.get("submission_supported") is True:
+            try:
+                preparation = client.prepare_local_validation(selection)
+            # A Platform without /prepare answers 405: the path matches
+            # DELETE /training/runs/{run_id}.
+            except (NotFoundError, MethodNotAllowedError):
+                pass
+            except (ServerError, APITimeoutError) as exc:
+                unavailable = exc
+            if (
+                preparation is not None
+                and preparation.get("submission_supported") is True
+                and _compiles_online_eval(mode, config_payload, preparation)
+            ):
                 if preparation.get("mode") != selection["mode"]:
                     raise CompilationError("Preparation returned a different training mode.")
                 try:
@@ -765,6 +924,11 @@ def _dispatch_dedicated_run(
                 highlight=False,
             )
         console.print()
+    if output != "json" and resolved_cluster_id:
+        console.print(
+            f"[cyan]Pinned to cluster[/cyan] [bold]{rich_escape(resolved_cluster_id)}[/bold]\n",
+            highlight=False,
+        )
 
     # `--output json` is a formatting switch: still dispatch the run,
     # then print the result as JSON ("create then format"), which
@@ -793,7 +957,16 @@ def _dispatch_dedicated_run(
         with status_ctx:
             result = client.create_run(payload)
     except APIError as e:
-        console.print(f"[red]Error:[/red] {rich_escape(api_detail(e))}")
+        if resolved_cluster_id:
+            # A rejected pin (unknown cluster, GPU type mismatch) is a 400
+            # whose detail names the problem; the GPU-type capacity
+            # rewrite would point at the wrong fix.
+            console.print(f"[red]Error:[/red] {rich_escape(api_detail(e))}")
+            unrelated = (UnauthorizedError, PaymentRequiredError, ServerError, APITimeoutError)
+            if not isinstance(e, unrelated):
+                console.print("[dim]Pin-able clusters: `prime train models`[/dim]")
+        else:
+            _report_dispatch_error(e, client, resolved_gpu_type, team_id)
         if resume_from:
             console.print(
                 f"[yellow]Tip:[/yellow] a run resumes once "
@@ -801,19 +974,54 @@ def _dispatch_dedicated_run(
             )
         raise typer.Exit(1)
 
-    _report_dispatch(result, output=output, source_ref=resolved_source_ref)
+    _report_dispatch(
+        result,
+        output=output,
+        source_ref=resolved_source_ref,
+        requested_cluster_id=resolved_cluster_id,
+    )
+
+
+def _warn_unhonored_pin(
+    result: HostedTrainingRunResponse, requested_cluster_id: Optional[str], out: Any
+) -> None:
+    """Older backends drop an unknown `clusterId` and schedule as usual, so
+    a pin only took effect if the response names the same cluster."""
+    if not requested_cluster_id or result.cluster_id == requested_cluster_id:
+        return
+    requested = rich_escape(requested_cluster_id)
+    if result.cluster_id is None:
+        out.print(
+            f"[yellow]Warning:[/yellow] the backend did not confirm the pin to cluster "
+            f"{requested}; it may not support cluster pinning, so the run may be on "
+            f"another cluster. Check with `prime train get {result.run_id}`.",
+            highlight=False,
+        )
+    else:
+        out.print(
+            f"[yellow]Warning:[/yellow] requested cluster {requested} but the run "
+            f"landed on {rich_escape(result.cluster_id)}.",
+            highlight=False,
+        )
 
 
 def _report_dispatch(
-    result: HostedTrainingRunResponse, *, output: str, source_ref: Optional[str] = None
+    result: HostedTrainingRunResponse,
+    *,
+    output: str,
+    source_ref: Optional[str] = None,
+    requested_cluster_id: Optional[str] = None,
 ) -> None:
     if output == "json":
+        _warn_unhonored_pin(result, requested_cluster_id, get_console(stderr=True))
         # Don't expose token_value in JSON output either — the chart
         # binds it via secretKeyRef and printing it leaks credentials
         # into automation logs.
         run_json: Dict[str, Any] = {"runId": result.run_id}
         if source_ref:
             run_json["sourceRef"] = source_ref
+        if result.cluster_id:
+            run_json["clusterId"] = result.cluster_id
         if result.on_demand:
             # Only on the billed path: a reserved run has no hourly rate,
             # and emitting nulls would read as "cost unknown".
@@ -830,6 +1038,9 @@ def _report_dispatch(
     # via secretKeyRef). Surfacing it on stdout makes it easy to leak into
     # shared shell history/CI logs without buying anything for the user.
     console.print(f"[green]Dispatched[/green] hosted run [bold]{result.run_id}[/bold]")
+    if result.cluster_id:
+        console.print(f"Cluster: {rich_escape(result.cluster_id)}", highlight=False)
+    _warn_unhonored_pin(result, requested_cluster_id, console)
 
     # Placement is derived server-side, so state what it resolved to and
     # what it costs. Without this the first time anyone sees the rate is
@@ -1004,6 +1215,21 @@ def _render_restarts(run_id: str, restarts: RunRestarts, *, every_failure: bool)
         _print_log_tail(latest.exit_message, LOG_TAIL_LINES)
 
 
+def _is_line_breaking(char: str) -> bool:
+    # Cc covers \t \n \r and U+0085 (NEL); Zl/Zp are U+2028/U+2029.
+    return unicodedata.category(char) in ("Cc", "Zl", "Zp")
+
+
+def _single_line(text: str) -> str:
+    """Collapse control characters and whitespace runs so a server-supplied
+    value can't break a table cell or fake extra `prime train get` lines."""
+    return " ".join("".join(" " if _is_line_breaking(c) else c for c in text).split())
+
+
+def _truncate(text: str, max_width: int) -> str:
+    return text if len(text) <= max_width else text[: max_width - 1] + "…"
+
+
 def _format_run_for_display(run: RLRun) -> Dict[str, Any]:
     created_at = run.created_at.strftime("%Y-%m-%d %H:%M") if run.created_at else ""
     env_names = [
@@ -1014,8 +1240,10 @@ def _format_run_for_display(run: RLRun) -> Dict[str, Any]:
     if len(env_names) > 3:
         envs_display += f" (+{len(env_names) - 3})"
 
+    name = _single_line(run.name) if run.name else ""
     return {
         "id": run.id,
+        "name": name or "-",
         "status": run.status,
         "model": run.base_model or "-",
         "environments": envs_display,
@@ -1037,7 +1265,7 @@ class DefaultGroup(DefaultCommandGroup):
     def format_usage(self, ctx, formatter):
         formatter.write_usage(
             ctx.command_path,
-            "[OPTIONS] CONFIG_PATH [ARGS]... | COMMAND [ARGS]...",
+            "[OPTIONS] CONFIG_PATH... [ARGS]... | COMMAND [ARGS]...",
         )
 
     def get_params(self, ctx):
@@ -1079,7 +1307,13 @@ app = PlainTyper(
 
 @app.command("validate", rich_help_panel="Commands")
 def validate_training_config(
-    config_path: Path = typer.Argument(..., exists=True, dir_okay=False),
+    config_paths: List[str] = typer.Argument(
+        ...,
+        metavar="CONFIG_PATH...",
+        help="TOML config files, merged in order with later files winning, as in "
+        "prime-rl's `uv run rl @ a.toml @ b.toml`. `recipe:<model>[/<data>]` reads a "
+        "recipe from prime-rl's latest release (see `prime train recipes`).",
+    ),
     schema_python: Optional[Path] = typer.Option(
         None,
         "--schema-python",
@@ -1087,7 +1321,12 @@ def validate_training_config(
         dir_okay=False,
         help="Reuse an existing schema interpreter; its commit must match the hosted runtime.",
     ),
-    image_tag: Optional[str] = typer.Option(None, "--image-tag"),
+    image_tag: Optional[str] = typer.Option(
+        None,
+        "--image-tag",
+        help="prime-rl container image tag to validate against. Only for teams with "
+        "their own dedicated cluster; on-demand runs use the default image.",
+    ),
     ref: Optional[str] = typer.Option(
         None,
         "--ref",
@@ -1114,17 +1353,17 @@ def validate_training_config(
 
     validate_output_format(output, console)
     try:
-        with config_path.open() as stream:
-            raw = toml.load(stream)
         if ref is not None and pr is not None:
             raise ValueError("--ref and --pr are mutually exclusive.")
-        source_ref = _selected_source_ref(ref, raw.get("source_ref"), config_path)
+        raw, config_label = _load_config_stack(config_paths)
+        source_ref = _selected_source_ref(ref, raw.get("source_ref"), config_label)
         if pr is not None:
             source_ref = resolve_pull_request_head(pr)
-        config_image_tag = _config_string(raw, "image_tag", config_path)
-        _config_string(raw, "gpu_type", config_path)
-        config_volume = _config_string(raw, "volume", config_path)
-        config_volume_size = _config_string(raw, "volume_size", config_path)
+        config_image_tag = _config_string(raw, "image_tag", config_label)
+        _config_string(raw, "gpu_type", config_label)
+        _selected_cluster_id(None, _config_string(raw, "cluster_id", config_label), config_label)
+        config_volume = _config_string(raw, "volume", config_label)
+        config_volume_size = _config_string(raw, "volume_size", config_label)
         selected_image = image_tag or config_image_tag
         notices = get_console(stderr=True) if output == "json" else console
         if config_volume_size and not config_volume:
@@ -1133,7 +1372,7 @@ def validate_training_config(
                 "submit with --volume (or set top-level `volume`)."
             )
         config = _schema_input(_hosted_config(raw, notices))
-        mode = _training_mode(raw, config_path, notices)
+        mode = _training_mode(raw, config_label, notices)
         payload: dict[str, Any] = {"mode": mode, "teamId": Config().team_id}
         if selected_image:
             payload["imageTag"] = selected_image
@@ -1159,7 +1398,7 @@ def validate_training_config(
             console.print(
                 "Environment plugins and deployment policy remain deferred; no run submitted."
             )
-            if not _supports_local_validation(mode, config):
+            if not _compiles_online_eval(mode, config, preparation):
                 console.print(
                     rich_escape(
                         "Online eval ([eval], [inference], [weight_broadcast]) is validated by "
@@ -1178,9 +1417,13 @@ def validate_training_config(
 
 @app.command("run", rich_help_panel="Commands", hidden=True, epilog=RL_DISPATCH_JSON_HELP)
 def create_run(
-    config_path: str = typer.Argument(
+    config_paths: List[str] = typer.Argument(
         ...,
-        help="Path to a TOML config file to launch as a Hosted Training run.",
+        metavar="CONFIG_PATH...",
+        help="TOML config files to launch as a Hosted Training run, merged in order "
+        "with later files winning, as in prime-rl's `uv run rl @ a.toml @ b.toml`. "
+        "`recipe:<model>[/<data>]` reads a recipe from prime-rl's latest release "
+        "(see `prime train recipes`).",
     ),
     env: Optional[List[str]] = typer.Option(
         None,
@@ -1205,7 +1448,8 @@ def create_run(
         help=(
             "prime-rl container image tag for the run. "
             'Falls back to a top-level `image_tag = "..."` in the TOML '
-            "if unset, then to the backend default."
+            "if unset, then to the backend default. Only for teams with "
+            "their own dedicated cluster; on-demand runs use the default image."
         ),
     ),
     gpu_type: Optional[str] = typer.Option(
@@ -1219,13 +1463,24 @@ def create_run(
             "default (no preference, auto-pick)."
         ),
     ),
+    cluster_id: Optional[str] = typer.Option(
+        None,
+        "--cluster-id",
+        help=(
+            "Pin the run to one cluster (IDs: `prime train models`). A "
+            "--gpu-type given with it must match the cluster's; omitted, "
+            "the cluster's GPU type is used. Falls back to a top-level "
+            '`cluster_id = "..."` in the TOML if unset, then to the '
+            "backend's own placement."
+        ),
+    ),
     volume: Optional[str] = typer.Option(
         None,
         "--volume",
         help=(
             "Named volume for the run: outputs go under runs/<runId>/, and "
-            "for SFT the volume is mounted read-only at /volume, so "
-            "data.name must point at a path on the volume (e.g. "
+            "for SFT the volume is mounted at /volume, so each "
+            "[[data.source]] dataset must point at a path on the volume (e.g. "
             '/volume/datasets/<name> or the relative "datasets/<name>" — '
             "the platform resolves it). Upload a dataset with `prime volumes "
             "put`; accounts with a cluster allocation can also use `prime "
@@ -1286,7 +1541,16 @@ def create_run(
         prime train rl.toml
         prime train sft.toml --volume research
         prime train pretrain.toml --volume research
+        prime train rl.toml gpu/rl/h200.toml ../data/rl/swe.toml
+        prime train recipe:muse-glimmer-30b/swe -e HF_TOKEN
+        prime train recipe:qwen3.8-27b/math my-overrides.toml
 
+    Several configs merge in order, later files winning, as in prime-rl's
+    `uv run rl @ rl.toml @ gpu/rl/h200.toml @ ../data/rl/swe.toml` (which also works here).
+    `recipe:<model>[/<data>]` pulls a recipe stack from prime-rl's latest release:
+    the model config, its RL GPU overlay (if overlays exist, `h200` else the sole
+    overlay, which must map to a known Hosted Training GPU type; with no overlay,
+    no GPU pin is added), and an optional RL data overlay.
     The config's top-level `mode` ("rl", "sft" or "pretrain") picks the run kind.
     """
     validate_output_format(output, console)
@@ -1298,11 +1562,15 @@ def create_run(
         console.print("[red]Error:[/red] --resume-from needs the ID of a PAUSED run.")
         raise typer.Exit(1)
 
-    raw_cfg = _load_toml(config_path)
+    try:
+        raw_cfg, config_label = _load_config_stack(config_paths)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
+        raise typer.Exit(1) from exc
 
     if _looks_like_lora(raw_cfg):
         console.print(
-            f"[red]Error:[/red] {config_path} is a shared LoRA training config "
+            f"[red]Error:[/red] {config_label} is a shared LoRA training config "
             '(a top-level `model = "..."` or `\\[\\[env]]`). Shared LoRA training '
             "no longer accepts new runs; Hosted Training runs prime-rl configs "
             "on dedicated clusters. See prime-rl's examples/ for starter configs."
@@ -1313,33 +1581,96 @@ def create_run(
     # falls through to prime-rl's own default, same as a local run.
     try:
         mode: Optional[str] = _training_mode(
-            raw_cfg, config_path, get_console(stderr=True) if output == "json" else console
+            raw_cfg, config_label, get_console(stderr=True) if output == "json" else console
         )
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
         raise typer.Exit(1) from exc
     # On SFT and pretrain the volume is also the dataset contract: it is
-    # mounted read-only at /volume, so `data.name` (SFT) or `data.paths`
-    # (pretrain shards) must point at paths on the volume; the platform
+    # mounted at /volume, so each `[[data.source]]` dataset (SFT) or path
+    # (pretrain shards) must point at a path on the volume; the platform
     # resolves relative ones. RL payloads omit the mode.
     if mode == "rl":
         mode = None
 
     _dispatch_dedicated_run(
         raw_cfg=raw_cfg,
-        config_path=config_path,
+        config_label=config_label,
         env=env,
         env_file=env_file,
         output=output,
         yes=yes,
         image_tag=image_tag,
         gpu_type=gpu_type,
+        cluster_id=cluster_id,
         volume=volume,
         volume_size=volume_size,
         mode=mode,
         source_ref=ref,
         source_pr=pr,
         resume_from=resume_from,
+    )
+
+
+@app.command("recipes", rich_help_panel="Commands")
+def list_recipes(
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """List discoverable RL recipes from prime-rl's latest release.
+
+    Lists recipes with no GPU overlay (no GPU pin added) or whose selected RL
+    GPU overlay (`h200`, else the model's sole overlay) maps to a known Hosted
+    Training GPU type. Some overlays or data configs may still need local TOML
+    overrides for Hosted Training validation (check with
+    `prime train validate recipe:...`); `/fake` fit tests in particular may
+    need batch-size and routing overrides from the GPU overlay header.
+
+    Example:
+
+        prime train recipes
+        prime train recipe:muse-glimmer-30b/swe -e HF_TOKEN
+    """
+    validate_output_format(output, console)
+    try:
+        source = PrimeRLSource()
+        recipes = [r for r in source.recipes() if r.launchable]
+        sha = source.sha
+    except ValueError as exc:
+        if output == "json":
+            output_data_as_json({"error": str(exc)}, console)
+        else:
+            console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
+        raise typer.Exit(1) from exc
+    if output == "json":
+        output_data_as_json(
+            {
+                "version": source.version,
+                "commit": sha,
+                "recipes": [{"model": r.model, "gpu": r.gpu, "data": r.data} for r in recipes],
+            },
+            console,
+        )
+        return
+    if not recipes:
+        console.print(f"No recipes found in prime-rl {rich_escape(source.version)} ({sha[:7]}).")
+        return
+    table = Table(title=f"prime-rl {rich_escape(source.version)} recipes ({sha[:7]})")
+    table.add_column("Recipe", style="cyan")
+    table.add_column("GPU")
+    table.add_column("Data overlays")
+    for r in recipes:
+        table.add_row(r.model, r.gpu or "-", ", ".join(r.data) or "-")
+    console.print(table)
+    example = recipes[0]
+    example_data = next(
+        (d for d in ("swe", "math") if d in example.data),
+        example.data[0] if example.data else None,
+    )
+    spec = f"{example.model}/{example_data}" if example_data else example.model
+    console.print(
+        f"\nLaunch one: [bold]prime train recipe:{spec}[/bold] "
+        "(add your own TOML after it to override settings; validate first with "
+        "`prime train validate`)."
     )
 
 
@@ -1356,10 +1687,10 @@ def list_models(
     """List available models for Hosted Training.
 
     Shows the models pre-cached on dedicated dispatch clusters, plus
-    purchasable on-demand capacity when the backend reports it. The
-    on-demand beta-enrollment flag is tri-state: explicit false/true are
-    reported as backend data; unknown (field absent) is treated as no
-    signal, never as a denial.
+    purchasable on-demand capacity and the clusters `--cluster-id` can pin
+    a run to, when the backend reports them. The on-demand beta-enrollment
+    flag is tri-state: explicit false/true are reported as backend data;
+    unknown (field absent) is treated as no signal, never as a denial.
     """
     validate_output_format(output, console)
 
@@ -1372,8 +1703,9 @@ def list_models(
         raise typer.Exit(1)
 
     fft_models = response.models
-    on_demand = response.on_demand
+    on_demand = sorted(response.on_demand, key=lambda entry: entry.at_capacity)
     on_demand_beta_access = response.on_demand_beta_access
+    clusters = response.clusters
 
     if output == "json":
         # Always include the models key (empty allowed) so scripts can rely
@@ -1385,6 +1717,8 @@ def list_models(
             # `is not None` so an explicit false survives (a denial is
             # data); unknown — older backend — is omitted.
             payload["on_demand_beta_access"] = on_demand_beta_access
+        if clusters is not None:
+            payload["clusters"] = [c.model_dump() for c in clusters]
         output_data_as_json(payload, console)
         return
 
@@ -1397,6 +1731,30 @@ def list_models(
         if fft_models:
             console.print()
         _render_on_demand_table(on_demand)
+
+    if clusters:
+        console.print()
+        _render_clusters_table(clusters)
+
+
+def _render_clusters_table(clusters: list) -> None:
+    """Render the clusters `--cluster-id` accepts, reserved ones first."""
+    table = Table(title="Clusters", title_justify="left")
+    table.add_column("Cluster ID", style="cyan", no_wrap=True)
+    table.add_column("Name")
+    table.add_column("GPU Type", style="magenta")
+    table.add_column("Capacity")
+
+    for cluster in sorted(clusters, key=lambda c: (c.on_demand, c.gpu_type or "", c.cluster_name)):
+        table.add_row(
+            rich_escape(cluster.cluster_id),
+            rich_escape(cluster.cluster_name),
+            rich_escape(cluster.gpu_type or "-"),
+            "On-demand" if cluster.on_demand else "Reserved",
+        )
+
+    console.print(table)
+    console.print("[dim]Pin a run to one with `prime train <config> --cluster-id <id>`.[/dim]")
 
 
 def _render_discovery_empty_state(on_demand_beta_access: bool | None) -> None:
@@ -1433,11 +1791,7 @@ def _render_fft_models_table(fft_models: list) -> None:
     those into a single row with cluster+GPU joined so the table stays
     scannable when a large model is warm everywhere.
     """
-    table = Table(
-        title="Models",
-        title_justify="left",
-        caption_justify="left",
-    )
+    table = Table(title="Models", title_justify="left")
     table.add_column("Model", style="cyan")
     table.add_column("GPU Type(s)", style="magenta")
 
@@ -1448,8 +1802,8 @@ def _render_fft_models_table(fft_models: list) -> None:
             ", ".join(gpu_types) or "-",
         )
 
-    table.caption = "[dim]Models pre-cached on clusters you can dispatch FFT runs to.[/dim]"
     console.print(table)
+    console.print("[dim]Models pre-cached on clusters you can dispatch FFT runs to.[/dim]")
 
 
 def _render_on_demand_table(on_demand: list) -> None:
@@ -1463,14 +1817,16 @@ def _render_on_demand_table(on_demand: list) -> None:
     pool headroom for the GPU type — a coarse capacity hint, not an
     admission decision: whether a run starts or queues also depends on
     its GPU count and topology, which the discovery endpoint knows
-    nothing about. Hence a `Capacity` column (available/busy) plus a
+    nothing about. Hence a `Capacity` column (Available/Busy) plus a
     queue caveat, never a start-time promise.
+
+    Notes are printed under the table rather than as its caption, which
+    Rich wraps to the table's width and styles italic.
     """
     beta = any(entry.is_beta for entry in on_demand)
     table = Table(
         title="On-Demand Capacity" + (" [yellow](beta)[/yellow]" if beta else ""),
         title_justify="left",
-        caption_justify="left",
     )
     table.add_column("GPU Type", style="magenta")
     table.add_column("$/GPU-hr", style="green", justify="right")
@@ -1478,27 +1834,75 @@ def _render_on_demand_table(on_demand: list) -> None:
 
     promos = []
     for entry in on_demand:
-        table.add_row(
-            entry.gpu_type,
-            f"${entry.price_per_gpu_hour:.2f}",
-            "[green]available[/green]" if entry.available_now else "[yellow]busy[/yellow]",
-        )
+        if entry.at_capacity:
+            capacity = "[dim]At capacity[/dim]"
+        elif entry.available_now:
+            capacity = "[green]Available[/green]"
+        else:
+            capacity = "[yellow]Busy[/yellow]"
+        table.add_row(entry.gpu_type, f"${entry.price_per_gpu_hour:.2f}", capacity)
         if entry.discount_label:
             promos.append(entry.discount_label)
 
-    # The rate is snapshotted at dispatch (queue promotion reuses it),
-    # while billable time only starts once pods are ready — two different
-    # events the old caption conflated into "when the run starts".
-    caption = [
-        "[dim]Rate fixed at dispatch; billed per GPU-hour from when pods "
-        "are ready, prorated to the second.[/dim]",
-        "[dim]Runs may queue depending on GPU count and topology.[/dim]",
-    ]
+    console.print(table)
     if promos:
         joined = ", ".join(rich_escape(label) for label in sorted(set(promos)))
-        caption.append(f"[bold yellow]{joined}[/bold yellow]")
-    table.caption = "\n".join(caption)
-    console.print(table)
+        console.print(f"[bold yellow]{joined}[/bold yellow]")
+    # The rate is snapshotted at dispatch (queue promotion reuses it),
+    # while billable time only starts once pods are ready — two different
+    # events, not "when the run starts".
+    console.print(
+        "[dim]Rates are fixed at dispatch and billed per GPU-hour from pod ready, "
+        "prorated per second.[/dim]"
+    )
+    console.print("[dim]Runs may queue depending on GPU count and topology.[/dim]")
+    if any(entry.at_capacity for entry in on_demand):
+        print_dedicated_capacity_hint()
+
+
+def _at_capacity_rejection(
+    client: HostedTrainingClient, gpu_type: Optional[str], team_id: Optional[str]
+) -> bool:
+    """Whether a failed dispatch on `gpu_type` is explained by it being at
+    capacity on the shared pool. Best effort: the lookup only runs after the
+    backend already refused the run, and any failure keeps the original
+    error. Reserved capacity for the type means the pool state is not the
+    cause."""
+    if not gpu_type:
+        return False
+    try:
+        discovery = client.get_available_fft(team_id=team_id)
+    except Exception:
+        return False
+    reserved = {c.gpu_type for m in discovery.models for c in m.clusters}
+    if gpu_type in reserved:
+        return False
+    return any(o.gpu_type == gpu_type and o.at_capacity for o in discovery.on_demand)
+
+
+def _report_dispatch_error(
+    exc: APIError,
+    client: HostedTrainingClient,
+    gpu_type: Optional[str],
+    team_id: Optional[str],
+) -> None:
+    detail = api_detail(exc)
+    capacity_unrelated = (UnauthorizedError, PaymentRequiredError, ServerError, APITimeoutError)
+    if isinstance(exc, capacity_unrelated) or not _at_capacity_rejection(client, gpu_type, team_id):
+        console.print(f"[red]Error:[/red] {rich_escape(detail)}")
+        return
+    gpu = rich_escape(gpu_type or "")
+    # Only a placement failure is replaced; anything else (e.g. resuming a
+    # run that is not PAUSED) stays actionable and just gains the note.
+    if _PLACEMENT_FAILURE.search(detail):
+        console.print(
+            f"[red]Error:[/red] {gpu} is at capacity for Hosted Training right now. "
+            "Pick another GPU type from `prime train models`."
+        )
+    else:
+        console.print(f"[red]Error:[/red] {rich_escape(detail)}")
+        console.print(f"[dim]Note: {gpu} is also at capacity right now.[/dim]")
+    print_dedicated_capacity_hint()
 
 
 @app.command("gpus", rich_help_panel="Commands")
@@ -1621,9 +2025,7 @@ def _list_runs_impl(
     try:
         api_client = APIClient()
         rl_client = RLClient(api_client)
-        config = Config()
-
-        team_id = team or config.team_id
+        team_id = team or Config().team_id
 
         # Pagination and the `mine` filter are applied server-side when the
         # backend supports it, so this normally fetches exactly the
@@ -1637,13 +2039,11 @@ def _list_runs_impl(
             # page/limit/mine and returned the full history. Fall back to
             # the old client-side filter/sort/slice behavior.
             if mine:
-                current_user_id = config.user_id
-                if not current_user_id:
-                    console.print(
-                        "[red]Error:[/red] Cannot filter by user - no user_id configured. "
-                        "Run [bold]prime whoami[/bold] to refresh your config."
-                    )
-                    raise typer.Exit(1)
+                identity = api_client.get("/user/whoami")
+                data = identity.get("data")
+                current_user_id = data.get("id") if isinstance(data, dict) else None
+                if not isinstance(current_user_id, str) or not current_user_id.strip():
+                    raise APIError("Cannot determine the authenticated user from the API response.")
                 runs = [r for r in runs if r.user_id == current_user_id]
 
             total_count = len(runs)
@@ -1674,6 +2074,7 @@ def _list_runs_impl(
 
         table = Table(title="Hosted Training Runs")
         table.add_column("ID", style="cyan", no_wrap=True)
+        table.add_column("Name")
         table.add_column("Status", style="bold")
         table.add_column("Model", style="magenta")
         table.add_column("Environments", style="green")
@@ -1686,6 +2087,13 @@ def _list_runs_impl(
             status_color = _get_status_color(run.status)
             table.add_row(
                 formatted["id"],
+                # A no_wrap Text in a wrapable column: Rich can still shrink the
+                # column to fit the terminal, but the name stays on one line.
+                Text(
+                    _truncate(formatted["name"], LIST_NAME_MAX_WIDTH),
+                    no_wrap=True,
+                    overflow="ellipsis",
+                ),
                 f"[{status_color}]{formatted['status']}[/{status_color}]",
                 formatted["model"][:30],
                 formatted["environments"],
@@ -1713,13 +2121,18 @@ def _list_runs_impl(
 def list_runs(
     team: Optional[str] = typer.Option(None, "--team", "-t", help="Filter by team ID"),
     mine: bool = typer.Option(
-        False, "--mine", help="Filter to only your own runs (useful for admin accounts)"
+        True,
+        "--mine/--all-users",
+        help="Show only your runs (default), or include teammates' runs",
     ),
     num: int = typer.Option(20, "--num", "-n", help="Items per page"),
     page: int = typer.Option(1, "--page", "-p", help="Page number"),
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
-    """List your runs (alias: ls)."""
+    """List your runs (alias: ls).
+
+    Use --all-users to include teammates' runs in the selected account context.
+    """
     _list_runs_impl(team, num, page, output, mine=mine)
 
 
@@ -1760,6 +2173,7 @@ def get_run(
         status_color = _get_status_color(run.status)
 
         console.print(f"[bold]Run {run_id}[/bold]\n")
+        console.print(f"  Name: {rich_escape(formatted['name'])}")
         status_text = run.status
         if run.status == "QUEUED" and run.runs_ahead is not None:
             status_text += f" (~{run.runs_ahead} runs ahead)"
@@ -1815,15 +2229,19 @@ def get_run(
 @app.command("stop", rich_help_panel="Commands")
 def stop_run(
     run_id: str = typer.Argument(..., help="Run ID to stop"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation"),
     force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation"),
 ) -> None:
-    """Stop a run."""
+    """Stop a run.
+
+    Example:
+
+        prime train stop <run_id> --yes
+    """
     try:
-        if not force:
-            confirm = typer.confirm(f"Are you sure you want to stop run {run_id}?")
-            if not confirm:
-                console.print("Cancelled.")
-                raise typer.Exit(0)
+        if not confirm_or_skip(f"Are you sure you want to stop run {run_id}?", yes or force):
+            console.print("Cancelled.")
+            raise typer.Exit(0)
 
         api_client = APIClient()
         rl_client = RLClient(api_client)
@@ -1933,7 +2351,8 @@ def resume_run(
     image_tag: Optional[str] = typer.Option(
         None,
         "--image-tag",
-        help="prime-rl image tag to resume with. Defaults to the paused run's.",
+        help="prime-rl image tag to resume with. Defaults to the paused run's. Only "
+        "for runs on your team's own dedicated cluster.",
     ),
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
@@ -1970,11 +2389,12 @@ def resume_run(
         if output != "json"
         else nullcontext()
     )
+    client = HostedTrainingClient(APIClient())
     try:
         with status_ctx:
-            result = HostedTrainingClient(APIClient()).resume_run(run_id, payload)
+            result = client.resume_run(run_id, payload)
     except APIError as e:
-        console.print(f"[red]Error:[/red] {rich_escape(api_detail(e))}")
+        _report_dispatch_error(e, client, gpu_type, Config().team_id)
         raise typer.Exit(1)
 
     _report_dispatch(result, output=output)
@@ -2012,6 +2432,51 @@ def delete_run(
     except APIError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
+
+
+@app.command("rename", rich_help_panel="Commands", epilog=RL_RUN_JSON_HELP)
+def rename_run(
+    run_id: str = typer.Argument(..., help="Run ID to rename"),
+    name: str = typer.Argument(..., help="New name for the run (1-255 characters)"),
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Rename a run.
+
+    Example:
+
+        prime train rename <run_id> "my new run name"
+    """
+    validate_output_format(output, console)
+
+    name = name.strip()
+    if not name:
+        console.print("[red]Error:[/red] Run name cannot be empty.")
+        raise typer.Exit(1)
+    if any(_is_line_breaking(c) for c in name):
+        console.print(
+            "[red]Error:[/red] Run name cannot contain line breaks, tabs or other "
+            "control characters."
+        )
+        raise typer.Exit(1)
+    if len(name) > RUN_NAME_MAX_LENGTH:
+        console.print(
+            f"[red]Error:[/red] Run name must be at most {RUN_NAME_MAX_LENGTH} characters "
+            f"(got {len(name)})."
+        )
+        raise typer.Exit(1)
+
+    try:
+        run = RLClient(APIClient()).rename_run(run_id, name)
+    except APIError as e:
+        console.print(f"[red]Error:[/red] {rich_escape(str(e))}")
+        raise typer.Exit(1)
+
+    if output == "json":
+        output_data_as_json({"run": run.model_dump()}, console)
+        return
+
+    console.print(f"[green]✓ Run {run_id} renamed[/green]")
+    console.print(f"Name: {rich_escape(run.name or name)}")
 
 
 @app.command("restart", rich_help_panel="Commands")
@@ -2183,6 +2648,21 @@ def _stream_logs(
                     _print_formatted_log_line(line)
         else:
             console.print("[yellow]No logs available yet.[/yellow]")
+
+
+def _is_ended_run_logs_error(error: APIError, run_id: str) -> bool:
+    """The backend 404s an unfiltered fetch with "No logs available for run"
+    once a run's recent log window is empty and it has no stored snapshot.
+    That also happens for live runs without a log backend, so confirm the
+    run is terminal before calling it ended."""
+    message = str(error).lower()
+    if "404" not in message or "no logs available for run" not in message:
+        return False
+    try:
+        run = RLClient(APIClient()).get_run(run_id)
+    except APIError:
+        return False
+    return run.status.upper() in TERMINAL_RUN_STATUSES
 
 
 def _handle_logs_api_error(e: APIError) -> None:
@@ -2513,6 +2993,11 @@ def get_logs(
     except KeyboardInterrupt:
         console.print("\n[dim]Stopped watching logs.[/dim]")
     except APIError as e:
+        if not all_logs and _is_ended_run_logs_error(e, run_id):
+            console.print(
+                f"[red]Error:[/red] Run {run_id} has ended; use --all to view its full logs."
+            )
+            raise typer.Exit(1)
         _handle_logs_api_error(e)
 
 

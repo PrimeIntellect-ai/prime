@@ -14,6 +14,10 @@ from prime_sandboxes import (
     Volume,
     VolumeListResponse,
     VolumeMount,
+    VolumeSync,
+    VolumeSyncFailedError,
+    VolumeSyncSupersededError,
+    VolumeVisibility,
 )
 from typer.testing import CliRunner
 
@@ -90,6 +94,7 @@ def test_volume_list_table_and_json(monkeypatch: pytest.MonkeyPatch, tmp_path: A
                 id="cvol-2",
                 name="shared",
                 team_id="team-1",
+                visibility="PUBLIC",
                 occupied_bytes=512 * 1024**2,
                 created_at=created,
             ),
@@ -121,6 +126,9 @@ def test_volume_list_table_and_json(monkeypatch: pytest.MonkeyPatch, tmp_path: A
     assert "Capacity" in output
     assert "512 GiB" in output
     assert "Account storage: 2.0 GB used of 1024 GiB limit" in output
+    assert "Visibility" in output
+    # A server without the field reads as PRIVATE, the server default.
+    assert "PRIVATE" in output and "PUBLIC" in output
     assert captured["team_id"] == "team-1"
     assert captured == {"team_id": "team-1", "page": 1, "per_page": 50}
 
@@ -138,6 +146,7 @@ def test_volume_list_table_and_json(monkeypatch: pytest.MonkeyPatch, tmp_path: A
         512 * 1024**2,
     ]
     assert [v["size_gb"] for v in payload["volumes"]] == [512, None]
+    assert [v["visibility"] for v in payload["volumes"]] == ["PRIVATE", "PUBLIC"]
     assert payload["storage_used_bytes"] == 2 * 1024**3
     assert payload["storage_limit_gb"] == 1024
 
@@ -199,8 +208,11 @@ def test_volume_get(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
         return Volume(
             id="cvol-1",
             name="data",
+            # A response namespace is the owner's slug, not the user id.
+            namespace="andrew",
             user_id="user-1",
             size_gb=512,
+            visibility="PUBLIC",
             head_checkpoint_id="chk-9",
             occupied_bytes=1536 * 1024**2,
             account_storage_used_bytes=2 * 1024**3,
@@ -216,10 +228,69 @@ def test_volume_get(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     output = strip_ansi(result.output)
     assert "data" in output and "cvol-1" in output and "Personal" in output
     assert "Head checkpoint: chk-9" in output
+    assert "Visibility: PUBLIC" in output
+    assert "Scope: Personal" in output
+    assert "Ref: andrew/data" in output
     assert "Capacity: 512 GiB" in output
     assert "Size: 1.5 GB" in output
     assert "Account storage: 2.0 GB used of 1024 GiB limit" in output
     assert captured["args"] == ("data", "team-1")
+
+
+def test_volume_get_foreign_public_volume_shows_its_ref(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    captured: dict[str, Any] = {}
+
+    def fake_get(self: Any, name: str, team_id: Any = None) -> Volume:
+        captured["args"] = (name, team_id)
+        # P7: a foreign GET carries no id and no owner fields.
+        return Volume(
+            name="data",
+            namespace="alice",
+            visibility="PUBLIC",
+            occupied_bytes=1536 * 1024**2,
+            size_gb=512,
+            created_at=datetime.now(timezone.utc),
+        )
+
+    monkeypatch.setattr("prime_sandboxes.volumes.Volumes.get", fake_get)
+
+    result = runner.invoke(app, ["sandbox", "volumes", "get", "alice/data"])
+
+    assert result.exit_code == 0, result.output
+    output = strip_ansi(result.output)
+    assert "Name: alice/data" in output
+    assert "Scope: Other account" in output
+    assert "Scope: Personal" not in output
+    assert "ID: -" in output
+    assert "Visibility: PUBLIC" in output
+    assert "Capacity: 512 GiB" in output
+    assert "Size: 1.5 GB" in output
+    assert "Account storage" not in output
+    assert captured["args"] == ("alice/data", None)
+
+
+def test_volume_get_rejects_a_ref_that_could_retarget_the_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    # Exercises the real SDK path builder through the CLI: an unchecked
+    # "../../sandbox/<id>" would be normalized into DELETE/GET /sandbox/<id>.
+    _configure_cli(monkeypatch, tmp_path)
+
+    result = runner.invoke(app, ["sandbox", "volumes", "get", "../../sandbox/sbx-1"])
+
+    assert result.exit_code == 1, result.output
+    output = strip_ansi(result.output)
+    assert "invalid volume name or ref" in output
+    assert "Unexpected error" not in output
+
+    # -y skips the confirmation; the DELETE never leaves the process.
+    deleted = runner.invoke(app, ["sandbox", "volumes", "delete", "../../sandbox/sbx-1", "-y"])
+
+    assert deleted.exit_code == 1, deleted.output
+    assert "invalid volume name or ref" in strip_ansi(deleted.output)
 
 
 def test_volume_delete_and_in_use_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
@@ -302,6 +373,114 @@ def test_volume_grow_requires_size_option(monkeypatch: pytest.MonkeyPatch, tmp_p
 
     assert result.exit_code == 2, result.output
     assert "--size-gb" in strip_ansi(result.output)
+
+
+def _fake_set_visibility(captured: dict[str, Any]) -> Any:
+    def fake_set_visibility(self: Any, name: str, requested: Any, *, team_id: Any = None) -> Volume:
+        captured["args"] = (name, requested, team_id)
+        return Volume(
+            id="cvol-1",
+            name=name,
+            team_id="team-1",
+            visibility=requested,
+            created_at=datetime.now(timezone.utc),
+        )
+
+    return fake_set_visibility
+
+
+def test_volume_set_visibility_public_prints_the_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "prime_sandboxes.volumes.Volumes.set_visibility", _fake_set_visibility(captured)
+    )
+
+    result = runner.invoke(
+        app, ["sandbox", "volumes", "set-visibility", "data", "--public", "--team-id", "team-1"]
+    )
+
+    assert result.exit_code == 0, result.output
+    output = strip_ansi(result.output)
+    assert captured["args"] == ("data", VolumeVisibility.PUBLIC, "team-1")
+    assert "Volume data is now public" in output
+    assert "Visibility: PUBLIC" in output
+    assert "cvol-1" in output
+
+
+def test_volume_set_visibility_private_sends_a_ref_and_prints_the_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "prime_sandboxes.volumes.Volumes.set_visibility", _fake_set_visibility(captured)
+    )
+
+    result = runner.invoke(app, ["sandbox", "volumes", "set-visibility", "alice/data", "--private"])
+
+    assert result.exit_code == 0, result.output
+    output = strip_ansi(result.output)
+    # The ref reaches the SDK untouched; the server resolves its namespace.
+    assert captured["args"] == ("alice/data", VolumeVisibility.PRIVATE, None)
+    assert "Volume alice/data is now private" in output
+    assert "Visibility: PRIVATE" in output
+
+
+def test_volume_set_visibility_requires_exactly_one_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    calls: list[Any] = []
+    monkeypatch.setattr(
+        "prime_sandboxes.volumes.Volumes.set_visibility",
+        lambda self, name, visibility, team_id=None: calls.append(name),
+    )
+
+    for flags in ([], ["--public", "--private"]):
+        result = runner.invoke(app, ["sandbox", "volumes", "set-visibility", "data", *flags])
+        assert result.exit_code == 1, result.output
+        output = strip_ansi(result.output)
+        assert "exactly one of --public or --private is required" in output
+        assert "Unexpected error" not in output
+
+    # Neither request reached the SDK.
+    assert calls == []
+
+
+def test_volume_set_visibility_surfaces_a_foreign_ref_404(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+
+    def not_found(self: Any, name: str, visibility: Any, *, team_id: Any = None) -> Volume:
+        raise APIError("HTTP 404: Volume alice/data does not exist")
+
+    monkeypatch.setattr("prime_sandboxes.volumes.Volumes.set_visibility", not_found)
+
+    result = runner.invoke(app, ["sandbox", "volumes", "set-visibility", "alice/data", "--public"])
+
+    assert result.exit_code == 1, result.output
+    output = strip_ansi(result.output)
+    assert "HTTP 404" in output
+    assert "Unexpected error" not in output
+
+
+def test_volume_sync_help_names_the_forced_discard_for_foreign_volumes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+
+    result = runner.invoke(app, ["sandbox", "volumes", "sync", "--help"])
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(strip_ansi(result.output).split())
+    # P10: a recipient sync always discards, whatever --discard says.
+    assert "always syncs as discard" in output
+    assert "never published into the owner's volume" in output
+    assert "<namespace>/<name>" in output
 
 
 # --- D2: prime sandbox volumes publish ---
@@ -554,16 +733,23 @@ def test_sandbox_create_volume_option(monkeypatch: pytest.MonkeyPatch, tmp_path:
             "data:/data",
             "--volume",
             "ro-data:/mnt:ro",
+            "--volume",
+            "rw-data:/work:rw",
+            "--volume",
+            "alice/shared:/shared:ro",
             "--yes",
         ],
     )
 
     assert result.exit_code == 0, result.output
     output = strip_ansi(result.output)
-    assert "Volumes: data:/data, ro-data:/mnt (ro)" in output
+    assert "Volumes: data:/data, ro-data:/mnt (ro), rw-data:/work" in output
+    # A ref keeps its slash and reaches the create payload untouched.
     assert captured["request"].volumes == [
         VolumeMount(name="data", mount_path="/data", read_only=False),
         VolumeMount(name="ro-data", mount_path="/mnt", read_only=True),
+        VolumeMount(name="rw-data", mount_path="/work", read_only=False),
+        VolumeMount(name="alice/shared", mount_path="/shared", read_only=True),
     ]
 
 
@@ -580,11 +766,16 @@ def test_sandbox_create_volume_option_rejects_malformed_syntax(
     for spec in ("data", "data:", ":/data"):
         result = runner.invoke(app, ["sandbox", "create", "--volume", spec, "--yes"])
         assert result.exit_code == 1, result.output
-        assert "expected NAME:/mount/path[:ro]" in strip_ansi(result.output)
+        assert "expected NAME:/mount/path[:ro|:rw]" in strip_ansi(result.output)
 
     result = runner.invoke(app, ["sandbox", "create", "--volume", "data::ro", "--yes"])
     assert result.exit_code == 1, result.output
     assert "empty mount path" in strip_ansi(result.output)
+
+    for spec in ("data:/work:rx", "data:/work:", "data:/work:ro:rw"):
+        result = runner.invoke(app, ["sandbox", "create", "--volume", spec, "--yes"])
+        assert result.exit_code == 1, result.output
+        assert "unknown mode" in strip_ansi(result.output)
 
     assert created == []
 
@@ -628,6 +819,9 @@ class _DevConfig:
     def __init__(self) -> None:
         self.base_url = "https://api.dev.example"
         self.team_id = None
+
+
+fake_rsync_help = SimpleNamespace(stdout="usage: rsync\n --info=FLAGS  verbosity", stderr="")
 
 
 def _configure_import_mocks(
@@ -676,6 +870,8 @@ def _configure_import_mocks(
         state["closed_sessions"].append((sandbox_id, session_id))
 
     def fake_rsync(command: Any, **kwargs: Any) -> Any:
+        if command == ["rsync", "--help"]:
+            return fake_rsync_help
         state["order"].append("rsync")
         state["rsync_calls"].append(list(command))
         state["rsync_kwargs"] = kwargs
@@ -744,8 +940,8 @@ def test_volume_import_happy_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Any
     assert "rsync" not in output
     assert "Copied data into volume" not in output
     assert "Publish requested" not in output
-    # Success-path rsync progress is suppressed; stderr stays attached.
-    assert state["rsync_kwargs"] == {"stdout": subprocess.DEVNULL}
+    # rsync's progress stays attached to the terminal.
+    assert state["rsync_kwargs"] == {}
 
     assert state["volume_creates"] == [("data", None, None)]
     sandbox_request = state["sandbox_request"]
@@ -765,15 +961,17 @@ def test_volume_import_happy_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Any
     assert state["closed_sessions"] == [("sbx-import-1", "sess-1")]
 
     (command,) = state["rsync_calls"]
-    assert command[:4] == ["rsync", "-az", "--partial", "-e"]
-    assert command[5] == f"{data_dir}/"
-    assert command[6] == "sess-1@gw.example.com:/volume/"
-    remote_shell = command[4]
+    assert command[:5] == ["rsync", "-az", "--partial", "--info=progress2", "-e"]
+    assert command[6] == f"{data_dir}/"
+    assert command[7] == "sess-1@gw.example.com:/volume/"
+    remote_shell = command[5]
     assert remote_shell.startswith("ssh -p 2022 -i ")
+    assert "-o IdentitiesOnly=yes" in remote_shell
     assert "ProxyCommand=" in remote_shell
     assert "prime_cli.ssh_proxy gw.example.com 2022 sess-1" in remote_shell
     assert "-o StrictHostKeyChecking=no" in remote_shell
     assert "-o UserKnownHostsFile=/dev/null" in remote_shell
+    assert "-o LogLevel=ERROR" in remote_shell
 
     assert state["deleted"] == ["sbx-import-1"]
     # Publish and durability checks sit strictly between rsync and cleanup,
@@ -849,6 +1047,29 @@ def test_volume_import_rsync_failure_keeps_volume_and_cleans_up(
     assert state["closed_sessions"] == [("sbx-import-1", "sess-1")]
 
 
+def test_volume_import_progress_flag_follows_rsync_support(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    state = _configure_import_mocks(monkeypatch, tmp_path)
+    run = subprocess.run
+
+    def openrsync(command: Any, **kwargs: Any) -> Any:
+        if command == ["rsync", "--help"]:
+            return SimpleNamespace(stdout="", stderr="usage: rsync [-abc]")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr("prime_cli.commands.sandbox_volumes.subprocess.run", openrsync)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    result = runner.invoke(app, ["sandbox", "volumes", "create", "data", "--from", str(data_dir)])
+
+    assert result.exit_code == 0, result.output
+    assert "--progress" in state["rsync_calls"][0]
+    assert "--info=progress2" not in state["rsync_calls"][0]
+
+
 def test_volume_import_rejects_missing_rsync_before_any_api_call(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
@@ -893,6 +1114,8 @@ def test_volume_import_reuses_existing_volume_scope(
     monkeypatch.setattr("prime_sandboxes.volumes.Volumes.create", taken)
 
     def succeeding_rsync(command: Any, **kwargs: Any) -> Any:
+        if command == ["rsync", "--help"]:
+            return fake_rsync_help
         state["rsync_calls"].append(list(command))
         return SimpleNamespace(returncode=0)
 
@@ -1029,6 +1252,8 @@ def test_volume_import_interrupt_before_publish_cleans_up(
     state = _configure_import_mocks(monkeypatch, tmp_path)
 
     def interrupted_run(command: Any, **kwargs: Any) -> Any:
+        if command == ["rsync", "--help"]:
+            return fake_rsync_help
         state["rsync_calls"].append(list(command))
         raise KeyboardInterrupt()
 
@@ -1259,6 +1484,8 @@ def test_ssh_connect_builds_command_and_closes_session(
     assert command[0] == "ssh"
     assert command[1] == "sess-1@gw.example.com"
     assert "-p" in command and "2022" in command
+    options = [value for flag, value in zip(command, command[1:]) if flag == "-o"]
+    assert "IdentitiesOnly=yes" in options
     assert command[-1] == "-v"
     assert closed == [("sbx-1", "sess-1")]
 
@@ -1274,3 +1501,227 @@ def test_ssh_connect_rejects_not_running(monkeypatch: pytest.MonkeyPatch, tmp_pa
 
     assert result.exit_code == 1, result.output
     assert "not running" in strip_ansi(result.output)
+
+
+# --- prime sandbox volumes sync ---
+
+
+def test_volume_sync_waits_by_default_and_prints_ids(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    captured: dict[str, Any] = {}
+
+    def fake_sync(
+        self: Any, sandbox_id: str, name: str, *, discard: bool = False, wait: bool = True
+    ) -> VolumeSync:
+        captured["args"] = (sandbox_id, name, discard, wait)
+        return VolumeSync(sync_id="sync-1", state="DONE", head_id="ckpt-9")
+
+    monkeypatch.setattr("prime_sandboxes.volumes.Volumes.sync", fake_sync)
+
+    result = runner.invoke(app, ["sandbox", "volumes", "sync", "data", "--sandbox", "sbx-1"])
+
+    assert result.exit_code == 0, result.output
+    output = strip_ansi(result.output)
+    assert captured["args"] == ("sbx-1", "data", False, True)
+    assert "Synced volume data in sandbox sbx-1" in output
+    assert "Head checkpoint: ckpt-9" in output
+
+
+def test_volume_sync_discard_says_the_changes_were_discarded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "prime_sandboxes.volumes.Volumes.sync",
+        lambda self, sandbox_id, name, *, discard=False, wait=True: VolumeSync(
+            sync_id="sync-1", state="DONE", head_id="ckpt-9"
+        ),
+    )
+
+    result = runner.invoke(
+        app, ["sandbox", "volumes", "sync", "data", "--sandbox", "sbx-1", "--discard"]
+    )
+
+    assert result.exit_code == 0, result.output
+    output = strip_ansi(result.output)
+    assert "Discarded unpublished changes to volume data in sandbox sbx-1" in output
+    assert "Synced volume" not in output
+
+
+def test_volume_sync_rollback_failed_hints_discard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "prime_sandboxes.volumes.Volumes.sync",
+        lambda self, sandbox_id, name, *, discard=False, wait=True: (_ for _ in ()).throw(
+            VolumeSyncFailedError("sbx-1", "data", "ROLLBACK_FAILED")
+        ),
+    )
+
+    result = runner.invoke(app, ["sandbox", "volumes", "sync", "data", "--sandbox", "sbx-1"])
+
+    assert result.exit_code == 1, result.output
+    output = " ".join(strip_ansi(result.output).split())
+    assert "volume sync failed: ROLLBACK_FAILED" in output
+    assert "Run this command with --discard" in output
+
+
+def test_volume_sync_no_wait_done_in_response_reports_completion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    # A terminal state in the POST response is reported even with --no-wait.
+    _configure_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "prime_sandboxes.volumes.Volumes.sync",
+        lambda self, sandbox_id, name, *, discard=False, wait=True: VolumeSync(
+            sync_id="sync-1", state="DONE", head_id="ckpt-9"
+        ),
+    )
+
+    result = runner.invoke(
+        app, ["sandbox", "volumes", "sync", "data", "--sandbox", "sbx-1", "--no-wait"]
+    )
+
+    assert result.exit_code == 0, result.output
+    output = strip_ansi(result.output)
+    assert "Synced volume data in sandbox sbx-1" in output
+    assert "Head checkpoint: ckpt-9" in output
+    assert "has not finished" not in output
+    assert "Sync ID" not in output
+
+
+def test_volume_sync_no_wait_failed_in_response_exits_nonzero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    # A FAILED state in the POST response fails the command even with
+    # --no-wait, instead of claiming the sync is still running.
+    _configure_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "prime_sandboxes.volumes.Volumes.sync",
+        lambda self, sandbox_id, name, *, discard=False, wait=True: VolumeSync(
+            sync_id="sync-1", state="FAILED", head_id=None, failure="BUSY"
+        ),
+    )
+
+    result = runner.invoke(
+        app, ["sandbox", "volumes", "sync", "data", "--sandbox", "sbx-1", "--no-wait"]
+    )
+
+    assert result.exit_code == 1, result.output
+    output = " ".join(strip_ansi(result.output).split())
+    assert "volume sync failed: BUSY" in output
+    assert "A process in the sandbox holds the volume; close it and retry." in output
+    assert "has not finished" not in output
+    assert "Unexpected error" not in output
+
+
+def test_volume_sync_discard_no_wait_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    captured: dict[str, Any] = {}
+
+    def fake_sync(
+        self: Any, sandbox_id: str, name: str, *, discard: bool = False, wait: bool = True
+    ) -> VolumeSync:
+        captured["args"] = (sandbox_id, name, discard, wait)
+        return VolumeSync(sync_id="sync-1", state="UNMOUNTING")
+
+    monkeypatch.setattr("prime_sandboxes.volumes.Volumes.sync", fake_sync)
+
+    result = runner.invoke(
+        app,
+        ["sandbox", "volumes", "sync", "data", "--sandbox", "sbx-1", "--discard", "--no-wait"],
+    )
+
+    assert result.exit_code == 0, result.output
+    output = strip_ansi(result.output)
+    assert captured["args"] == ("sbx-1", "data", True, False)
+    assert "Sync ID: sync-1" in output
+    assert "State: UNMOUNTING" in output
+    # No success claim before DONE.
+    assert "Synced volume" not in output
+    assert "has not finished" in output
+
+
+def test_volume_sync_failed_exits_nonzero_with_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "prime_sandboxes.volumes.Volumes.sync",
+        lambda self, sandbox_id, name, *, discard=False, wait=True: (_ for _ in ()).throw(
+            VolumeSyncFailedError("sbx-1", "data", "MERGE_FAILED")
+        ),
+    )
+
+    result = runner.invoke(app, ["sandbox", "volumes", "sync", "data", "--sandbox", "sbx-1"])
+
+    assert result.exit_code == 1, result.output
+    output = " ".join(strip_ansi(result.output).split())
+    assert "volume sync failed: MERGE_FAILED" in output
+    assert "holds the volume" not in output
+    assert "Unexpected error" not in output
+
+
+def test_volume_sync_replaced_sync_exits_nonzero_with_hint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "prime_sandboxes.volumes.Volumes.sync",
+        lambda self, sandbox_id, name, *, discard=False, wait=True: (_ for _ in ()).throw(
+            VolumeSyncSupersededError("sbx-1", "data", "sync-1", "sync-2")
+        ),
+    )
+
+    result = runner.invoke(app, ["sandbox", "volumes", "sync", "data", "--sandbox", "sbx-1"])
+
+    assert result.exit_code == 1, result.output
+    output = " ".join(strip_ansi(result.output).split())
+    assert "replaced by sync sync-2" in output
+    assert "Run this command again" in output
+    assert "Unexpected error" not in output
+
+
+def test_volume_sync_timeout_hints_rerun(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "prime_sandboxes.volumes.Volumes.sync",
+        lambda self, sandbox_id, name, *, discard=False, wait=True: (_ for _ in ()).throw(
+            TimeoutError("Volume 'data' in sandbox sbx-1 did not finish syncing")
+        ),
+    )
+
+    result = runner.invoke(app, ["sandbox", "volumes", "sync", "data", "--sandbox", "sbx-1"])
+
+    assert result.exit_code == 1, result.output
+    output = " ".join(strip_ansi(result.output).split())
+    assert "did not finish syncing" in output
+    assert "may still complete" in output
+    assert "Re-run this command" in output
+
+
+def test_volume_sync_surfaces_api_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _configure_cli(monkeypatch, tmp_path)
+    for message in (
+        "HTTP 404: Volume is not attached to this sandbox",
+        "HTTP 409: volume sync requires file-level merges on this deployment",
+    ):
+
+        def raise_api_error(
+            self: Any,
+            sandbox_id: str,
+            name: str,
+            *,
+            discard: bool = False,
+            wait: bool = True,
+            message: str = message,
+        ) -> Any:
+            raise APIError(message)
+
+        monkeypatch.setattr("prime_sandboxes.volumes.Volumes.sync", raise_api_error)
+        result = runner.invoke(app, ["sandbox", "volumes", "sync", "data", "--sandbox", "sbx-1"])
+        assert result.exit_code == 1, result.output
+        assert message in strip_ansi(result.output)

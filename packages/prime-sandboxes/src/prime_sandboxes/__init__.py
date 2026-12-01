@@ -26,6 +26,8 @@ from .exceptions import (
     SandboxOOMError,
     SandboxTimeoutError,
     UploadTimeoutError,
+    VolumeSyncFailedError,
+    VolumeSyncSupersededError,
 )
 from .images import AsyncImageClient, ImageClient
 from .models import (
@@ -62,7 +64,10 @@ from .models import (
     ImageUpdateSource,
     ImageVisibility,
     LanNetwork,
+    LanNetworkCheckpoint,
+    LanNetworkCheckpointMember,
     LanNetworkMember,
+    LanNetworkResume,
     LanRule,
     LocalhostForward,
     PausedSandbox,
@@ -87,11 +92,13 @@ from .models import (
     Volume,
     VolumeListResponse,
     VolumeMount,
+    VolumeSync,
+    VolumeVisibility,
 )
 from .process import AsyncSandboxProcess
 from .sandbox import AsyncSandboxClient, SandboxClient
 
-__version__ = "0.5.11"
+__version__ = "0.5.20"
 
 # Deprecated alias for backward compatibility
 TimeoutError = APITimeoutError
@@ -125,7 +132,10 @@ __all__ = [
     "BulkDeleteSandboxResponse",
     "EgressPolicyStatus",
     "LanNetwork",
+    "LanNetworkCheckpoint",
+    "LanNetworkCheckpointMember",
     "LanNetworkMember",
+    "LanNetworkResume",
     "LanRule",
     "LocalhostForward",
     "AdvancedConfigs",
@@ -166,6 +176,8 @@ __all__ = [
     "Volume",
     "VolumeListResponse",
     "VolumeMount",
+    "VolumeSync",
+    "VolumeVisibility",
     # Exceptions
     "APIError",
     "BatchStatusUnsupportedError",
@@ -184,4 +196,6 @@ __all__ = [
     "UploadTimeoutError",
     "DownloadTimeoutError",
     "ProcessOutputLostError",
+    "VolumeSyncFailedError",
+    "VolumeSyncSupersededError",
 ]

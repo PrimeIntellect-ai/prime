@@ -11,6 +11,7 @@ from prime_sandboxes import (
     APIError,
     CheckpointUsage,
     HeaderRule,
+    MatchedCheckpointTotals,
     SandboxCheckpoint,
     StartCommand,
     VolumeMount,
@@ -2239,10 +2240,16 @@ def test_account_checkpoint_list_defaults_to_a_limit(monkeypatch: pytest.MonkeyP
         checkpoint_count=743784,
         usage_computed_at=now,
     )
-    monkeypatch.setattr(
-        "prime_cli.commands.sandbox.SandboxClient.get_checkpoint_usage",
-        lambda self, team_id=None: usage,
-    )
+    usage_filters: list[Any] = []
+
+    def get_usage(self: Any, **kwargs: Any) -> CheckpointUsage:
+        usage_filters.append(kwargs["labels"])
+        if not kwargs["labels"]:
+            return usage
+        matched = MatchedCheckpointTotals(storage_used_bytes=5 * 1024**3, checkpoint_count=1210)
+        return usage.model_copy(update={"matched": matched})
+
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.get_checkpoint_usage", get_usage)
 
     capped = runner.invoke(app, ["sandbox", "checkpoint", "list", "--limit", "2", "-o", "json"])
     capped_json = json.loads(capped.output)
@@ -2251,13 +2258,19 @@ def test_account_checkpoint_list_defaults_to_a_limit(monkeypatch: pytest.MonkeyP
     table = runner.invoke(app, ["sandbox", "checkpoint", "list", "--limit", "2"])
     assert "Showing the oldest 2" in _flat(table.output)
     assert "of 2048 GiB limit, 743,784 retained checkpoints" in _flat(table.output)
-    # A truncated listing has no matched totals: they would undercount.
+    # No filter: account usage only.
     assert "matched" not in capped_json
     everything = runner.invoke(app, ["sandbox", "checkpoint", "list", "--all", "-o", "json"])
-    everything_json = json.loads(everything.output)
-    assert len(everything_json["checkpoints"]) == 5
-    assert everything_json["matched"] == {"storage_used_bytes": 0, "checkpoint_count": 5}
-    assert limits == [3, 3, None]
+    assert len(json.loads(everything.output)["checkpoints"]) == 5
+    # A filter adds the server's totals over all its matches, even on a capped page.
+    labelled = runner.invoke(
+        app, ["sandbox", "checkpoint", "list", "-l", "run", "--limit", "2", "-o", "json"]
+    )
+    assert json.loads(labelled.output)["matched"]["checkpoint_count"] == 1210
+    labelled_table = runner.invoke(app, ["sandbox", "checkpoint", "list", "-l", "run"])
+    assert "Matched: 5.0 GB used, 1,210 retained checkpoints" in _flat(labelled_table.output)
+    assert limits == [3, 3, None, 3, 101]
+    assert usage_filters == [None, None, None, ["run"], ["run"]]
 
 
 def test_checkpoint_list_rejects_checkpoint_id_without_sandbox(

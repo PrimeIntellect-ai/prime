@@ -3152,12 +3152,25 @@ class SandboxClient:
             )
         return checkpoint
 
-    def get_checkpoint_usage(self, team_id: Optional[str] = None) -> CheckpointUsage:
+    def get_checkpoint_usage(
+        self,
+        team_id: Optional[str] = None,
+        sandbox_id: Optional[str] = None,
+        states: Optional[List[str]] = None,
+        created_before: Optional[datetime] = None,
+        user_id: Optional[str] = None,
+        labels: Optional[List[str]] = None,
+    ) -> CheckpointUsage:
         """How many retained checkpoints your account (or team_id) has and the
-        storage they use against its checkpoint storage limit."""
+        storage they use against its checkpoint storage limit. With any filter
+        (as in list_all_checkpoints), ``matched`` totals its matches too."""
         team_id = team_id if team_id is not None else self.client.config.team_id
-        params = _owner_checkpoint_params(team_id, None, None, None)
+        params = _owner_checkpoint_params(
+            team_id, sandbox_id, states, created_before, user_id, labels
+        )
         params["limit"] = 1
+        if sandbox_id or states or created_before or user_id or labels:
+            params["totals"] = "true"
         response = self.client.request("GET", "/sandbox/checkpoints", params=params)
         return CheckpointUsage.model_validate(response)
 
@@ -5404,12 +5417,25 @@ class AsyncSandboxClient:
             )
         return checkpoint
 
-    async def get_checkpoint_usage(self, team_id: Optional[str] = None) -> CheckpointUsage:
+    async def get_checkpoint_usage(
+        self,
+        team_id: Optional[str] = None,
+        sandbox_id: Optional[str] = None,
+        states: Optional[List[str]] = None,
+        created_before: Optional[datetime] = None,
+        user_id: Optional[str] = None,
+        labels: Optional[List[str]] = None,
+    ) -> CheckpointUsage:
         """How many retained checkpoints your account (or team_id) has and the
-        storage they use against its checkpoint storage limit."""
+        storage they use against its checkpoint storage limit. With any filter
+        (as in list_all_checkpoints), ``matched`` totals its matches too."""
         team_id = team_id if team_id is not None else self.client.config.team_id
-        params = _owner_checkpoint_params(team_id, None, None, None)
+        params = _owner_checkpoint_params(
+            team_id, sandbox_id, states, created_before, user_id, labels
+        )
         params["limit"] = 1
+        if sandbox_id or states or created_before or user_id or labels:
+            params["totals"] = "true"
         response = await self.client.request("GET", "/sandbox/checkpoints", params=params)
         return CheckpointUsage.model_validate(response)
 

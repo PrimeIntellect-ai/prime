@@ -169,6 +169,17 @@ def test_push_many_into_a_taskset(hub):
     assert len(hub.tasksets["research/other"]["members"]) == 12
 
 
+def test_a_push_whose_own_task_has_the_tasksets_name_uploads_nothing(hub):
+    make("my-set")
+    result = run_tasks("push", "my-set", "--taskset", "my-set", ok=False)
+    assert "give the taskset another name" in result.output
+    assert hub.tasks == {} and hub.tasksets == {}
+    # Named otherwise, or into a taskset of another name, it goes.
+    run_tasks("push", "my-set", "--name", "other", "--taskset", "my-set")
+    run_tasks("push", "my-set", "--taskset", "second")
+    assert sorted(hub.tasksets) == ["research/my-set", "research/second"]
+
+
 def test_ten_tasks_are_asked_about(hub):
     make("all", 10)
     assert "--yes" in run_tasks("push", "all", ok=False).output
@@ -307,6 +318,9 @@ def test_a_name_that_is_not_there_explains_owners(hub):
     assert "write" not in run_tasks("show", "nothing", ok=False).output
     ts_result = run_tasksets("show", "org/set", ok=False)
     assert "no taskset 'org/set'" in ts_result.output
+    # A taskset's name can't hold `/`, so yours would be the part after it.
+    assert "write research/set." in ts_result.output
+    assert "research/org/set" not in ts_result.output
 
 
 def test_not_found_is_said_even_when_your_team_is_unknown(hub, monkeypatch):

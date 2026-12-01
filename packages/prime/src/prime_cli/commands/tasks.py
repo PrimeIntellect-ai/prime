@@ -18,6 +18,7 @@ from prime_hub import (
     discover,
     parse,
     parse_many,
+    task_name,
 )
 from prime_hub.client import MAX_PER_EDIT
 from prime_hub.refs import check_taskset_name
@@ -173,9 +174,11 @@ def _not_found(kind: str, text: str, ref: Ref, owner: _Owner) -> TaskFolderError
         # Only a hint: who you are may not be known, and isn't what went wrong.
         with contextlib.suppress(PrimeHubError, APIError):
             if ref.owner != owner.slug:
+                # A task's name can hold `/`, so all of it may be the name. A taskset's can't.
+                yours = text if kind == "task" else ref.name
                 message += (
                     f" The part before the first `/` is the owner: for a {kind} of yours with "
-                    f"that name, write {owner.slug}/{text}."
+                    f"that name, write {owner.slug}/{yours}."
                 )
     return TaskFolderError(message)
 
@@ -336,6 +339,14 @@ def push(
             into = _no_at(default, taskset, "taskset")
             check_taskset_name(into.name)
         under = default.slug
+        if into is not None and into.owner == under:
+            # Found before anything is uploaded: a task of that name would take it for good.
+            names = [name] if name else [task_name(found) for found in folders]
+            if into.name in names:
+                raise TaskFolderError(
+                    f"One of these tasks is named {into.name!r}, and so is the taskset. Under "
+                    "one owner a name is a task or a taskset: give the taskset another name."
+                )
 
         if len(folders) >= _CONFIRM_FROM and not yes:
             question = f"Upload {len(folders)} tasks from {folder.resolve()} under {under}?"

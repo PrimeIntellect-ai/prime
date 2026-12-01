@@ -963,14 +963,24 @@ def checkpoint_list(
     except APIError as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
+    # Totals of the matched retained checkpoints, comparable to the account
+    # usage; only when every match was fetched, else they would undercount.
+    matched = None if truncated else _retained_totals(results)
     if output == "json":
         data: dict = {"checkpoints": [c.model_dump(mode="json") for c in results]}
         if usage is not None:
             data["usage"] = usage.model_dump(mode="json")
+        if matched is not None:
+            data["matched"] = matched
         output_data_as_json(data, console)
         return
     if usage is not None:
         _print_checkpoint_usage(usage)
+    if matched is not None and (filtered or sandbox_id):
+        console.print(
+            f"Matched: {format_file_size(matched['storage_used_bytes'])} used, "
+            f"{matched['checkpoint_count']:,} retained checkpoints"
+        )
     if not results:
         console.print("No checkpoints found.")
         return
@@ -1017,6 +1027,15 @@ def checkpoint_list(
             f"[yellow]Showing the oldest {limit}; narrow with --state/--older-than/--label, "
             "or use --limit N / --all.[/yellow]"
         )
+
+
+def _retained_totals(checkpoints: List[SandboxCheckpoint]) -> dict:
+    """Count and stored bytes of the DURABLE ones: what the storage limit counts."""
+    retained = [c for c in checkpoints if c.state == "DURABLE"]
+    return {
+        "storage_used_bytes": sum(c.total_stored_bytes or 0 for c in retained),
+        "checkpoint_count": len(retained),
+    }
 
 
 def _print_checkpoint_usage(usage: CheckpointUsage) -> None:

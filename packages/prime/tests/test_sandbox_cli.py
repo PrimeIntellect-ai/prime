@@ -2251,8 +2251,12 @@ def test_account_checkpoint_list_defaults_to_a_limit(monkeypatch: pytest.MonkeyP
     table = runner.invoke(app, ["sandbox", "checkpoint", "list", "--limit", "2"])
     assert "Showing the oldest 2" in _flat(table.output)
     assert "of 2048 GiB limit, 743,784 retained checkpoints" in _flat(table.output)
+    # A truncated listing has no matched totals: they would undercount.
+    assert "matched" not in capped_json
     everything = runner.invoke(app, ["sandbox", "checkpoint", "list", "--all", "-o", "json"])
-    assert len(json.loads(everything.output)["checkpoints"]) == 5
+    everything_json = json.loads(everything.output)
+    assert len(everything_json["checkpoints"]) == 5
+    assert everything_json["matched"] == {"storage_used_bytes": 0, "checkpoint_count": 5}
     assert limits == [3, 3, None]
 
 

@@ -25,7 +25,11 @@ from ..utils import (
     output_data_as_json,
     validate_output_format,
 )
-from ..utils.environment_runtime import VERIFIERS_V0, classify_runtime_from_metadata
+from ..utils.environment_runtime import (
+    VERIFIERS_V0,
+    classify_runtime_from_metadata,
+    find_verifiers_requirement,
+)
 from ..utils.hub import HubAPIError, HubClient, ReleaseRequest, publish_release
 from ..utils.hub_components import detect_components
 from ..utils.package_push import (
@@ -40,6 +44,7 @@ from ..utils.package_push import (
     write_source,
 )
 from ..utils.prompt import confirm_or_skip
+from .config import validate_team_id
 
 app = PlainTyper(
     help="Run a pipeline (a package on the Environments Hub) on the platform, and fetch what "
@@ -86,6 +91,23 @@ GET_JSON_HELP = json_output_help(
 def _fail(error: Exception) -> NoReturn:
     console.print(f"[red]Error:[/red] {escape(str(error))}")
     raise typer.Exit(1)
+
+
+def _team_id(team: Optional[str]) -> Optional[str]:
+    """The team a command acts for: `--team`, else the selected account context. `--team` is a
+    team's ID, as on the other commands that act for a team; only `push` names a team by its
+    slug, which is how the Hub names an owner."""
+    if not team or not team.strip():
+        return Config().team_id
+    team = team.strip()
+    if not validate_team_id(team):
+        _fail(
+            ValueError(
+                f"--team takes a team ID here, and {team!r} isn't one. "
+                "`prime teams list` shows your teams' IDs."
+            )
+        )
+    return team
 
 
 def _when(value: Optional[str]) -> str:
@@ -207,7 +229,11 @@ def push(
         help="Owner slug (user or team) to push to, for collaborators with write access.",
     ),
     team: Optional[str] = typer.Option(
-        None, "--team", "-t", help="Team slug to push under (default: your selected team)."
+        None,
+        "--team",
+        "-t",
+        help="Team slug to push under, as `prime env push` takes it (default: your selected "
+        "team). The other pipelines commands take a team ID.",
     ),
     visibility: Optional[str] = typer.Option(
         None,
@@ -228,6 +254,14 @@ def push(
     as_json = output == "json"
     if visibility is not None and visibility.strip().lower() not in ("public", "private"):
         _fail(ValueError("--visibility must be PUBLIC or PRIVATE"))
+    # With --owner the team isn't used: the package goes under the owner.
+    if not owner and team and validate_team_id(team.strip()):
+        _fail(
+            ValueError(
+                f"--team takes a team slug here, and {team.strip()!r} is a team ID. "
+                "`prime teams list` shows your teams' slugs."
+            )
+        )
     package_dir = path.resolve()
     try:
         with (package_dir / "pyproject.toml").open("rb") as file:
@@ -250,10 +284,17 @@ def push(
         distribution = wheel_distribution(wheel)
         check_name_matches_distribution(str(name), distribution)
         requires_dist = requires_dist_of(wheel)
+        if classify_runtime_from_metadata(requires_dist) == VERIFIERS_V0:
+            # The Hub takes no components from a verifiers v0 release, and a pipeline is one.
+            _fail(
+                ValueError(
+                    f"A pipeline can't be a verifiers v0 package, and this one requires "
+                    f"`{find_verifiers_requirement(requires_dist)}`. Require verifiers>=0.2.0 "
+                    "in pyproject.toml."
+                )
+            )
         # The verifiers components it exports too, if any; the platform checks the pipeline.
-        components: List[dict[str, Any]] = []
-        if classify_runtime_from_metadata(requires_dist) != VERIFIERS_V0:
-            components = detect_components(package_dir, distribution).components
+        components: List[dict[str, Any]] = detect_components(package_dir, distribution).components
         components.append({"kind": "pipeline"})
         api = APIClient()
         owner_slug = resolve_owner(api, owner=owner, team=team, configured_team=api.config.team_id)
@@ -327,8 +368,8 @@ def run(
         None,
         "--team",
         "-t",
-        help="With a package: run as this team (default: your selected team). A saved "
-        "pipeline runs as its own account.",
+        help="With a package: Team ID to run as (defaults to the selected account context). A "
+        "saved pipeline runs as its own account.",
     ),
     name: Optional[str] = typer.Option(
         None,
@@ -398,7 +439,7 @@ def run(
             "config": declared.get("config") or {},
             "capabilities": capabilities,
             "name": name,
-            "team_id": team or Config().team_id,
+            "team_id": _team_id(team),
             "pipeline_id": pipeline,
         }
     elif not _ID.match(target):
@@ -454,7 +495,7 @@ def _listing(endpoint: str, params: dict[str, Any], num: int, page: int) -> dict
 @app.command("list", epilog=LIST_JSON_HELP)
 def list_pipelines(
     team: Optional[str] = typer.Option(
-        None, "--team", "-t", help="This team's pipelines (default: your selected team's)."
+        None, "--team", "-t", help="Team ID (defaults to the selected account context)"
     ),
     num: int = typer.Option(20, "--num", "-n", help=f"Items per page (at most {MAX_PER_PAGE})"),
     page: int = typer.Option(1, "--page", "-p", help="Page number"),
@@ -462,7 +503,7 @@ def list_pipelines(
 ) -> None:
     """Your pipelines, last saved first, each with its latest run."""
     validate_output_format(output, console)
-    found = _listing("/pipelines", {"team_id": team or Config().team_id}, num, page)
+    found = _listing("/pipelines", {"team_id": _team_id(team)}, num, page)
     if output == "json":
         output_data_as_json(found, console)
         return
@@ -494,8 +535,7 @@ def list_runs(
         None,
         "--team",
         "-t",
-        help="Without a pipeline: the runs of this team's pipelines (default: your selected "
-        "team's).",
+        help="Without a pipeline: Team ID (defaults to the selected account context).",
     ),
     num: int = typer.Option(20, "--num", "-n", help=f"Items per page (at most {MAX_PER_PAGE})"),
     page: int = typer.Option(1, "--page", "-p", help="Page number"),
@@ -504,7 +544,7 @@ def list_runs(
     """Runs, newest first: of one pipeline, or of all your pipelines."""
     validate_output_format(output, console)
     # A pipeline has its own account, so no team goes with it.
-    where = {"pipeline_id": pipeline} if pipeline else {"team_id": team or Config().team_id}
+    where = {"pipeline_id": pipeline} if pipeline else {"team_id": _team_id(team)}
     found = _listing("/pipelines/runs", where, num, page)
     if output == "json":
         output_data_as_json(found, console)

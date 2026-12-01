@@ -82,6 +82,39 @@ def test_a_published_version_is_refused(hub: FakeHub, pipeline):
     assert "--auto-bump" not in output
 
 
+@pytest.mark.parametrize("requirement", ["verifiers<0.2.0", "verifiers"])
+def test_a_verifiers_v0_package_is_refused_before_anything_is_sent(
+    hub: FakeHub, pipeline, monkeypatch, requirement
+):
+    def build(package_dir: Path) -> Path:
+        return write_wheel(package_dir / "dist", "math-loop", "1.0.0", [requirement])
+
+    monkeypatch.setattr(pipelines_command, "build_wheel", build)
+    result = _push("--path", str(pipeline))
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), output
+    assert "verifiers v0" in output and requirement in output and "verifiers>=0.2.0" in output
+    assert not hub.releases and not hub.calls
+
+
+def test_a_team_id_is_refused_where_a_team_slug_is_taken(hub: FakeHub, pipeline):
+    result = _push("--path", str(pipeline), "--team", "c" + "t" * 24)
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), output
+    assert "--team takes a team slug here" in output and "prime teams list" in output
+    assert not hub.releases and not hub.calls
+
+
+def test_a_team_is_not_checked_when_an_owner_is_given(hub: FakeHub, pipeline):
+    result = _push("--path", str(pipeline), "--owner", "alice", "--team", "c" + "t" * 24)
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 0, output
+    assert "Pushed alice/math-loop@1.0.0" in output
+
+
 def test_a_folder_without_a_project_is_refused(hub: FakeHub, tmp_path):
     result = _push("--path", str(tmp_path))
 

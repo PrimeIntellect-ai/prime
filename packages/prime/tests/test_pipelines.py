@@ -14,6 +14,8 @@ TEST_ENV = {
     "PRIME_DISABLE_VERSION_CHECK": "1",
     "PRIME_API_KEY": "test-key",
 }
+# A team ID, as the platform makes them (a cuid).
+TEAM = "c" + "t" * 24
 RUN = {
     "id": "run1",
     "pipeline_id": "p1",
@@ -73,11 +75,11 @@ def test_run_submits_the_package_with_the_secrets_it_names(api: Dict[str, Any]) 
 
 def test_run_names_the_pipeline_it_saves(api: Dict[str, Any]) -> None:
     result = runner.invoke(
-        app, ["pipelines", "run", "acme/triage", "--name", "nightly", "-t", "t1"], env=TEST_ENV
+        app, ["pipelines", "run", "acme/triage", "--name", "nightly", "-t", TEAM], env=TEST_ENV
     )
     assert result.exit_code == 0, result.output
     body = api["post"][1]
-    assert (body["name"], body["team_id"], body["pipeline_id"]) == ("nightly", "t1", None)
+    assert (body["name"], body["team_id"], body["pipeline_id"]) == ("nightly", TEAM, None)
     assert "Pipeline: p1" in result.output
 
 
@@ -801,6 +803,31 @@ def test_an_output_never_replaces_another_output_of_the_run(
         assert (tmp_path / "a" / second).read_bytes() == b"second"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [["run", "acme/triage"], ["list"], ["runs"]],
+)
+def test_a_team_slug_is_refused_where_a_team_id_is_taken(
+    monkeypatch: pytest.MonkeyPatch, command
+) -> None:
+    def never(self: Any, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        raise AssertionError("nothing is sent")
+
+    monkeypatch.setattr("prime_cli.client.APIClient.get", never)
+    monkeypatch.setattr("prime_cli.client.APIClient.post", never)
+    result = runner.invoke(app, ["pipelines", *command, "--team", "prime-compute"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), output
+    assert "--team takes a team ID here" in output and "prime-compute" in output
+    assert "prime teams list" in output
+
+
+@pytest.mark.parametrize("command", ["run", "list", "runs"])
+def test_help_says_team_is_an_id(command) -> None:
+    result = runner.invoke(app, ["pipelines", command, "--help"], env=TEST_ENV)
+    assert "Team ID" in " ".join(strip_ansi(result.output).split())
+
+
 def test_outputs_say_when_the_folder_cannot_be_made(api: Dict[str, Any], tmp_path) -> None:
     (tmp_path / "file").write_text("in the way")
     result = runner.invoke(
@@ -863,7 +890,7 @@ PIPELINES = {
         {
             "id": "p1",
             "name": "nightly [draft]",
-            "team_id": "t1",
+            "team_id": TEAM,
             "version": "a" * 64,
             "package": "acme/triage",
             "updated_at": "2026-11-11T10:20:30Z",
@@ -873,7 +900,7 @@ PIPELINES = {
         {
             "id": "p2",
             "name": "idle",
-            "team_id": "t1",
+            "team_id": TEAM,
             "version": "b" * 64,
             "package": "acme/idle@1.0",
             "updated_at": "2026-11-10T08:00:00Z",
@@ -930,10 +957,10 @@ def saved(monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
 
 
 def test_list_shows_each_pipeline_with_its_latest_run(saved: Dict[str, Any]) -> None:
-    result = runner.invoke(app, ["pipelines", "list", "-t", "t1"], env=TEST_ENV)
+    result = runner.invoke(app, ["pipelines", "list", "-t", TEAM], env=TEST_ENV)
     assert result.exit_code == 0, result.output
     assert saved["requests"] == [
-        ("GET", "/pipelines", {"team_id": "t1", "page": 1, "per_page": 20})
+        ("GET", "/pipelines", {"team_id": TEAM, "page": 1, "per_page": 20})
     ]
     for text in (
         "p1",
@@ -984,10 +1011,10 @@ def test_the_largest_page_is_asked_for_as_given(saved: Dict[str, Any], command) 
 
 
 def test_runs_lists_one_pipelines_or_the_accounts(saved: Dict[str, Any]) -> None:
-    result = runner.invoke(app, ["pipelines", "runs", "-t", "t1", "-n", "2"], env=TEST_ENV)
+    result = runner.invoke(app, ["pipelines", "runs", "-t", TEAM, "-n", "2"], env=TEST_ENV)
     assert result.exit_code == 0, result.output
     assert saved["requests"] == [
-        ("GET", "/pipelines/runs", {"team_id": "t1", "page": 1, "per_page": 2})
+        ("GET", "/pipelines/runs", {"team_id": TEAM, "page": 1, "per_page": 2})
     ]
     for text in (
         "run1",
@@ -1003,7 +1030,7 @@ def test_runs_lists_one_pipelines_or_the_accounts(saved: Dict[str, Any]) -> None
 
     # A pipeline has its own account: no team is sent with it.
     saved["requests"].clear()
-    result = runner.invoke(app, ["pipelines", "runs", "p1", "-t", "t1"], env=TEST_ENV)
+    result = runner.invoke(app, ["pipelines", "runs", "p1", "-t", TEAM], env=TEST_ENV)
     assert result.exit_code == 0, result.output
     assert saved["requests"] == [
         ("GET", "/pipelines/runs", {"pipeline_id": "p1", "page": 1, "per_page": 20})
@@ -1019,7 +1046,7 @@ def test_runs_lists_one_pipelines_or_the_accounts(saved: Dict[str, Any]) -> None
 def test_run_of_a_pipeline_id_starts_its_latest_version(saved: Dict[str, Any]) -> None:
     env = {**TEST_ENV, "GITHUB_TOKEN": "gh"}
     args = ["--secret", "GITHUB_TOKEN", "--run-package", "--allow-host", "api.github.com"]
-    result = runner.invoke(app, ["pipelines", "run", "p1", *args, "-t", "t1"], env=env)
+    result = runner.invoke(app, ["pipelines", "run", "p1", *args, "-t", TEAM], env=env)
     assert result.exit_code == 0, result.output
     ((method, endpoint, body),) = saved["requests"]
     assert (method, endpoint) == ("POST", "/pipelines/runs")

@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from prime_tasks import Ref, TaskFolderError, parse, parse_many
-from prime_tasks.refs import check_taskset_name
+from prime_hub import Ref, TaskFolderError, parse, parse_many
+from prime_hub.refs import check_taskset_name
 
 
 @pytest.mark.parametrize(

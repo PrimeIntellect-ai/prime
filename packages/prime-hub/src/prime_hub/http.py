@@ -14,7 +14,7 @@ import httpx
 from . import config
 from .exceptions import (
     IntegrityError,
-    PrimeTasksError,
+    PrimeHubError,
     StorageError,
     TransportError,
     UnauthorizedError,
@@ -61,7 +61,7 @@ def user_agent() -> str:
     from . import __version__
 
     version = ".".join(str(part) for part in sys.version_info[:3])
-    return f"prime-tasks/{__version__} python/{version}"
+    return f"prime-hub/{__version__} python/{version}"
 
 
 class _Clients:
@@ -206,7 +206,7 @@ class HubHTTP:
         """GET a signed link into `output`, which is rewound for each attempt."""
         for attempt in range(_ATTEMPTS):
             response: Optional[httpx.Response] = None
-            problem: PrimeTasksError
+            problem: PrimeHubError
             try:
                 output.seek(0)
                 output.truncate()
@@ -237,7 +237,7 @@ class HubHTTP:
         whole, with its `Content-Length`."""
         for attempt in range(_ATTEMPTS):
             response: Optional[httpx.Response] = None
-            problem: PrimeTasksError
+            problem: PrimeHubError
             try:
                 with self._storage.borrow() as client:
                     response = client.put(

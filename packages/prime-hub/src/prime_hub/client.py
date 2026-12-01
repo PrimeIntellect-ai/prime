@@ -6,7 +6,7 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Union
 import httpx
 
 from . import downloads, uploads
-from .exceptions import ConflictError, NotFoundError, PrimeTasksError
+from .exceptions import ConflictError, NotFoundError, PrimeHubError
 from .http import HubHTTP, segment, task_path
 from .models import (
     ArchiveLink,
@@ -167,7 +167,7 @@ class Tasks(_Resource):
 
     def archive_links(
         self, tasks: Iterable[Union[str, Ref]]
-    ) -> List[Union[ArchiveLink, PrimeTasksError]]:
+    ) -> List[Union[ArchiveLink, PrimeHubError]]:
         """The same for many tasks, in order. One that can't be had is its error."""
         return downloads.archive_links(self._http, [_ref(task) for task in tasks])
 
@@ -416,7 +416,7 @@ class Tasksets(_Resource):
         return total
 
 
-class TasksClient:
+class HubClient:
     """Stored tasks and tasksets on the Prime Intellect Hub.
 
     The API key is `api_key`, or `PRIME_API_KEY`, or the one `prime login` saved. One
@@ -440,7 +440,7 @@ class TasksClient:
     def close(self) -> None:
         self._http.close()
 
-    def __enter__(self) -> "TasksClient":
+    def __enter__(self) -> "HubClient":
         return self
 
     def __exit__(self, *_: object) -> None:

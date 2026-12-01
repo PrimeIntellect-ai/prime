@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from prime_tasks import (
+from prime_hub import (
     IntegrityError,
     NotFoundError,
     Ref,
@@ -14,7 +14,7 @@ from prime_tasks import (
 
 
 def left_behind(path):
-    return [p.name for p in path.rglob("*") if p.name.startswith(".prime-tasks")]
+    return [p.name for p in path.rglob("*") if p.name.startswith(".prime-hub")]
 
 
 @pytest.fixture
@@ -142,7 +142,7 @@ def test_folders_keep_their_names_when_a_lookup_fails(client, hub, stored, make_
 def test_an_empty_folder_taken_meanwhile(client, hub, stored, tmp_path, monkeypatch):
     out = tmp_path / "out"
     out.mkdir()
-    import prime_tasks.downloads as downloads
+    import prime_hub.downloads as downloads
 
     rename = downloads.os.rename
 
@@ -161,7 +161,7 @@ def test_progress_reaches_the_end_whatever_fails(client, hub, stored, tmp_path, 
     tell = lambda done, total: seen.append((done, total))  # noqa: E731
     client.tasks.download_many(["research/a", "research/b"], tmp_path / "x", progress=tell)
     assert seen == [(2, 2)]
-    monkeypatch.setattr("prime_tasks.downloads._FIRST_LINKS", 1)
+    monkeypatch.setattr("prime_hub.downloads._FIRST_LINKS", 1)
 
     def intercept(request):
         if request.url.path.endswith("/archives") and "cursor" in request.url.params:
@@ -173,7 +173,7 @@ def test_progress_reaches_the_end_whatever_fails(client, hub, stored, tmp_path, 
 
 
 def test_a_selection_is_looked_up_many_at_once(client, hub, make_task, tmp_path, monkeypatch):
-    monkeypatch.setattr("prime_tasks.downloads._LINKS_PER_LOOK_UP", 5)
+    monkeypatch.setattr("prime_hub.downloads._LINKS_PER_LOOK_UP", 5)
     folders = [make_task(f"src/t{i:02}") for i in range(12)]
     client.tasks.upload(folders, owner="research")
     client.tasks.upload(folders[:2], owner="alice")
@@ -287,8 +287,8 @@ def test_a_folder_that_holds_something_else(client, hub, stored, tmp_path):
 
 
 def test_links_come_in_pages(client, hub, make_task, tmp_path, monkeypatch):
-    monkeypatch.setattr("prime_tasks.downloads._FIRST_LINKS", 3)
-    monkeypatch.setattr("prime_tasks.downloads._LINKS", 4)
+    monkeypatch.setattr("prime_hub.downloads._FIRST_LINKS", 3)
+    monkeypatch.setattr("prime_hub.downloads._LINKS", 4)
     folders = [make_task(f"src/t{i:02}") for i in range(12)]
     client.tasks.upload(folders, owner="research")
     client.tasksets.get_or_create("research", "set")
@@ -316,7 +316,7 @@ def test_an_expired_link_is_renewed(client, hub, stored, tmp_path):
 
 
 def test_links_that_stop_coming_fail_only_the_rest(client, hub, stored, tmp_path, monkeypatch):
-    monkeypatch.setattr("prime_tasks.downloads._FIRST_LINKS", 2)
+    monkeypatch.setattr("prime_hub.downloads._FIRST_LINKS", 2)
 
     def intercept(request):
         if request.url.path.endswith("/archives") and "cursor" in request.url.params:
@@ -340,6 +340,6 @@ def test_a_changed_manifest_is_refused(client, hub, stored, tmp_path):
 
 def test_a_download_killed_before_its_manifest_can_be_run_again(client, hub, stored, tmp_path):
     (tmp_path / "out").mkdir()
-    (tmp_path / "out" / ".prime-tasks-x1").write_text("{")
+    (tmp_path / "out" / ".prime-hub-x1").write_text("{")
     report = client.tasksets.download("research", "set", tmp_path / "out")
     assert {item.status for item in report.items} == {"downloaded"}

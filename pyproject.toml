@@ -33,7 +33,7 @@ prime-traces    = false
 # CA bundle: security fixes (e.g. 2026.10.19 for the eMudhra compromise) must not wait out the cooldown
 certifi         = false
 prime-runs      = false
-prime-tasks     = false
+prime-hub       = false
 
 [tool.uv.sources]
 prime-tunnel = { workspace = true }
@@ -45,7 +45,7 @@ pythonpath = [
     "packages/prime-evals/src",
     "packages/prime-traces/src",
     "packages/prime-runs/src",
-    "packages/prime-tasks/src",
+    "packages/prime-hub/src",
 ]
 testpaths = [
     "packages/*/tests",

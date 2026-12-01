@@ -4,7 +4,7 @@ import httpx
 import pytest
 from fake_hub import PART, error
 
-from prime_tasks import ForbiddenError, TaskFolderError, TransferFailed, folder
+from prime_hub import ForbiddenError, TaskFolderError, TransferFailed, folder
 
 
 def test_small_tasks_share_requests(client, hub, make_task):

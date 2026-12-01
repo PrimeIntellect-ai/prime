@@ -1,11 +1,11 @@
-name: Release prime-tasks
+name: Release prime-hub
 
 on:
   push:
     branches: [ "main" ]
     paths:
-      - 'packages/prime-tasks/**'
-      - '.github/workflows/release-tasks.yml'
+      - 'packages/prime-hub/**'
+      - '.github/workflows/release-hub.yml'
   workflow_dispatch:
     inputs:
       force_release:
@@ -28,16 +28,16 @@ jobs:
 
       - name: Get version
         id: version
-        working-directory: packages/prime-tasks
+        working-directory: packages/prime-hub
         run: |
-          VERSION=$(grep -E "^__version__\s*=\s*" src/prime_tasks/__init__.py | sed -E 's/^__version__[[:space:]]*=[[:space:]]*"([^"]+)".*$/\1/')
+          VERSION=$(grep -E "^__version__\s*=\s*" src/prime_hub/__init__.py | sed -E 's/^__version__[[:space:]]*=[[:space:]]*"([^"]+)".*$/\1/')
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Version: $VERSION"
 
       - name: Check for existing tag
         id: check_tag
         run: |
-          TAG="prime-tasks-v${{ steps.version.outputs.version }}"
+          TAG="prime-hub-v${{ steps.version.outputs.version }}"
           if git tag -l "$TAG" | grep -q .; then
             echo "exists=true" >> $GITHUB_OUTPUT
             echo "Tag $TAG already exists"
@@ -49,14 +49,14 @@ jobs:
       - name: Refuse untagged releases outside main
         if: github.event_name == 'workflow_dispatch' && steps.check_tag.outputs.exists != 'true' && github.ref != 'refs/heads/main'
         run: |
-          echo "::error title=Invalid release ref::New prime-tasks releases must be dispatched from main, not ${{ github.ref }}."
+          echo "::error title=Invalid release ref::New prime-hub releases must be dispatched from main, not ${{ github.ref }}."
           exit 1
 
       # A forced release must build the tagged source, not whatever the
       # dispatch ref currently points at.
       - name: Check out existing tag
         if: steps.check_tag.outputs.exists == 'true' && inputs.force_release == 'true'
-        run: git checkout --detach "prime-tasks-v${{ steps.version.outputs.version }}"
+        run: git checkout --detach "prime-hub-v${{ steps.version.outputs.version }}"
 
       - name: Set up Python
         if: steps.check_tag.outputs.exists != 'true' || inputs.force_release == 'true'
@@ -70,7 +70,7 @@ jobs:
 
       - name: Build package
         if: steps.check_tag.outputs.exists != 'true' || inputs.force_release == 'true'
-        working-directory: packages/prime-tasks
+        working-directory: packages/prime-hub
         run: |
           uv build --out-dir dist
 
@@ -78,13 +78,13 @@ jobs:
         if: steps.check_tag.outputs.exists != 'true' || inputs.force_release == 'true'
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
         with:
-          packages-dir: packages/prime-tasks/dist
+          packages-dir: packages/prime-hub/dist
           skip-existing: ${{ inputs.force_release == 'true' }}
 
       - name: Create tag
         if: steps.check_tag.outputs.exists != 'true'
         run: |
-          TAG="prime-tasks-v${{ steps.version.outputs.version }}"
+          TAG="prime-hub-v${{ steps.version.outputs.version }}"
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           git tag -a "$TAG" -m "Release $TAG"

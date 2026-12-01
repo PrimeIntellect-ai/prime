@@ -36,11 +36,16 @@ from ..utils import (
     output_data_as_json,
     validate_output_format,
 )
-from ..utils.hub_starter import write_starter
 from . import hub_views as views
 from .teams import fetch_teams
 
 app = PlainTyper(help="Store, version and download tasks and tasksets", no_args_is_help=True)
+
+taskset_app = PlainTyper(
+    help="Change which tasks a taskset has, and release it", no_args_is_help=True
+)
+app.add_typer(taskset_app, name="taskset")
+
 console = get_console()
 error_console = get_console(stderr=True)
 
@@ -269,19 +274,6 @@ def _tasks(count: int) -> str:
 
 
 # --- commands -----------------------------------------------------------------
-
-
-@app.command("init")
-def init(
-    folder: Path = typer.Argument(..., help="Folder to create"),
-) -> None:
-    """Create a starter task folder. Needs no login."""
-    with _errors():
-        if folder.exists():
-            raise TaskFolderError(f"{folder} already exists")
-        write_starter(folder)
-    _say(f"Created a task in {folder}")
-    console.print(f"[dim]Upload it with: prime hub push {escape(str(folder))}[/dim]")
 
 
 def _task_folders(folder: Path, max_depth: int, kind: Optional[str]) -> Tuple[List[Path], bool]:
@@ -618,7 +610,7 @@ def pull(
         _finish(report, output)
 
 
-@app.command("add", epilog=MEMBERS_JSON_HELP)
+@taskset_app.command("add", epilog=MEMBERS_JSON_HELP)
 def add(
     taskset: str = typer.Argument(..., help=f"Taskset: {_TASK_ARGUMENT}"),
     tasks: List[str] = typer.Argument(..., help=f"Tasks: {_TASK_ARGUMENT}. {_STDIN_HELP}"),
@@ -652,7 +644,7 @@ def add(
     )
 
 
-@app.command("remove", epilog=MEMBERS_JSON_HELP)
+@taskset_app.command("remove", epilog=MEMBERS_JSON_HELP)
 def remove(
     taskset: str = typer.Argument(..., help=f"Taskset: {_TASK_ARGUMENT}"),
     tasks: Optional[List[str]] = typer.Argument(
@@ -694,11 +686,11 @@ def _require_no_versions(given: List[str]) -> None:
     if any("@" in text for text in given):
         raise TaskFolderError(
             "A taskset's list holds tasks, not versions: leave out the @. "
-            "`prime hub release` pins the latest version of each."
+            "`prime hub taskset release` pins the latest version of each."
         )
 
 
-@app.command("release", epilog=RELEASE_JSON_HELP)
+@taskset_app.command("release", epilog=RELEASE_JSON_HELP)
 def release(
     taskset: str = typer.Argument(..., help=f"Taskset: {_TASK_ARGUMENT}"),
     description: Optional[str] = typer.Option(None, "--description", help="What this release is"),

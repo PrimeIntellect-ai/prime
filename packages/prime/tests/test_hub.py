@@ -4,6 +4,8 @@ from pathlib import Path
 
 import httpx
 import pytest
+from prime_cli.commands.hub import app as hub_app
+from prime_cli.commands.hub import taskset_app as hub_taskset_app
 from prime_cli.core.client import APIClient
 from prime_cli.main import app
 from typer.testing import CliRunner
@@ -58,15 +60,29 @@ def data(*args, **kwargs):
 
 
 def make(name, count=1):
-    run("init", name) if count == 1 else [run("init", f"{name}/t{i:02}") for i in range(count)]
+    folders = [Path(name)] if count == 1 else [Path(name, f"t{i:02}") for i in range(count)]
+    for folder in folders:
+        for path, text in {
+            "task.toml": 'version = "1.0"\n',
+            "instruction.md": "Say hello.\n",
+            "environment/Dockerfile": "FROM python:3.12-slim\n",
+            "tests/test.sh": "echo 1 > /logs/verifier/reward.txt\n",
+        }.items():
+            (folder / path).parent.mkdir(parents=True, exist_ok=True)
+            (folder / path).write_text(text)
     return Path(name)
 
 
-def test_init_makes_a_task_that_can_be_pushed(hub):
-    run("init", "deep/hello")
-    result = run("push", "deep/hello")
-    assert "Uploaded research/hello@1" in result.stdout
-    assert "already exists" in run("init", "deep/hello", ok=False).output
+def test_push_a_task(hub):
+    make("deep/hello")
+    assert "Uploaded research/hello@1" in run("push", "deep/hello").stdout
+
+
+def test_top_level_verbs_are_for_anything_on_the_hub(hub):
+    top = {c.name for c in hub_app.registered_commands}
+    assert top == {"push", "list", "show", "pull", "edit", "archive", "restore"}
+    of_tasksets = {c.name for c in hub_taskset_app.registered_commands}
+    assert of_tasksets == {"add", "remove", "release"}
 
 
 def test_push_again_finds_the_same_version(hub):
@@ -173,7 +189,7 @@ def test_list(hub):
     make("all", 3)
     run("push", "all", "--label", "x")
     run("push", "all/t00", "--owner", "alice", "--name", "mine")
-    run("add", "my-set", "t00", "t01")
+    run("taskset", "add", "my-set", "t00", "t01")
     assert run("list", "--kind", "task", "--ids").stdout.split() == [
         "research/t00",
         "research/t01",
@@ -197,15 +213,15 @@ def test_show_finds_out_what_a_name_is(hub):
     shown = data("show", "my-set")
     assert [m["task"]["name"] for m in shown["members"]] == ["t00", "t01"]
     assert "research/t01" in run("show", "my-set").stdout
-    run("release", "my-set")
+    run("taskset", "release", "my-set")
     Path("all/t00/instruction.md").write_text("new")
     run("push", "all/t00")
-    run("remove", "my-set", "t01")
+    run("taskset", "remove", "my-set", "t01")
     sealed = data("show", "my-set@1")
     assert (sealed["kind"], sealed["release"]["member_count"]) == ("release", 2)
     assert [(t["name"], t["version"]) for t in sealed["tasks"]] == [("t00", 1), ("t01", 1)]
     assert "research/t01" in run("show", "my-set@1").stdout
-    run("release", "my-set")
+    run("taskset", "release", "my-set")
     assert data("show", "my-set@latest")["release"]["release"] == 2
     run("show", "my-set@3", ok=False)
     run("show", "t00@3", ok=False)
@@ -214,7 +230,7 @@ def test_show_finds_out_what_a_name_is(hub):
 def test_show_shortens_tables_and_not_json(hub):
     make("all", 25)
     run("push", "all", "--taskset", "my-set", "--yes")
-    run("release", "my-set")
+    run("taskset", "release", "my-set")
     for name in ("my-set", "my-set@1"):
         assert "5 more" in run("show", name).stdout
         assert "5 more" not in run("show", name, "--members").stdout
@@ -251,10 +267,10 @@ def test_pull_a_task(hub):
 def test_pull_a_release(hub):
     make("all", 3)
     run("push", "all", "--taskset", "my-set")
-    run("release", "my-set", "--description", "first")
+    run("taskset", "release", "my-set", "--description", "first")
     Path("all/t00/instruction.md").write_text("new")
     run("push", "all")
-    run("release", "my-set")
+    run("taskset", "release", "my-set")
     run("pull", "my-set@1", "one")
     report = data("pull", "my-set", "two", "--jobs", "4")
     assert report["statuses"] == {"downloaded": 3}
@@ -287,35 +303,38 @@ def test_pull_a_selection_from_stdin(hub):
 def test_members(hub):
     make("all", 3)
     run("push", "all")
-    assert "Added 2 tasks to research/my-set" in run("add", "my-set", "t00", "research/t01").stdout
+    assert (
+        "Added 2 tasks to research/my-set"
+        in run("taskset", "add", "my-set", "t00", "research/t01").stdout
+    )
     ids = run("list", "--kind", "task", "--ids").stdout
-    assert data("add", "my-set", "-", input=ids)["member_count"] == 3
-    assert data("remove", "my-set", "t00")["removed"] == 1
-    assert data("remove", "my-set", "--position", "2")["member_count"] == 1
-    run("remove", "my-set", ok=False)
-    assert "not versions" in run("add", "my-set", "t00@1", ok=False).output
-    run("add", "my-set", "nope", ok=False)
+    assert data("taskset", "add", "my-set", "-", input=ids)["member_count"] == 3
+    assert data("taskset", "remove", "my-set", "t00")["removed"] == 1
+    assert data("taskset", "remove", "my-set", "--position", "2")["member_count"] == 1
+    run("taskset", "remove", "my-set", ok=False)
+    assert "not versions" in run("taskset", "add", "my-set", "t00@1", ok=False).output
+    run("taskset", "add", "my-set", "nope", ok=False)
     run("push", "all/t00", "--owner", "alice", "--name", "other")
-    run("add", "my-set", "alice/other", "nope", ok=False)
+    run("taskset", "add", "my-set", "alice/other", "nope", ok=False)
     assert data("show", "my-set")["taskset"]["member_count"] == 1
-    run("add", "new-set", "t00", "nope", ok=False)
-    run("add", "new-set", "-", input="t00 nope", ok=False)
+    run("taskset", "add", "new-set", "t00", "nope", ok=False)
+    run("taskset", "add", "new-set", "-", input="t00 nope", ok=False)
     assert list(hub.tasksets) == ["research/my-set"]
 
 
 def test_release_says_when_nothing_changed(hub):
     make("hello")
     run("push", "hello", "--taskset", "my-set")
-    assert "Released research/my-set@1 with 1 task" in run("release", "my-set").stdout
-    assert "Nothing changed since research/my-set@1" in run("release", "my-set").stdout
-    assert data("release", "my-set")["status"] == "unchanged"
+    assert "Released research/my-set@1 with 1 task" in run("taskset", "release", "my-set").stdout
+    assert "Nothing changed since research/my-set@1" in run("taskset", "release", "my-set").stdout
+    assert data("taskset", "release", "my-set")["status"] == "unchanged"
     for at in ("my-set@1", "my-set@latest"):
-        for command in ("release", "archive"):
-            assert "without @" in run(command, at, ok=False).output
+        assert "without @" in run("taskset", "release", at, ok=False).output
+        assert "without @" in run("archive", at, ok=False).output
         run("push", "hello", "--taskset", at, ok=False)
-        run("add", at, "hello", ok=False)
+        run("taskset", "add", at, "hello", ok=False)
         run("edit", at, "--description", "x", ok=False)
-    run("add", "my-set", "hello@latest", ok=False)
+    run("taskset", "add", "my-set", "hello@latest", ok=False)
     assert hub.tasksets["research/my-set"]["archived_at"] is None
 
 

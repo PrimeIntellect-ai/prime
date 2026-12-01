@@ -167,8 +167,7 @@ Store Harbor-format tasks on the Hub, each with its own versions, and group them
 tasksets with sealed releases. They are private to you or your team.
 
 ```bash
-# Create a starter task, and upload it
-prime hub init ./hello
+# Upload a task: a folder with a task.toml
 prime hub push ./hello
 
 # Upload every task under a folder, into a taskset
@@ -180,16 +179,18 @@ prime hub list --kind taskset
 prime hub show my-set
 
 # Pin the latest version of every task, and download exactly that anywhere
-prime hub release my-set
+prime hub taskset release my-set
 prime hub pull my-set@1 ./my-set
 
 # Download one task, or a selection
 prime hub pull my-team/hello ./hello-copy
 prime hub list --kind task --label swe --ids | prime hub pull - ./selection
 
-# Change a taskset's list, a name, a description or labels
-prime hub add my-set my-team/hello
-prime hub remove my-set my-team/hello
+# Change which tasks a taskset has
+prime hub taskset add my-set my-team/hello
+prime hub taskset remove my-set my-team/hello
+
+# Change a name, a description or labels
 prime hub edit my-team/hello --name greetings/hello --description "Says hello"
 prime hub list --kind task --ids | prime hub edit - --label reviewed
 

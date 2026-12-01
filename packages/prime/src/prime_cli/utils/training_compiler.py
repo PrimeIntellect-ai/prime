@@ -26,7 +26,6 @@ class SchemaEnvironmentUnavailable(CompilationError):
     """The local schema environment could not be built; the config was not checked."""
 
 
-SFT_ONLINE_EVAL_KEYS = frozenset({"eval", "inference", "weight_broadcast"})
 _CACHE_KEEP = 4
 _CACHE_MAX_AGE = 14 * 86400
 _CACHE_SWEEP_INTERVAL = 86400
@@ -319,10 +318,6 @@ def compile_locally(
     response = _schema_request(
         {
             "config": config,
-            "sft_online_eval_keys": sorted(SFT_ONLINE_EVAL_KEYS),
-            # Platforms that run supervised online evals from components;
-            # older ones validate those blocks themselves.
-            "online_eval_components": preparation.get("supervised_online_eval_supported") is True,
         },
         preparation,
         schema_python,

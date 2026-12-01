@@ -155,53 +155,6 @@ def test_hosted_single_node_rl_without_inference_needs_fake_data(fake_schema, co
             worker.normalize(request)
 
 
-def test_sft_online_eval_is_deferred_and_the_rest_is_validated(fake_schema):
-    from prime_cli.utils import training_schema_worker as worker
-    from pydantic import BaseModel, ConfigDict, model_validator
-
-    class Strict(BaseModel):
-        model_config = ConfigDict(extra="forbid")
-
-    class Deployment(Strict):
-        type: str = "single_node"
-
-    class EvalNeedingPlugins(Strict):
-        interval: int = 1
-        source: list[dict] = []
-
-        @model_validator(mode="after")
-        def needs_source_plugins(self):
-            raise ValueError("eval sources need environment plugins")
-
-    class SFTSchemaRejectingOnlineEval(Strict):
-        deployment: Deployment = Deployment()
-        optim: dict = {}
-        eval: EvalNeedingPlugins | None = None
-        inference: dict | None = None
-
-    sys.modules["prime_rl.configs.sft"].SFTConfig = SFTSchemaRejectingOnlineEval
-    request = {
-        "mode": "sft",
-        "schema_commit": "a" * 40,
-        "sft_online_eval_keys": sorted(training_compiler.SFT_ONLINE_EVAL_KEYS),
-    }
-    online_eval = {"eval": {"interval": 25, "source": [{"name": "reverse-text"}]}, "inference": {}}
-    artifact = worker.normalize({**request, "config": {"optim": {"lr": 2e-5}, **online_eval}})
-    assert artifact["components"] == {
-        "trainer": {
-            "deployment": {"type": "single_node"},
-            "optim": {"lr": 2e-5},
-            "eval": {"interval": 25, "source": [{"name": "reverse-text"}]},
-            "inference": {},
-        }
-    }
-    with pytest.raises(ValueError, match="lrr"):
-        worker.normalize({**request, "config": {"lrr": 1, **online_eval}})
-    online_eval["eval"]["intervall"] = online_eval["eval"].pop("interval")
-    with pytest.raises(ValueError, match=r"eval\.intervall: Extra inputs"):
-        worker.normalize({**request, "config": online_eval})
-
-
 def _supervised_eval_schema(shared_monitors):
     from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -306,8 +259,6 @@ def test_supervised_online_evals_compile_to_trainer_eval_and_inference(
     request = {
         "mode": "sft",
         "schema_commit": "a" * 40,
-        "sft_online_eval_keys": sorted(training_compiler.SFT_ONLINE_EVAL_KEYS),
-        "online_eval_components": True,
     }
     config = {
         "eval": {"interval": 5, "env": {"timeout": 1}, "source": [{"env": {"id": "a"}}]},
@@ -375,7 +326,7 @@ def test_unsupported_hosted_online_eval_settings_are_rejected_locally(fake_schem
         "inference": {"vllm": {}},
         **change,
     }
-    request = {"mode": "sft", "schema_commit": "a" * 40, "online_eval_components": True}
+    request = {"mode": "sft", "schema_commit": "a" * 40}
     with pytest.raises(ValueError, match=message):
         worker.normalize({**request, "config": config})
 
@@ -394,7 +345,7 @@ def test_trainer_only_supervised_runs_take_no_online_eval_blocks(fake_schema, co
     from prime_cli.utils import training_schema_worker as worker
 
     sys.modules["prime_rl.configs.sft"].SFTConfig = _supervised_eval_schema(True)
-    request = {"mode": "sft", "schema_commit": "a" * 40, "online_eval_components": True}
+    request = {"mode": "sft", "schema_commit": "a" * 40}
     with pytest.raises(ValueError, match=message):
         worker.normalize({**request, "config": config})
     artifact = worker.normalize({**request, "config": {}})
@@ -413,7 +364,7 @@ def test_online_evals_on_a_schema_without_them_name_the_fix(fake_schema):
 
     sys.modules["prime_rl.configs.sft"].SFTConfig = SFTWithoutOnlineEvals
     config = {"eval": {"source": [{"env": {"id": "a"}}]}, "inference": {}}
-    request = {"mode": "sft", "schema_commit": "a" * 40, "online_eval_components": True}
+    request = {"mode": "sft", "schema_commit": "a" * 40}
     with pytest.raises(ValueError, match="no online evals"):
         worker.normalize({**request, "config": config})
 
@@ -440,7 +391,6 @@ def test_pretrain_compiles_trainer_only_with_the_pretrain_schema(fake_schema, mo
         {
             "mode": "pretrain",
             "schema_commit": "a" * 40,
-            "sft_online_eval_keys": sorted(training_compiler.SFT_ONLINE_EVAL_KEYS),
             "config": {"data": data},
         }
     )
@@ -496,22 +446,6 @@ def test_schema_subprocesses_keep_windows_user_directories(monkeypatch, stage):
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == directories | {name: None for name in secrets}
-
-
-@pytest.mark.parametrize("supported", [None, False, True])
-def test_worker_compiles_online_evals_only_for_platforms_that_run_them(monkeypatch, supported):
-    requests = []
-
-    def schema_request(request, *args):
-        requests.append(request)
-        return {"artifact": {"contract_version": 4}}
-
-    monkeypatch.setattr(training_compiler, "_schema_request", schema_request)
-    preparation = {"runtime": {"schema_commit": "a" * 40}, "submission_supported": True}
-    if supported is not None:
-        preparation["supervised_online_eval_supported"] = supported
-    training_compiler.compile_locally({}, preparation)
-    assert requests[0]["online_eval_components"] is (supported is True)
 
 
 def test_artifact_runtime_comes_from_the_preparation(monkeypatch):
@@ -947,28 +881,25 @@ def test_validate_writes_normalized_config_without_rendering_or_submitting(
 
 
 @pytest.mark.parametrize(
-    ("case", "mode", "extra", "exit_code", "normalized"),
+    ("case", "mode", "extra", "exit_code"),
     [
-        ("supported", "rl", {}, 0, True),
-        ("unsupported", "rl", {}, 0, False),
-        ("http_404", "rl", {}, 0, False),
-        ("http_405", "rl", {}, 0, False),
-        ("http_400", "rl", {}, 1, False),
-        ("http_500", "rl", {}, 0, False),
-        ("http_503", "rl", {}, 0, False),
-        ("timeout", "rl", {}, 0, False),
-        ("schema_env_unavailable", "rl", {}, 0, False),
-        ("supported", "sft", {}, 0, True),
-        ("supported", "sft", {"eval": {"interval": 10}}, 0, False),
-        ("supported", "sft", {"inference": {}}, 0, False),
-        ("supported", "sft", {"weight_broadcast": {"type": "nccl"}}, 0, False),
-        ("online_eval_supported", "sft", {"eval": {"interval": 10}}, 0, True),
-        ("online_eval_supported", "sft", {}, 0, True),
-        ("schema_error", "rl", {}, 1, False),
+        ("supported", "rl", {}, 0),
+        ("supported", "sft", {}, 0),
+        ("supported", "sft", {"eval": {"interval": 10}}, 0),
+        # Every way the config can't be compiled refuses the run, with its reason.
+        ("unsupported", "rl", {}, 1),
+        ("http_404", "rl", {}, 1),
+        ("http_405", "rl", {}, 1),
+        ("http_400", "rl", {}, 1),
+        ("http_500", "rl", {}, 1),
+        ("http_503", "rl", {}, 1),
+        ("timeout", "rl", {}, 1),
+        ("schema_env_unavailable", "rl", {}, 1),
+        ("schema_error", "rl", {}, 1),
     ],
 )
-def test_run_falls_back_to_raw_config_when_local_validation_is_unavailable(
-    monkeypatch, tmp_path, case, mode, extra, exit_code, normalized
+def test_run_submits_only_a_locally_compiled_config(
+    monkeypatch, tmp_path, case, mode, extra, exit_code
 ):
     import httpx
     import toml
@@ -1000,7 +931,6 @@ def test_run_falls_back_to_raw_config_when_local_validation_is_unavailable(
         return {
             "mode": mode,
             "submission_supported": case != "unsupported",
-            "supervised_online_eval_supported": case == "online_eval_supported",
         }
 
     def compile(config, prepared):
@@ -1027,20 +957,20 @@ def test_run_falls_back_to_raw_config_when_local_validation_is_unavailable(
         env={"PRIME_DISABLE_VERSION_CHECK": "1"},
     )
     assert result.exit_code == exit_code, result.output
-    if exit_code:
-        assert submitted == []
-        return
-    assert len(submitted) == 1
-    assert submitted[0].get("normalizedConfig") == (artifact if normalized else None)
-    assert ("Local validation is unavailable" in result.output) is (not normalized)
     reason = {
+        "unsupported": "resolves no prime-rl image",
         "http_500": "runtime down",
         "http_503": "runtime down",
         "timeout": "prepare timed out",
         "schema_env_unavailable": "requires uv on PATH",
+        "schema_error": "invalid schema config",
     }.get(case)
     if reason:
-        assert reason in result.output
+        assert reason in " ".join(result.output.split())
+    if exit_code:
+        assert submitted == []
+        return
+    assert [payload["normalizedConfig"] for payload in submitted] == [artifact]
 
 
 def test_installer_keeps_network_settings_and_rewrites_ssh_git_urls(monkeypatch):

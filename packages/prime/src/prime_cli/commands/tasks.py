@@ -410,13 +410,22 @@ def list_(
     ),
     sort: str = typer.Option("name", "--sort", help="name, or newest (last created first)"),
     archived: bool = typer.Option(False, "--archived", help="The archived ones instead"),
-    limit: Optional[int] = typer.Option(None, "--limit", min=1, help="At most this many"),
+    limit: Optional[int] = typer.Option(
+        None,
+        "--limit",
+        min=1,
+        help=(
+            f"At most this many (default: {views.LIST_LIMIT} for table, "
+            "all for --ids/--output json)"
+        ),
+    ),
     ids: bool = typer.Option(
         False, "--ids", help="Print OWNER/NAME, one a line, for another command's stdin"
     ),
     output: str = _OUTPUT,
 ) -> None:
-    """List tasks. Every match is listed unless --limit is given.
+    """List tasks. Shows up to 50 in table output unless --limit is given;
+    --ids and --output json return every match.
 
     To download a selection:
     prime tasks list --label swe --ids | prime tasks pull - ./tasks
@@ -431,6 +440,8 @@ def list_(
             raise TaskFolderError("Choose either --owner or --all")
         under = None if everyone else _Owner(owner).slug
         order: Any = sort
+        capped = limit is None and not ids and output == "table"
+        fetch_limit = views.LIST_LIMIT + 1 if capped else limit
         with _client() as client:
             items = list(
                 client.tasks.list(
@@ -438,16 +449,19 @@ def list_(
                     labels=labels or [],
                     sort=order,
                     archived=archived,
-                    limit=limit,
+                    limit=fetch_limit,
                 )
             )
+    has_more = capped and len(items) > views.LIST_LIMIT
+    if has_more:
+        items = items[: views.LIST_LIMIT]
     if ids:
         for item in items:
             typer.echo(f"{item.owner}/{item.name}")
     elif output == "json":
         output_data_as_json({"items": [item.model_dump(mode="json") for item in items]}, console)
     else:
-        views.show_tasks(items)
+        views.show_tasks(items, has_more=has_more)
 
 
 @app.command("show", epilog=SHOW_JSON_HELP)

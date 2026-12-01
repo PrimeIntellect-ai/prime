@@ -241,6 +241,33 @@ def test_list_tasks_and_tasksets(hub):
     assert run_tasksets("list", "--ids").stdout == "research/my-set\n"
 
 
+def test_list_caps_tables_by_default_but_not_ids_or_json(hub, monkeypatch):
+    monkeypatch.setattr("prime_cli.commands.tasks_views.LIST_LIMIT", 2)
+    make("all", 4)
+    run_tasks("push", "all")
+    for name in ("set-a", "set-b", "set-c"):
+        run_tasksets("add", name, "t00")
+
+    tasks_table = run_tasks("list").stdout
+    assert "Showing first 2." in tasks_table
+    assert "research/t01" in tasks_table
+    assert "research/t02" not in tasks_table
+
+    tasks_explicit = run_tasks("list", "--limit", "3").stdout
+    assert "Showing first" not in tasks_explicit
+    assert "research/t02" in tasks_explicit
+
+    assert len(run_tasks("list", "--ids").stdout.split()) == 4
+    assert len(tasks_json("list")["items"]) == 4
+
+    sets_table = run_tasksets("list").stdout
+    assert "Showing first 2." in sets_table
+    assert "set-b" in sets_table
+    assert "set-c" not in sets_table
+    assert len(run_tasksets("list", "--ids").stdout.split()) == 3
+    assert len(tasksets_json("list")["items"]) == 3
+
+
 def test_show_tasks_and_tasksets(hub):
     make("all", 2)
     run_tasks("push", "all", "--taskset", "my-set")

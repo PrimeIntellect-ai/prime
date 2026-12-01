@@ -20,6 +20,7 @@ from ..utils import build_table, get_console, human_age
 
 console = get_console()
 
+LIST_LIMIT = 50
 MEMBERS_SHOWN = 20
 RELEASES_SHOWN = 10
 _FAILURES_SHOWN = 20
@@ -55,12 +56,12 @@ def _names_whole(table: Table) -> Table:
     return table
 
 
-def show_tasks(tasks: List[Task]) -> None:
+def show_tasks(tasks: List[Task], *, has_more: bool = False) -> None:
     if not tasks:
         console.print("No tasks.")
         return
     table = build_table(
-        f"Tasks ({len(tasks)})",
+        f"Tasks ({len(tasks)}{'+' if has_more else ''})",
         [
             ("Task", "cyan"),
             ("Version", "white"),
@@ -79,14 +80,19 @@ def show_tasks(tasks: List[Task]) -> None:
             escape((task.description or "").split("\n")[0][:80]),
         )
     console.print(_names_whole(table))
+    if has_more:
+        console.print(
+            f"[dim]Showing first {len(tasks)}. Pass --limit N for more, "
+            "or --ids / --output json for all.[/dim]"
+        )
 
 
-def show_tasksets(tasksets: List[Taskset]) -> None:
+def show_tasksets(tasksets: List[Taskset], *, has_more: bool = False) -> None:
     if not tasksets:
         console.print("No tasksets.")
         return
     table = build_table(
-        f"Tasksets ({len(tasksets)})",
+        f"Tasksets ({len(tasksets)}{'+' if has_more else ''})",
         [
             ("Taskset", "cyan"),
             ("Tasks", "white"),
@@ -105,6 +111,11 @@ def show_tasksets(tasksets: List[Taskset]) -> None:
             escape((taskset.description or "").split("\n")[0][:80]),
         )
     console.print(_names_whole(table))
+    if has_more:
+        console.print(
+            f"[dim]Showing first {len(tasksets)}. Pass --limit N for more, "
+            "or --ids / --output json for all.[/dim]"
+        )
 
 
 def show_task(task: TaskDetail) -> None:

@@ -195,15 +195,20 @@ class _Owner:
             raise TaskFolderError(f"{text!r}: {version!r} can't be a version")
         return self.parse(base), version
 
-    def parse_all(self, texts: List[str]) -> List[Ref]:
+    def parse_all(self, texts: List[str], no_versions: Optional[str] = None) -> List[Ref]:
+        """`no_versions` is what to say where a version can't be given."""
         if texts == ["-"]:
             text = sys.stdin.read()
-            bare = not text.lstrip().startswith(("{", "[")) and any(
-                "/" not in word for word in text.split()
-            )
+            # A task list's JSON carries versions without anyone having asked for one.
+            words = [] if text.lstrip().startswith(("{", "[")) else text.split()
+            if no_versions and any("@" in word for word in words):
+                raise TaskFolderError(no_versions)
+            bare = any("/" not in word for word in words)
             return parse_many(text, self.slug if bare else None)
         if "-" in texts:
             raise TaskFolderError("`-` reads every name from stdin: give it alone")
+        if no_versions and any("@" in text for text in texts):
+            raise TaskFolderError(no_versions)
         return list(dict.fromkeys(self.parse(text) for text in texts))
 
 
@@ -840,8 +845,7 @@ def add(
         owner = _Owner()
         ref = _taskset(owner, taskset)
         check_taskset_name(ref.name)
-        members = owner.parse_all(tasks)
-        _require_no_versions(tasks)
+        members = owner.parse_all(tasks, _NO_MEMBER_VERSIONS)
         if not members:
             raise TaskFolderError("There are no tasks to add")
         # All of them before anything changes: a taskset can't be deleted, and a long list
@@ -875,8 +879,7 @@ def remove(
     with _errors(), _client() as client:
         owner = _Owner()
         ref = _taskset(owner, taskset)
-        members = owner.parse_all(tasks or [])
-        _require_no_versions(tasks or [])
+        members = owner.parse_all(tasks or [], _NO_MEMBER_VERSIONS)
         if not members and not positions:
             raise TaskFolderError("There are no tasks to remove")
         result = client.tasksets.remove(ref.owner, ref.name, members, positions=positions or [])
@@ -889,20 +892,17 @@ def remove(
     )
 
 
+_NO_MEMBER_VERSIONS = (
+    "A taskset's list holds tasks, not versions: leave out the @. "
+    "`prime hub taskset release` pins the latest version of each."
+)
+
+
 def _taskset(owner: _Owner, text: str) -> Ref:
     ref = owner.parse(text)
     if "@" in text:
         raise TaskFolderError(f"{text!r}: give the taskset's name without @")
     return ref
-
-
-def _require_no_versions(given: List[str]) -> None:
-    # A task list's JSON carries versions without anyone having asked for one.
-    if any("@" in text for text in given):
-        raise TaskFolderError(
-            "A taskset's list holds tasks, not versions: leave out the @. "
-            "`prime hub taskset release` pins the latest version of each."
-        )
 
 
 @taskset_app.command("release", epilog=RELEASE_JSON_HELP)
@@ -960,7 +960,7 @@ def edit(
     validate_output_format(output, console)
     with _errors(), _client() as client:
         owner = _Owner()
-        refs = owner.parse_all(names)
+        refs = owner.parse_all(names, "Versions never change: leave out the @")
         labelling = bool(labels or remove_labels)
         describing = new_name is not None or description is not None
         if not labelling and not describing:
@@ -969,8 +969,6 @@ def edit(
             raise TaskFolderError("--name and --description change one task or taskset")
         if dry_run and (describing or not labelling):
             raise TaskFolderError("--dry-run is for --label and --remove-label")
-        if any("@" in name for name in names):
-            raise TaskFolderError("Versions never change: leave out the @")
         result: dict = {}
         if describing:
             ref = refs[0]

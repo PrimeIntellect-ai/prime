@@ -82,6 +82,22 @@ def test_a_published_version_is_refused(hub: FakeHub, pipeline):
     assert "--auto-bump" not in output
 
 
+@pytest.mark.parametrize("requirement", ["verifiers<0.2.0", "verifiers"])
+def test_a_verifiers_v0_package_is_refused_before_anything_is_sent(
+    hub: FakeHub, pipeline, monkeypatch, requirement
+):
+    def build(package_dir: Path) -> Path:
+        return write_wheel(package_dir / "dist", "math-loop", "1.0.0", [requirement])
+
+    monkeypatch.setattr(pipelines_command, "build_wheel", build)
+    result = _push("--path", str(pipeline))
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), output
+    assert "verifiers v0" in output and requirement in output and "verifiers>=0.2.0" in output
+    assert not hub.releases and not hub.calls
+
+
 def test_a_folder_without_a_project_is_refused(hub: FakeHub, tmp_path):
     result = _push("--path", str(tmp_path))
 

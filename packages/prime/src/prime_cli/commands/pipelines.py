@@ -25,7 +25,11 @@ from ..utils import (
     output_data_as_json,
     validate_output_format,
 )
-from ..utils.environment_runtime import VERIFIERS_V0, classify_runtime_from_metadata
+from ..utils.environment_runtime import (
+    VERIFIERS_V0,
+    classify_runtime_from_metadata,
+    find_verifiers_requirement,
+)
 from ..utils.hub import HubAPIError, HubClient, ReleaseRequest, publish_release
 from ..utils.hub_components import detect_components
 from ..utils.package_push import (
@@ -250,10 +254,17 @@ def push(
         distribution = wheel_distribution(wheel)
         check_name_matches_distribution(str(name), distribution)
         requires_dist = requires_dist_of(wheel)
+        if classify_runtime_from_metadata(requires_dist) == VERIFIERS_V0:
+            # The Hub takes no components from a verifiers v0 release, and a pipeline is one.
+            _fail(
+                ValueError(
+                    f"A pipeline can't be a verifiers v0 package, and this one requires "
+                    f"`{find_verifiers_requirement(requires_dist)}`. Require verifiers>=0.2.0 "
+                    "in pyproject.toml."
+                )
+            )
         # The verifiers components it exports too, if any; the platform checks the pipeline.
-        components: List[dict[str, Any]] = []
-        if classify_runtime_from_metadata(requires_dist) != VERIFIERS_V0:
-            components = detect_components(package_dir, distribution).components
+        components: List[dict[str, Any]] = detect_components(package_dir, distribution).components
         components.append({"kind": "pipeline"})
         api = APIClient()
         owner_slug = resolve_owner(api, owner=owner, team=team, configured_team=api.config.team_id)

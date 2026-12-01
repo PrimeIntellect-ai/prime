@@ -12,8 +12,8 @@ from typer.testing import CliRunner
 
 runner = CliRunner()
 
-_FAKE = Path(__file__).resolve().parents[2] / "prime-tasks" / "tests" / "fake_hub.py"
-_spec = importlib.util.spec_from_file_location("prime_tasks_fake_hub", _FAKE)
+_FAKE = Path(__file__).resolve().parents[2] / "prime-hub" / "tests" / "fake_hub.py"
+_spec = importlib.util.spec_from_file_location("prime_hub_fake_hub", _FAKE)
 assert _spec is not None and _spec.loader is not None
 fake_hub = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fake_hub)
@@ -33,11 +33,11 @@ def hub(monkeypatch, tmp_path):
     monkeypatch.delenv("PRIME_CONTEXT", raising=False)
     monkeypatch.chdir(tmp_path)
 
-    from prime_tasks import TasksClient
+    from prime_hub import HubClient
 
     monkeypatch.setattr(
-        "prime_cli.commands.tasks.TasksClient",
-        lambda **options: TasksClient(**options, transport=fake.transport),
+        "prime_cli.commands.tasks.HubClient",
+        lambda **options: HubClient(**options, transport=fake.transport),
     )
     original = APIClient.__init__
 

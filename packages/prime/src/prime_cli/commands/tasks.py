@@ -6,23 +6,21 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 import typer
-from prime_tasks import (
-    APIError as TasksAPIError,
-)
-from prime_tasks import (
+from prime_hub import (
+    HubClient,
+    HubError,
     MembersResult,
     NotFoundError,
-    PrimeTasksError,
+    PrimeHubError,
     Ref,
     TaskFolderError,
-    TasksClient,
     TransferReport,
     discover,
     parse,
     parse_many,
 )
-from prime_tasks.client import MAX_PER_EDIT
-from prime_tasks.refs import check_taskset_name
+from prime_hub.client import MAX_PER_EDIT
+from prime_hub.refs import check_taskset_name
 from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
 
@@ -86,9 +84,9 @@ _STDIN_HELP = "Use - to read names, or the JSON of `prime tasks list`, from stdi
 # --- shared helpers (also used by tasksets.py) --------------------------------
 
 
-def _client() -> TasksClient:
+def _client() -> HubClient:
     config = Config()
-    return TasksClient(
+    return HubClient(
         api_key=config.api_key, base_url=config.base_url, user_agent=default_user_agent()
     )
 
@@ -157,14 +155,14 @@ class _Owner:
 def _errors() -> Iterator[None]:
     try:
         yield
-    except TasksAPIError as exc:
+    except HubError as exc:
         error_console.print(
             f"[red]Error:[/red] {escape(exc.message)} [dim]({exc.code})[/dim]", soft_wrap=True
         )
         if exc.status_code == 401:
             error_console.print("[dim]Run `prime login`, or set PRIME_API_KEY.[/dim]")
         raise typer.Exit(1) from None
-    except (PrimeTasksError, APIError, OSError, ValueError) as exc:
+    except (PrimeHubError, APIError, OSError, ValueError) as exc:
         error_console.print(f"[red]Error:[/red] {escape(str(exc))}", soft_wrap=True)
         raise typer.Exit(1) from None
 
@@ -173,7 +171,7 @@ def _not_found(kind: str, text: str, ref: Ref, owner: _Owner) -> TaskFolderError
     message = f"There is no {kind} '{ref.owner}/{ref.name}' that you can read."
     if "/" in text:
         # Only a hint: who you are may not be known, and isn't what went wrong.
-        with contextlib.suppress(PrimeTasksError, APIError):
+        with contextlib.suppress(PrimeHubError, APIError):
             if ref.owner != owner.slug:
                 message += (
                     f" The part before the first `/` is the owner: for a {kind} of yours with "
@@ -276,7 +274,7 @@ def _task_folders(folder: Path, max_depth: int) -> Tuple[List[Path], bool]:
     return found, False
 
 
-def _require_open_taskset(client: TasksClient, taskset: Ref) -> None:
+def _require_open_taskset(client: HubClient, taskset: Ref) -> None:
     """Find out before the uploads, not after, that they can't go in this taskset."""
     try:
         found = client.tasksets.get(taskset.owner, taskset.name)
@@ -593,7 +591,7 @@ def edit(
 
 
 def _edit_labels(
-    client: TasksClient, refs: List[Ref], add: List[str], remove: List[str], dry_run: bool
+    client: HubClient, refs: List[Ref], add: List[str], remove: List[str], dry_run: bool
 ) -> dict:
     several = len({ref.owner for ref in refs}) > 1 or len(refs) > MAX_PER_EDIT
     if several and not dry_run:

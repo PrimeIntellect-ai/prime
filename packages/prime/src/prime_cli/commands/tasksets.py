@@ -4,12 +4,12 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 import typer
-from prime_tasks import (
+from prime_hub import (
     NotFoundError,
-    PrimeTasksError,
+    PrimeHubError,
     TaskFolderError,
 )
-from prime_tasks.refs import check_taskset_name
+from prime_hub.refs import check_taskset_name
 from rich.markup import escape
 
 from ..utils import (
@@ -223,7 +223,7 @@ def add(
         # Check every task before anything changes: a taskset can't be deleted, and a long
         # list is added in several requests.
         for link in client.tasks.archive_links(members):
-            if isinstance(link, PrimeTasksError):
+            if isinstance(link, PrimeHubError):
                 raise link from None
         client.tasksets.get_or_create(ref.owner, ref.name)
         result = client.tasksets.add(ref.owner, ref.name, members)

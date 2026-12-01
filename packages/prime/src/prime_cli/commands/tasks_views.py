@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import List, Optional, Sequence
 
-from prime_tasks import (
+from prime_hub import (
     ManifestTask,
     Task,
     TaskDetail,

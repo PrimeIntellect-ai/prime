@@ -52,13 +52,50 @@ per task under `tasks/`. Every download is checked against its hashes before its
 appears. Run again, it checks what is there and downloads the rest. A folder that was
 edited is never written over.
 
-To fetch a release's tasks one at a time:
+To fetch a release's tasks one at a time, each checked against the hashes the release's
+manifest pins:
 
 ```python
-manifest = hub.tasksets.manifest("my-team", "my-set", 1).manifest
-for task in manifest.tasks:
-    hub.tasks.download_version(task.version_id, f"./cache/{task.version_id}")
+release = hub.tasksets.manifest("my-team", "my-set", 1)
+for task in release.manifest.tasks:
+    hub.tasksets.download_task(release, task, f"./cache/{task.version_id}")
 ```
+
+## Run a release as an eval
+
+A taskset release of Harbor tasks runs as a [Verifiers](https://github.com/PrimeIntellect-ai/verifiers)
+eval, with nothing to install but this package. It needs Python 3.12 or later, which Harbor's
+task parser asks for:
+
+```sh
+uv add "prime-hub[verifiers]"
+uv run vf-run prime-hub-taskset \
+  --env.taskset.release my-team/my-set@1 \
+  --env.agent.harness.id bash --env.agent.runtime.type prime \
+  -m deepseek/deepseek-v4-flash -n 20 -r 1
+```
+
+Or in a config file:
+
+```toml
+[env.taskset]
+id = "prime-hub-taskset"
+release = "my-team/my-set@1"   # always a pinned release
+```
+
+- **A release is always pinned.** `my-team/my-set` and `my-team/my-set@latest` are refused,
+  since a run of the latest release can't be repeated.
+- **Tasks are fetched as they run.** Starting a run reads the release's manifest and nothing
+  else. A task's archive is downloaded, checked against the manifest's hashes and parsed
+  when its first episode starts, so `-n 20` of a release of 40,000 tasks fetches 20.
+- **Every episode names what it ran.** A task's data carries `hub_taskset`, `hub_release`,
+  `hub_task` and `hub_task_version`, and its key is the id of the pinned version, so
+  results stay comparable when a task is renamed.
+- **A task Verifiers can't run fails with the reason:** one that asks for GPUs, one with a
+  Dockerfile and no pullable image, one with several steps.
+- `--env.taskset.tasks '["group/hello"]'` runs only the tasks named.
+- Files go to a new folder under `~/.cache/prime-hub/runs` for each run.
+  `--env.taskset.reuse-download true` keeps one copy for each release instead.
 
 ## Names
 

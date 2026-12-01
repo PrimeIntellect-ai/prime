@@ -83,6 +83,7 @@ class AsyncTasksets(_AsyncResource[Tasksets]):
     releases = _awaitable(Tasksets.releases)
     get_release = _awaitable(Tasksets.get_release)
     manifest = _awaitable(Tasksets.manifest)
+    download_task = _awaitable(Tasksets.download_task)
     download = _awaitable(Tasksets.download)
 
 

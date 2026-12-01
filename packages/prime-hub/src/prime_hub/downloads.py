@@ -478,6 +478,28 @@ def download_release(
     return TransferReport([items[task.version_id] for task in tasks], str(destination))
 
 
+def download_pinned(
+    http: HubHTTP, fetched: ReleaseManifest, task: ManifestTask, target: Path
+) -> TransferItem:
+    """One task a release pins, checked against the hashes in the release's manifest."""
+    target = destination_of(target)
+    status = save(
+        http,
+        _version_of(task, fetched),
+        target,
+        lambda: version_link(http, task.version_id).url,
+        lambda: version_link(http, task.version_id).url,
+    )
+    return TransferItem(
+        name=task.name,
+        status=status,
+        owner=task.owner,
+        version=task.version,
+        version_id=task.version_id,
+        folder=str(target),
+    )
+
+
 def _version_of(task: ManifestTask, fetched: ReleaseManifest) -> TaskVersion:
     return TaskVersion(
         id=task.version_id,

@@ -11,6 +11,7 @@ from .http import HubHTTP, segment, task_path
 from .models import (
     ArchiveLink,
     LabelsResult,
+    ManifestTask,
     MembersResult,
     ReleaseOutcome,
     Task,
@@ -352,8 +353,18 @@ class Tasksets(_Resource):
         self, owner: str, name: str, release: Union[int, str] = "latest"
     ) -> downloads.ReleaseManifest:
         """The task versions a release pins, checked against the release's hash. With
-        `Tasks.download_version`, it fetches a release's tasks one by one."""
+        `download_task`, it fetches a release's tasks one by one."""
         return downloads.fetch_manifest(self._http, owner, name, str(release))
+
+    def download_task(
+        self,
+        manifest: downloads.ReleaseManifest,
+        task: ManifestTask,
+        destination: PathLike,
+    ) -> TransferItem:
+        """One task of a release, in the folder `destination`, checked against the
+        hashes its manifest pins. An eval fetches a release's tasks as it runs them."""
+        return downloads.download_pinned(self._http, manifest, task, Path(destination))
 
     def download(
         self,

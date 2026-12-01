@@ -36,6 +36,10 @@ Documentation = "https://github.com/PrimeIntellect-ai/prime/tree/main/packages/p
 Repository = "https://github.com/PrimeIntellect-ai/prime.git"
 
 [project.optional-dependencies]
+# Running a stored taskset release as a Verifiers eval (`prime-hub-taskset`).
+verifiers = [
+    "verifiers[harbor]>=0.4.1,<0.5",
+]
 dev = [
     "pytest>=7.0.0",
     "ruff>=0.13.1",
@@ -49,7 +53,8 @@ build-backend = "hatchling.build"
 path = "src/prime_hub/__init__.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/prime_hub"]
+# `prime_hub_taskset` is the module Verifiers imports for the taskset id `prime-hub-taskset`.
+packages = ["src/prime_hub", "src/prime_hub_taskset.py"]
 
 [tool.pytest.ini_options]
 addopts = "-v"

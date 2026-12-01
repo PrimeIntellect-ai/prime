@@ -353,6 +353,7 @@ def test_the_group_is_nine_commands(api: Dict[str, Any]) -> None:
     from prime_cli.commands.pipelines import app as pipelines
 
     assert [command.name for command in pipelines.registered_commands] == [
+        "push",
         "run",
         "list",
         "runs",

@@ -15,7 +15,7 @@ from prime_sandboxes import (
     APIClient,
     APIError,
     BulkDeleteSandboxResponse,
-    CheckpointUsage,
+    CheckpointStorage,
     CommandTimeoutError,
     Config,
     CreateSandboxRequest,
@@ -942,12 +942,12 @@ def checkpoint_list(
         raise typer.Exit(1)
     client = SandboxClient(APIClient())
     truncated = False
-    usage: Optional[CheckpointUsage] = None
+    storage: Optional[CheckpointStorage] = None
     try:
         if sandbox_id and not filtered:
             results = client.list_checkpoints(sandbox_id, checkpoint_id)
         else:
-            usage = client.get_checkpoint_usage(
+            storage = client.get_checkpoint_storage(
                 team_id=team_id or client.client.config.team_id,
                 sandbox_id=sandbox_id,
                 states=[s.upper() for s in state] if state else None,
@@ -972,19 +972,12 @@ def checkpoint_list(
         raise typer.Exit(1) from exc
     if output == "json":
         data: dict = {"checkpoints": [c.model_dump(mode="json") for c in results]}
-        if usage is not None:
-            data["usage"] = usage.model_dump(mode="json", exclude={"matched"})
-            if usage.matched is not None:
-                data["matched"] = usage.matched.model_dump(mode="json")
+        if storage is not None:
+            data["storage"] = storage.model_dump(mode="json")
         output_data_as_json(data, console)
         return
-    if usage is not None:
-        _print_checkpoint_usage(usage)
-    if usage is not None and usage.matched is not None:
-        console.print(
-            f"Matched: {format_file_size(usage.matched.storage_used_bytes)} used, "
-            f"{usage.matched.checkpoint_count:,} retained checkpoints"
-        )
+    if storage is not None:
+        _print_checkpoint_storage(storage, matched=filtered or bool(sandbox_id))
     if not results:
         console.print("No checkpoints found.")
         return
@@ -1033,17 +1026,18 @@ def checkpoint_list(
         )
 
 
-def _print_checkpoint_usage(usage: CheckpointUsage) -> None:
-    """Account totals of retained checkpoints, whatever the list filters."""
-    if usage.storage_used_bytes is None:
+def _print_checkpoint_storage(storage: CheckpointStorage, matched: bool) -> None:
+    """Retained checkpoints the listing matches across all pages, and the limit."""
+    if storage.used_bytes is None:
         return
-    line = f"Checkpoint storage: {format_file_size(usage.storage_used_bytes)} used"
-    if usage.storage_limit_gb is not None:
-        line += f" of {usage.storage_limit_gb} GiB limit"
-    if usage.checkpoint_count is not None:
-        line += f", {usage.checkpoint_count:,} retained checkpoints"
-    if usage.computed_at is not None:
-        line += f" (as of {human_age(usage.computed_at)} ago)"
+    line = f"{'Matched' if matched else 'Checkpoint storage'}: "
+    line += f"{format_file_size(storage.used_bytes)} used"
+    if storage.checkpoint_count is not None:
+        line += f" by {storage.checkpoint_count:,} retained checkpoints"
+    if storage.limit_gb is not None:
+        line += f" (account limit {storage.limit_gb} GiB)"
+    if storage.computed_at is not None:
+        line += f", as of {human_age(storage.computed_at)} ago"
     console.print(line)
 
 

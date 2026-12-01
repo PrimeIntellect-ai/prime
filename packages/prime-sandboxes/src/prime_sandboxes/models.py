@@ -587,28 +587,19 @@ class SandboxCheckpoint(BaseModel):
         return self.stored_bytes + (self.snapshot_bytes or 0)
 
 
-class MatchedCheckpointTotals(BaseModel):
-    """Retained (DURABLE) checkpoints matching a list's filters, across all pages."""
+class CheckpointStorage(BaseModel):
+    """Retained (DURABLE) checkpoints a list matches across all pages (the
+    whole account when unfiltered), against the account's storage limit.
 
-    storage_used_bytes: int
-    checkpoint_count: int
+    Unfiltered values come from a snapshot refreshed every few minutes, as of
+    computed_at; filtered ones are live (computed_at None). used_bytes and
+    checkpoint_count are None when unavailable: no snapshot yet, a timed-out
+    filtered total, or a server without storage totals."""
 
-
-class CheckpointUsage(BaseModel):
-    """Account totals of retained (DURABLE) rootfs checkpoints, counted against
-    the checkpoint storage limit. From a snapshot the platform refreshes every
-    few minutes, as of computed_at; usage fields are None until one exists or
-    on servers that do not report usage."""
-
-    storage_used_bytes: Optional[int] = None
-    storage_limit_gb: Optional[int] = None
+    used_bytes: Optional[int] = None
     checkpoint_count: Optional[int] = None
-    computed_at: Optional[datetime] = Field(None, alias="usage_computed_at")
-    # Only when filters were given: their matches across all pages. None when
-    # the server's aggregate timed out or it does not support totals.
-    matched: Optional[MatchedCheckpointTotals] = None
-
-    model_config = ConfigDict(populate_by_name=True)
+    limit_gb: Optional[int] = None
+    computed_at: Optional[datetime] = None
 
 
 class CheckpointLookupError(BaseModel):

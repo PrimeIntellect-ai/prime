@@ -1,7 +1,7 @@
 """Tables for `prime hub`."""
 
 from datetime import datetime
-from typing import List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from prime_hub import (
     ManifestTask,
@@ -17,6 +17,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from ..utils import build_table, get_console, human_age
+from ..utils.time_utils import format_time_ago
 
 console = get_console()
 
@@ -105,6 +106,77 @@ def show_tasksets(tasksets: List[Taskset]) -> None:
             escape((taskset.description or "").split("\n")[0][:80]),
         )
     console.print(_names_whole(table))
+
+
+def show_packages(packages: List[Dict[str, Any]]) -> None:
+    if not packages:
+        console.print("No packages.")
+        return
+    table = build_table(
+        f"Packages ({len(packages)})",
+        [
+            ("Package", "cyan"),
+            ("Version", "white"),
+            ("Kinds", "white"),
+            ("Visibility", "white"),
+            ("Updated", "dim"),
+            ("Description", "white"),
+        ],
+        show_lines=False,
+    )
+    for package in packages:
+        table.add_row(
+            escape(f"{package['owner']}/{package['name']}"),
+            escape(package["latest_version"] or "none"),
+            ", ".join(package["kinds"]),
+            package["visibility"] or "",
+            _age(datetime.fromisoformat(package["updated_at"])),
+            escape((package["description"] or "").split("\n")[0][:80]),
+        )
+    console.print(_names_whole(table))
+
+
+def show_package(
+    package: Dict[str, Any], releases: List[Dict[str, Any]], version: Optional[str]
+) -> None:
+    name = f"{package['owner']}/{package['name']}"
+    _show_fields(
+        f"Package {escape(name)}",
+        [
+            ("Description", package["description"]),
+            ("Kinds", ", ".join(package["kinds"])),
+            ("Verifiers", package["framework"]),
+            ("Visibility", package["visibility"]),
+            ("Tags", ", ".join(package["tags"])),
+            ("License", package["license"]),
+            ("Latest version", package["latest_version"] or "none"),
+            ("Installs", package["installs"]),
+            ("Stars", package["stars"]),
+        ],
+    )
+    if releases:
+        table = build_table(
+            "Release" if version else "Releases",
+            [("Version", "cyan"), ("Kinds", "white"), ("Pushed", "dim"), ("Hash", "dim")],
+            show_lines=False,
+        )
+        for release in releases:
+            shown = escape(release["version"] or "none")
+            table.add_row(
+                f"{shown} [yellow]yanked[/yellow]" if release["yanked"] else shown,
+                ", ".join(release["kinds"]),
+                format_time_ago(release["created_at"]),
+                release["content_hash"][:12],
+            )
+        console.print(table)
+        if not version and len(releases) < package["release_count"]:
+            console.print(f"[dim]{package['release_count'] - len(releases)} older releases.[/dim]")
+    at = f"@{version}" if version else ""
+    console.print(
+        f"[dim]Install it with: prime env install {escape(name + at)}[/dim]",
+        soft_wrap=True,
+        highlight=False,
+    )
 
 
 def show_task(task: TaskDetail) -> None:

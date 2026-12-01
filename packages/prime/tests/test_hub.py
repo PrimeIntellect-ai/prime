@@ -1,9 +1,11 @@
 import importlib.util
 import json
 from pathlib import Path
+from unittest.mock import create_autospec
 
 import httpx
 import pytest
+from prime_cli.commands import env as env_commands
 from prime_cli.commands.hub import app as hub_app
 from prime_cli.commands.hub import taskset_app as hub_taskset_app
 from prime_cli.core.client import APIClient
@@ -22,6 +24,9 @@ _spec.loader.exec_module(fake_hub)
 @pytest.fixture
 def hub(monkeypatch, tmp_path):
     fake = fake_hub.FakeHub()
+    fake.intercept = lambda request: (
+        fake_hub.error(404, "package_not_found") if "/hub/packages" in request.url.path else None
+    )
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -34,10 +39,15 @@ def hub(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
 
     from prime_hub import HubClient
+    from prime_hub.http import HubHTTP
 
     monkeypatch.setattr(
         "prime_cli.commands.hub.HubClient",
         lambda **options: HubClient(**options, transport=fake.transport),
+    )
+    monkeypatch.setattr(
+        "prime_cli.commands.hub.HubHTTP",
+        lambda **options: HubHTTP(**options, transport=fake.transport),
     )
     original = APIClient.__init__
 
@@ -158,14 +168,212 @@ def test_one_failure_fails_the_push_but_not_the_others(hub):
     assert report["statuses"] == {"exists": 2, "failed": 1}
 
 
-@pytest.mark.parametrize("has_task", [True, False])
-def test_a_package_is_not_taken_for_tasks(hub, has_task):
-    make("thing/inner" if not has_task else "thing")
-    Path("thing/pyproject.toml").write_text("[project]\n")
+def make_package(folder, name="my-pkg"):
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    Path(folder, "pyproject.toml").write_text(f'[project]\nname = "{name}"\n')
+
+
+@pytest.fixture
+def env(monkeypatch):
+    calls = {}
+    for name in ("push", "pull"):
+        real = getattr(env_commands, name)
+        calls[name] = create_autospec(real)
+        monkeypatch.setattr(env_commands, name, calls[name])
+    return calls
+
+
+@pytest.fixture
+def packages(hub):
+    """Two packages of research's and one of alice's. The first has two releases."""
+    rows = {}
+    for owner, name in (("research", "my-pkg"), ("research", "other_pkg"), ("alice", "hers")):
+        release = {
+            "id": f"{name}-2",
+            "version": "0.2.0",
+            "display_version": "0.2.0",
+            "content_hash": "b" * 64,
+            "framework": "v1",
+            "components": [{"kind": "harness", "name": "H", "source": "declared"}],
+            "yanked": False,
+            "created_at": "2026-11-30T17:01:30.518000",
+        }
+        rows[f"{owner}/{name}"] = {
+            "id": name,
+            "owner": {"slug": owner, "name": owner.title(), "kind": "team"},
+            "name": name,
+            "description": f"About {name}",
+            "license": "MIT",
+            "tags": ["t"],
+            "visibility": "private",
+            "framework": "v1",
+            "kinds": ["harness"],
+            "bookmark_count": 3,
+            "install_count": 7,
+            "latest": release,
+            "release_count": 2,
+            "created_at": "2026-11-18T16:51:04.912000",
+            "updated_at": "2026-11-30T17:01:37.780000",
+            "releases": [
+                release,
+                {
+                    **release,
+                    "id": f"{name}-1",
+                    "display_version": "0.1.0",
+                    "components": [],
+                    "yanked": True,
+                },
+            ],
+        }
+
+    def page(items, params):
+        start, limit = int(params.get("cursor", 0)), int(params["limit"])
+        more = str(start + limit) if start + limit < len(items) else None
+        return httpx.Response(
+            200, json={"items": items[start : start + limit], "next_cursor": more}
+        )
+
+    def answer(request):
+        path = request.url.path.removeprefix("/api/v1/hub/packages")
+        if path == request.url.path:
+            return None
+        params = request.url.params
+        if not path:
+            owner = params.get("owner")
+            return page([r for r in rows.values() if owner in (None, r["owner"]["slug"])], params)
+        owner, name, *rest = path.strip("/").split("/")
+        row = rows.get(f"{owner}/{name.lower()}")
+        if row is None:
+            return fake_hub.error(404, "package_not_found")
+        if not rest:
+            return httpx.Response(200, json=row)
+        if len(rest) == 1:
+            return page(row["releases"], params)
+        for release in row["releases"]:
+            if release["display_version"] == rest[1]:
+                return httpx.Response(200, json=release)
+        return fake_hub.error(404, "release_not_found", "No release matches")
+
+    hub.intercept = answer
+    return rows
+
+
+def test_push_a_package(hub, env):
+    make_package("pkg")
+    run("push", "pkg", "--owner", "alice", "--visibility", "PRIVATE", "--auto-bump")
+    env["push"].assert_called_once_with(
+        env_id=None,
+        path="pkg",
+        name=None,
+        owner="alice",
+        team=None,
+        visibility="PRIVATE",
+        runtime=None,
+        auto_bump=True,
+        rc=False,
+        post=False,
+    )
+    assert hub.tasks == {}
+
+
+@pytest.mark.parametrize("inside", ["", "tasks/one"])
+def test_a_folder_that_could_be_both_is_not_guessed(hub, env, inside):
+    make_package("thing")
+    make(f"thing/{inside}")
     result = run("push", "thing", ok=False)
-    assert "prime env push" in result.output and "--kind task" in result.output
+    assert "--kind package" in result.output and "--kind task" in result.output
+    assert hub.tasks == {} and not env["push"].called
+    run("push", "thing", "--kind", "package")
+    assert env["push"].call_count == 1 and hub.tasks == {}
     run("push", "thing", "--kind", "task")
-    assert len(hub.tasks) == 1
+    assert env["push"].call_count == 1 and len(hub.tasks) == 1
+
+
+def test_a_pyproject_of_tool_settings_is_not_a_package(hub, env):
+    make("all", 2)
+    Path("all/pyproject.toml").write_text("[tool.ruff]\n")
+    run("push", "all")
+    assert len(hub.tasks) == 2 and not env["push"].called
+    assert "isn't a package" in run("push", "all", "--kind", "package", ok=False).output
+
+
+def test_push_refuses_the_other_kinds_options(hub, env):
+    make_package("pkg")
+    make("hello")
+    for extra in (["--label", "x"], ["--taskset", "s"], ["--output", "json"]):
+        assert f"{extra[0]}" in run("push", "pkg", *extra, ok=False).output
+    assert "for packages only" in run("push", "hello", "--auto-bump", ok=False).output
+    assert "no task.toml" in run("push", "pkg", "--kind", "task", ok=False).output
+    run("push", "pkg", "--kind", "nope", ok=False)
+    assert hub.tasks == {} and not env["push"].called
+
+
+def test_list_packages(hub, packages):
+    assert run("list", "--kind", "package", "--ids").stdout.split() == [
+        "research/my-pkg",
+        "research/other_pkg",
+    ]
+    assert len(data("list", "--kind", "package", "--all")["items"]) == 3
+    assert len(data("list", "--kind", "package", "--limit", "1")["items"]) == 1
+    item = data("list", "--kind", "package", "--owner", "alice")["items"][0]
+    assert (item["owner"], item["name"], item["latest_version"]) == ("alice", "hers", "0.2.0")
+    shown = run("list", "--kind", "package").stdout
+    assert "research/my-pkg" in shown and "harness" in shown
+    for extra in (["--sort", "name"], ["--archived"], ["--label", "x"]):
+        run("list", "--kind", "package", *extra, ok=False)
+
+
+def test_packages_are_listed_to_the_end(hub, packages, monkeypatch):
+    monkeypatch.setattr("prime_cli.utils.hub_packages._PAGE", 1)
+    assert len(data("list", "--kind", "package", "--all")["items"]) == 3
+    assert hub.calls("GET", "/hub/packages") == 3
+
+
+def test_show_a_package(hub, packages):
+    shown = data("show", "my-pkg")
+    assert (shown["kind"], shown["package"]["installs"]) == ("package", 7)
+    assert [r["version"] for r in shown["releases"]] == ["0.2.0", "0.1.0"]
+    text = run("show", "research/my-pkg").stdout
+    assert "yanked" in text and "prime env install research/my-pkg" in text
+    assert [r["version"] for r in data("show", "my-pkg@0.1.0")["releases"]] == ["0.1.0"]
+    assert hub.calls("GET", "/hub/tasks") == 4
+    run("show", "my-pkg@latest")
+    assert "No release matches" in run("show", "my-pkg@9.9", ok=False).output
+    assert "are numbers" in run("show", "nope@v1", ok=False).output
+    assert "no task, taskset or package" in run("show", "nope", ok=False).output
+    assert "can't be a version" in run("show", "my-pkg@0/1", ok=False).output
+
+
+def test_a_task_is_not_looked_for_as_a_package(hub, packages):
+    make("hello")
+    run("push", "hello")
+    run("show", "hello@1")
+    assert hub.calls("GET", "/hub/packages") == 0
+
+
+def test_pull_a_package(hub, packages, env):
+    run("pull", "my-pkg")
+    env["pull"].assert_called_with(env_id="research/my-pkg", target="my-pkg", version="latest")
+    run("pull", "research/My-Pkg@0.1.0", "there")
+    env["pull"].assert_called_with(env_id="research/my-pkg", target="there", version="0.1.0")
+    env["pull"].side_effect = lambda **_: print("working")
+    pulled = data("pull", "my-pkg", "out")
+    assert pulled == {
+        "kind": "package",
+        "package": {"owner": "research", "name": "my-pkg", "version": "0.2.0"},
+        "destination": "out",
+    }
+    calls = env["pull"].call_count
+    Path("mine").mkdir()
+    Path("mine/file").write_text("x")
+    assert "already exists" in run("pull", "my-pkg", "mine", ok=False).output
+    assert env["pull"].call_count == calls
+
+
+def test_a_package_is_not_edited_or_archived(hub, packages):
+    result = run("edit", "my-pkg", "--description", "x", ok=False)
+    assert "/dashboard/environments/research/my-pkg" in result.output
+    assert "packages can't be archived" in run("archive", "my-pkg", ok=False).output
 
 
 def test_push_refuses_before_uploading(hub):
@@ -247,7 +455,7 @@ def test_a_name_that_is_not_there_explains_owners(hub):
 def test_not_found_is_said_even_when_your_team_is_unknown(hub, monkeypatch):
     monkeypatch.setenv("PRIME_TEAM_ID", "team-2")
     result = run("show", "org/task", ok=False)
-    assert "no task or taskset 'org/task'" in result.output
+    assert "no task, taskset or package 'org/task'" in result.output
     assert "isn't one of yours" not in result.output
 
 
@@ -348,7 +556,7 @@ def test_edit(hub):
     run("edit", "my-set", "--description", "a set")
     assert hub.tasksets["research/my-set"]["description"] == "a set"
     assert "can't be renamed" in run("edit", "my-set", "--name", "x", ok=False).output
-    assert "no task or taskset" in run("edit", "nope", "--name", "x", ok=False).output
+    assert "no task, taskset or package" in run("edit", "nope", "--name", "x", ok=False).output
     run("edit", "t01", ok=False)
     run("edit", "t01", "research/org/new", "--description", "d", ok=False)
     run("edit", "t01@1", "--label", "x", ok=False)

@@ -161,7 +161,21 @@ prime env push my-environment
 
 Environments provide pre-configured setups for machine learning, data science, and development workflows, tested and verified by the Prime Intellect community.
 
-### Tasks and Tasksets
+### Hub
+
+`prime hub` is one place for what is on the Hub: packages, tasks and tasksets.
+
+```bash
+# Publish a package: a folder with a pyproject.toml
+prime hub push ./my-package
+
+# Find and look at them, and download one's source
+prime hub list --kind package
+prime hub show my-package
+prime hub pull my-team/my-package@0.1.0 ./my-package-source
+```
+
+`prime env` has the other package commands, such as `install`.
 
 Store Harbor-format tasks on the Hub, each with its own versions, and group them into
 tasksets with sealed releases. They are private to you or your team.

@@ -1,9 +1,10 @@
-"""`prime hub`: stored tasks and tasksets."""
+"""`prime hub`: packages, stored tasks and tasksets."""
 
 import contextlib
+import re
 import sys
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 
 import typer
 from prime_hub import (
@@ -20,6 +21,7 @@ from prime_hub import (
     parse_many,
 )
 from prime_hub.client import MAX_PER_EDIT
+from prime_hub.http import HubHTTP
 from prime_hub.refs import check_taskset_name
 from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
@@ -36,10 +38,14 @@ from ..utils import (
     output_data_as_json,
     validate_output_format,
 )
+from ..utils.hub_packages import Packages, is_package
+from . import env
 from . import hub_views as views
 from .teams import fetch_teams
 
-app = PlainTyper(help="Store, version and download tasks and tasksets", no_args_is_help=True)
+app = PlainTyper(
+    help="Publish, find and download packages, tasks and tasksets", no_args_is_help=True
+)
 
 taskset_app = PlainTyper(
     help="Change which tasks a taskset has, and release it", no_args_is_help=True
@@ -50,6 +56,8 @@ console = get_console()
 error_console = get_console(stderr=True)
 
 T = TypeVar("T")
+
+_PACKAGE_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+!_-]*")
 
 _CONFIRM_FROM = 10
 _DOWNLOAD_JOBS = 128
@@ -69,20 +77,25 @@ PULL_JSON_HELP = json_output_help(
     *_REPORT_HELP,
     ".items[].status = downloaded | skipped | failed",
     ".destination = string",
+    "package: . = {kind, package{owner, name, version}, destination}",
 )
 LIST_JSON_HELP = json_output_help(
     "task: .items[] = {id, owner, name, description, labels[], task_type, latest_version,"
     " archived_at, created_at, updated_at}",
     "taskset: .items[] = {id, owner, name, description, task_type, member_count,"
     " latest_release, archived_at, created_at, updated_at}",
+    "package: .items[] = {id, owner, name, description, kinds[], visibility, tags[],"
+    " latest_version, created_at, updated_at}",
 )
 SHOW_JSON_HELP = json_output_help(
-    ".kind = task | taskset | release",
+    ".kind = task | taskset | release | package",
     "task: .task = {owner, name, labels[], version{...}, versions[], version_count, ...}",
     "taskset: .taskset = {owner, name, member_count, latest{...}, ...}, .releases[],"
     " .members[] = {position, task{owner, name, latest_version}}",
     "release: .release = {release, member_count, ...}, .tasks[] = {position, owner, name,"
     " version, version_id, content_hash, archive_sha256, archive_size}",
+    "package: .package = {owner, name, kinds[], visibility, latest_version, ...},"
+    " .releases[] = {version, kinds[], yanked, content_hash, created_at, ...}",
 )
 MEMBERS_JSON_HELP = json_output_help(". = {added, removed, member_count}")
 RELEASE_JSON_HELP = json_output_help(
@@ -96,6 +109,8 @@ EDIT_JSON_HELP = json_output_help(
 STATE_JSON_HELP = json_output_help(".items[] = {kind, owner, name, archived}")
 
 _OUTPUT = typer.Option("table", "--output", "-o", help="Output format: table or json")
+_PACKAGE_PANEL = "Packages only"
+_TASK_PANEL = "Tasks only"
 _TASK_ARGUMENT = "OWNER/NAME, or NAME for your own"
 _STDIN_HELP = "Use - to read names, or the JSON of `prime hub list`, from stdin."
 
@@ -108,6 +123,21 @@ def _client() -> HubClient:
     return HubClient(
         api_key=config.api_key, base_url=config.base_url, user_agent=default_user_agent()
     )
+
+
+@contextlib.contextmanager
+def _packages() -> Iterator[Packages]:
+    config = Config()
+    http = HubHTTP(api_key=config.api_key, base_url=config.base_url, agent=default_user_agent())
+    try:
+        yield Packages(http)
+    finally:
+        http.close()
+
+
+def _package(ref: Ref) -> dict:
+    with _packages() as packages:
+        return packages.get(ref.owner, ref.name)
 
 
 def _default_owner() -> str:
@@ -153,6 +183,16 @@ class _Owner:
     def parse(self, text: str) -> Ref:
         return parse(text, None if "/" in text else self.slug)
 
+    def parse_any(self, text: str) -> Tuple[Ref, Optional[str]]:
+        """The name, and the version as written. One that isn't a number can only be a
+        package's; `latest` is None."""
+        base, at, version = text.strip().partition("@")
+        if not at or version in ("", "latest") or re.fullmatch(r"[0-9]+", version):
+            return self.parse(text), version if at and version != "latest" else None
+        if _PACKAGE_VERSION.fullmatch(version) is None:
+            raise TaskFolderError(f"{text!r}: {version!r} can't be a version")
+        return self.parse(base), version
+
     def parse_all(self, texts: List[str]) -> List[Ref]:
         if texts == ["-"]:
             text = sys.stdin.read()
@@ -182,7 +222,7 @@ def _errors() -> Iterator[None]:
 
 
 def _not_found(text: str, ref: Ref, owner: _Owner) -> TaskFolderError:
-    message = f"There is no task or taskset '{ref.owner}/{ref.name}' that you can read."
+    message = f"There is no task, taskset or package '{ref.owner}/{ref.name}' that you can read."
     if "/" in text:
         # Only a hint: who you are may not be known, and isn't what went wrong.
         with contextlib.suppress(PrimeHubError, APIError):
@@ -191,7 +231,7 @@ def _not_found(text: str, ref: Ref, owner: _Owner) -> TaskFolderError:
                     " The part before the first `/` is the owner: for a task of yours with "
                     f"that name, write {owner.slug}/{text}."
                 )
-    return TaskFolderError(message + " (For a package, use `prime env info`.)")
+    return TaskFolderError(message)
 
 
 def _either(
@@ -200,21 +240,44 @@ def _either(
     owner: _Owner,
     task: Callable[[], T],
     taskset: Callable[[], T],
+    package: Callable[[], T],
+    version: Optional[str] = None,
 ) -> T:
-    """What a name means is found by asking: an owner's tasks and tasksets share one
-    set of names, and only a task's can hold `/`."""
-    try:
-        return task()
-    except NotFoundError as exc:
-        if exc.code != "task_not_found":
-            raise
-    if "/" not in ref.name:
+    """What a name means is found by asking: an owner's tasks, tasksets and packages
+    share one set of names, and only a task's can hold `/`."""
+    numbered = version is None or version.isdecimal()
+    if numbered:
         try:
-            return taskset()
+            return task()
         except NotFoundError as exc:
-            if exc.code != "taskset_not_found":
+            if exc.code != "task_not_found":
                 raise
+    if "/" not in ref.name:
+        if numbered:
+            try:
+                return taskset()
+            except NotFoundError as exc:
+                if exc.code != "taskset_not_found":
+                    raise
+        try:
+            return package()
+        except NotFoundError as exc:
+            if exc.code != "package_not_found":
+                raise
+    if not numbered:
+        raise TaskFolderError(
+            f"There is no package '{ref.owner}/{ref.name}' that you can read. (A task's "
+            "version and a taskset's release are numbers.)"
+        )
     raise _not_found(text, ref, owner)
+
+
+def _package_refuses(ref: Ref, why: str) -> Callable[[], Any]:
+    def refuse() -> Any:
+        found = _package(ref)
+        raise TaskFolderError(f"{found['owner']}/{found['name']} is a package, {why}")
+
+    return refuse
 
 
 @contextlib.contextmanager
@@ -276,74 +339,157 @@ def _tasks(count: int) -> str:
 # --- commands -----------------------------------------------------------------
 
 
-def _task_folders(folder: Path, max_depth: int, kind: Optional[str]) -> Tuple[List[Path], bool]:
-    """The tasks to upload, and whether `folder` is itself the task."""
+def _holds(folder: Path, max_depth: int, kind: Optional[str]) -> Tuple[List[Path], bool]:
+    """The tasks to upload, and whether `folder` is itself the task. No tasks: a package."""
     if not folder.is_dir():
         raise TaskFolderError(f"{folder} isn't a folder")
-    if kind not in (None, "task"):
-        raise TaskFolderError("--kind can be: task")
-    is_task = (folder / "task.toml").is_file()
-    if (folder / "pyproject.toml").is_file() and kind is None:
-        if is_task:
-            raise TaskFolderError(
-                f"{folder} holds both a task.toml and a pyproject.toml. Pass --kind task to "
-                "upload it as a task, or use `prime env push` to publish it as a package."
-            )
+    if kind not in (None, "task", "package"):
+        raise TaskFolderError("--kind is task or package")
+    package = is_package(folder)
+    if kind == "package":
+        if not package:
+            raise TaskFolderError(f"{folder} isn't a package: it has no pyproject.toml of one")
+        return [], False
+    # A task may be given by a link to it. `discover` follows none.
+    found = [folder] if (folder / "task.toml").is_file() else discover(_real(folder), max_depth)
+    if package and kind is None:
+        if not found:
+            return [], False
         raise TaskFolderError(
-            f"{folder} holds a pyproject.toml, so it's a package: publish it with "
-            "`prime env push`. To upload the tasks under it, pass --kind task."
+            f"{folder} is a package (pyproject.toml) and holds {_tasks(len(found))}. Pass "
+            "--kind package to publish the package, or --kind task to upload the tasks."
         )
-    if is_task:
-        return [folder], True
-    found = discover(folder, max_depth)
     if not found:
+        what = "task.toml" if kind else "pyproject.toml of a package, and no task.toml"
         raise TaskFolderError(
-            f"No task.toml in {folder}, or up to {max_depth} levels under it. "
-            "Use --max-depth to search deeper."
+            f"{folder} has no {what}, or up to {max_depth} levels under it. "
+            "Use --max-depth to search deeper for tasks."
         )
-    return found, False
+    return found, found == [folder]
+
+
+def _real(folder: Path) -> Path:
+    return folder.resolve() if folder.is_symlink() else folder
+
+
+def _refuse(options: Dict[str, Any], what: str) -> None:
+    given = [option for option, value in options.items() if value]
+    if given:
+        raise TaskFolderError(f"{', '.join(given)}: for {what} only")
 
 
 @app.command("push", epilog=PUSH_JSON_HELP)
 def push(
-    folder: Path = typer.Argument(..., help="A task folder, or a folder of them"),
+    folder: Path = typer.Argument(..., help="A package, a task, or a folder of tasks"),
     owner: Optional[str] = typer.Option(
-        None, "--owner", help="User or team to upload under (default: the selected team, or you)"
+        None, "--owner", help="User or team to push under (default: the selected team, or you)"
     ),
     name: Optional[str] = typer.Option(
-        None, "--name", help="Name for one task (default: task.toml's, then the folder's)"
-    ),
-    description: Optional[str] = typer.Option(
-        None, "--description", help="Description for the tasks this creates"
-    ),
-    labels: Optional[List[str]] = typer.Option(
-        None, "--label", help="Label the uploaded tasks; repeat for more"
-    ),
-    taskset: Optional[str] = typer.Option(
-        None, "--taskset", help="Also add them to this taskset, creating it if needed"
+        None,
+        "--name",
+        help="Name for a package or one task (default: pyproject.toml's, or task.toml's, then "
+        "the folder's)",
     ),
     kind: Optional[str] = typer.Option(
-        None, "--kind", help="Say what the folder is, when it could be a package too: task"
+        None, "--kind", help="Say what the folder is, when it could be both: task or package"
     ),
-    max_depth: int = typer.Option(3, "--max-depth", min=0, help="Levels to search for tasks"),
-    jobs: int = typer.Option(_UPLOAD_JOBS, "--jobs", min=1, help="Uploads at once"),
+    description: Optional[str] = typer.Option(
+        None,
+        "--description",
+        help="Description for the tasks this creates",
+        rich_help_panel=_TASK_PANEL,
+    ),
+    labels: Optional[List[str]] = typer.Option(
+        None,
+        "--label",
+        help="Label the uploaded tasks; repeat for more",
+        rich_help_panel=_TASK_PANEL,
+    ),
+    taskset: Optional[str] = typer.Option(
+        None,
+        "--taskset",
+        help="Also add them to this taskset, creating it if needed",
+        rich_help_panel=_TASK_PANEL,
+    ),
+    max_depth: int = typer.Option(
+        3, "--max-depth", min=0, help="Levels to search for tasks", rich_help_panel=_TASK_PANEL
+    ),
+    jobs: int = typer.Option(
+        _UPLOAD_JOBS, "--jobs", min=1, help="Uploads at once", rich_help_panel=_TASK_PANEL
+    ),
     yes: bool = typer.Option(
-        False, "--yes", "-y", help=f"Don't ask before uploading {_CONFIRM_FROM} tasks or more"
+        False,
+        "--yes",
+        "-y",
+        help=f"Don't ask before uploading {_CONFIRM_FROM} tasks or more",
+        rich_help_panel=_TASK_PANEL,
+    ),
+    visibility: Optional[str] = typer.Option(
+        None, "--visibility", help="PUBLIC or PRIVATE", rich_help_panel=_PACKAGE_PANEL
+    ),
+    runtime: Optional[str] = typer.Option(
+        None,
+        "--runtime",
+        help="Verifiers API it targets: v0 or v1 (default: by its verifiers requirement)",
+        rich_help_panel=_PACKAGE_PANEL,
+    ),
+    auto_bump: bool = typer.Option(
+        False, "--auto-bump", help="Bump the patch version first", rich_help_panel=_PACKAGE_PANEL
+    ),
+    rc: bool = typer.Option(
+        False, "--rc", help="Bump or start a .rc pre-release", rich_help_panel=_PACKAGE_PANEL
+    ),
+    post: bool = typer.Option(
+        False, "--post", help="Bump or start a .post release", rich_help_panel=_PACKAGE_PANEL
     ),
     output: str = _OUTPUT,
 ) -> None:
-    """Upload a task, or every task under a folder.
+    """Publish a package, or upload a task or every task under a folder.
+
+    A folder with a pyproject.toml is a package; a task is a folder with a task.toml.
 
     New content becomes a task's next version. The same content again finds the version
     it already has, so an interrupted push can simply be run again.
 
-    Follows .gitignore and leaves out .env files. A .hubignore at a task's root has the
-    last word on both.
+    A task's upload follows .gitignore and leaves out .env files. A .hubignore at its root
+    has the last word on both.
     """
     validate_output_format(output, console)
     labels = list(dict.fromkeys(labels or []))
     with _errors():
-        folders, single = _task_folders(folder, max_depth, kind)
+        folders, single = _holds(folder, max_depth, kind)
+        package_options = {
+            "--visibility": visibility,
+            "--runtime": runtime,
+            "--auto-bump": auto_bump,
+            "--rc": rc,
+            "--post": post,
+        }
+        if folders:
+            _refuse(package_options, "packages")
+        else:
+            _refuse(
+                {
+                    "--description": description,
+                    "--label": labels,
+                    "--taskset": taskset,
+                    "--output json": output == "json",
+                },
+                "tasks",
+            )
+            env.push(
+                env_id=None,
+                path=str(folder),
+                name=name,
+                owner=owner.strip() if owner else None,
+                team=None,
+                visibility=visibility,
+                runtime=runtime,
+                auto_bump=auto_bump,
+                rc=rc,
+                post=post,
+            )
+            return
         if name and not single:
             raise TaskFolderError("--name is for one task; this is a folder of them")
         into: Optional[Ref] = None
@@ -429,7 +575,7 @@ def _require_open(client: HubClient, taskset: Ref) -> None:
 
 @app.command("list", epilog=LIST_JSON_HELP)
 def list_(
-    kind: str = typer.Option(..., "--kind", help="What to list: task or taskset"),
+    kind: str = typer.Option(..., "--kind", help="What to list: task, taskset or package"),
     owner: Optional[str] = typer.Option(
         None, "--owner", help="A user's or team's (default: the selected team's, or yours)"
     ),
@@ -437,7 +583,12 @@ def list_(
     labels: Optional[List[str]] = typer.Option(
         None, "--label", help="Tasks with this label; repeat to require several"
     ),
-    sort: str = typer.Option("name", "--sort", help="name, or newest (last created first)"),
+    sort: Optional[str] = typer.Option(
+        None,
+        "--sort",
+        help="Tasks and tasksets by name (the default), or newest (last created first). "
+        "Packages are listed last changed first",
+    ),
     archived: bool = typer.Option(False, "--archived", help="The archived ones instead"),
     limit: Optional[int] = typer.Option(None, "--limit", min=1, help="At most this many"),
     ids: bool = typer.Option(
@@ -445,16 +596,18 @@ def list_(
     ),
     output: str = _OUTPUT,
 ) -> None:
-    """List tasks or tasksets. Every match is listed unless --limit is given.
+    """List packages, tasks or tasksets. Every match is listed unless --limit is given.
 
     To download a selection:
     prime hub list --kind task --label swe --ids | prime hub pull - ./tasks
     """
     validate_output_format(output, console)
     with _errors():
-        if kind not in ("task", "taskset"):
-            raise TaskFolderError("--kind is task or taskset")
-        if sort not in ("name", "newest"):
+        if kind not in ("task", "taskset", "package"):
+            raise TaskFolderError("--kind is task, taskset or package")
+        if kind == "package":
+            _refuse({"--sort": sort, "--archived": archived}, "tasks and tasksets")
+        if sort not in (None, "name", "newest"):
             raise TaskFolderError("--sort is name or newest")
         if ids and output == "json":
             raise TaskFolderError("Choose either --ids or --output json")
@@ -463,7 +616,11 @@ def list_(
         if labels and kind != "task":
             raise TaskFolderError("Only tasks have labels")
         under = None if everyone else _Owner(owner).slug
-        order: Any = sort
+        if kind == "package":
+            with _packages() as packages:
+                _show_packages(packages.list(owner=under, limit=limit), ids, output)
+            return
+        order: Any = sort or "name"
         items: List[Any]
         with _client() as client:
             if kind == "task":
@@ -491,17 +648,28 @@ def list_(
         views.show_tasksets(items)
 
 
+def _show_packages(items: List[dict], ids: bool, output: str) -> None:
+    if ids:
+        for item in items:
+            typer.echo(f"{item['owner']}/{item['name']}")
+    elif output == "json":
+        output_data_as_json({"items": items}, console)
+    else:
+        views.show_packages(items)
+
+
 @app.command("show", epilog=SHOW_JSON_HELP)
 def show(
     name: str = typer.Argument(..., help=f"{_TASK_ARGUMENT}, with @VERSION or @RELEASE"),
     all_members: bool = typer.Option(False, "--members", help="List every task of a taskset"),
     output: str = _OUTPUT,
 ) -> None:
-    """Show a task and its versions, or a taskset, its tasks and its releases."""
+    """Show a package and its releases, a task and its versions, or a taskset, its tasks
+    and its releases."""
     validate_output_format(output, console)
     with _errors(), _client() as client:
         owner = _Owner()
-        ref = owner.parse(name)
+        ref, version = owner.parse_any(name)
         result: dict
 
         def task() -> dict:
@@ -532,13 +700,26 @@ def show(
                 ),
             }
 
-        result = _either(name, ref, owner, task, taskset)
+        def package() -> dict:
+            with _packages() as packages:
+                found = packages.get(ref.owner, ref.name)
+                at = found["owner"], found["name"]
+                if version is not None:
+                    releases = [packages.release(*at, version)]
+                else:
+                    shown = None if output == "json" else views.RELEASES_SHOWN
+                    releases = packages.releases(*at, limit=shown)
+            return {"kind": "package", "package": found, "releases": releases}
+
+        result = _either(name, ref, owner, task, taskset, package, version)
     if output == "json":
         output_data_as_json(_plain(result), console)
     elif result["kind"] == "task":
         views.show_task(result["task"])
     elif result["kind"] == "release":
         views.show_release(result["release"], result["tasks"], all_members)
+    elif result["kind"] == "package":
+        views.show_package(result["package"], result["releases"], version)
     else:
         views.show_taskset(result["taskset"], result["members"], result["releases"])
 
@@ -555,8 +736,8 @@ def _plain(value: Any) -> Any:
 def pull(
     name: str = typer.Argument(
         ...,
-        help=f"A task or taskset: {_TASK_ARGUMENT}, with @VERSION or @RELEASE if not the "
-        f"latest. {_STDIN_HELP}",
+        help=f"A package, task or taskset: {_TASK_ARGUMENT}, with @VERSION or @RELEASE if "
+        f"not the latest. {_STDIN_HELP}",
     ),
     destination: Optional[Path] = typer.Argument(
         None, help="Folder to create (default: the name's last part)"
@@ -564,12 +745,12 @@ def pull(
     jobs: int = typer.Option(_DOWNLOAD_JOBS, "--jobs", min=1, help="Downloads at once"),
     output: str = _OUTPUT,
 ) -> None:
-    """Download a task, a taskset's release, or the tasks named on stdin.
+    """Download a package's source, a task, a taskset's release, or the tasks named on stdin.
 
-    A release is written as manifest.json, paths.json and a folder per task under tasks/.
-    Every download is checked against its hashes before its folder appears. Run the
-    command again to resume: what is already there is checked and kept, and a folder you
-    edited is never written over.
+    A taskset's release is written as manifest.json, paths.json and a folder per task under tasks/.
+    Every task is checked against its hashes before its folder appears. Run the command
+    again to resume: what is already there is checked and kept, and a folder you edited
+    is never written over. A package goes into a new folder.
     """
     validate_output_format(output, console)
     with _errors(), _client() as client:
@@ -582,7 +763,7 @@ def pull(
             with _progress("Downloading tasks", output) as tell:
                 report = client.tasks.download_many(refs, destination, jobs=jobs, progress=tell)
         else:
-            ref = owner.parse(name)
+            ref, version = owner.parse_any(name)
             target = destination or Path(ref.name.rpartition("/")[2])
 
             def task() -> TransferReport:
@@ -600,7 +781,15 @@ def pull(
                         progress=tell,
                     )
 
-            report = _either(name, ref, owner, task, taskset)
+            def package() -> None:
+                _pull_package(ref, version, target, output)
+
+            found: Optional[TransferReport] = _either(
+                name, ref, owner, task, taskset, package, version
+            )
+            if found is None:
+                return
+            report = found
         if output != "json" and not report.failures:
             kept = report.count("skipped")
             _say(
@@ -608,6 +797,26 @@ def pull(
                 + (f" ({kept} already there)" if kept else "")
             )
         _finish(report, output)
+
+
+def _pull_package(ref: Ref, version: Optional[str], target: Path, output: str) -> None:
+    found = _package(ref)
+    if target.is_symlink() or (target.exists() and not _is_empty_folder(target)):
+        raise TaskFolderError(f"{target} already exists: a package goes into a new folder")
+    owner, name = found["owner"], found["name"]
+    # What it prints along the way isn't part of the JSON.
+    printed = contextlib.redirect_stdout(sys.stderr) if output == "json" else None
+    with printed or contextlib.nullcontext():
+        env.pull(env_id=f"{owner}/{name}", target=str(target), version=version or "latest")
+    if output == "json":
+        package = {"owner": owner, "name": name, "version": version or found["latest_version"]}
+        output_data_as_json(
+            {"kind": "package", "package": package, "destination": str(target)}, console
+        )
+
+
+def _is_empty_folder(path: Path) -> bool:
+    return path.is_dir() and not any(path.iterdir())
 
 
 @taskset_app.command("add", epilog=MEMBERS_JSON_HELP)
@@ -778,7 +987,12 @@ def edit(
                 edited = client.tasksets.update(ref.owner, ref.name, **changes)
                 return {"taskset": edited.model_dump(mode="json")}
 
-            result.update(_either(names[0], ref, owner, task, taskset))
+            package = _package_refuses(
+                ref,
+                "so its settings are on its page: "
+                f"{Config().frontend_url.rstrip('/')}/dashboard/environments/{ref.owner}/{ref.name}",
+            )
+            result.update(_either(names[0], ref, owner, task, taskset, package))
     if output == "json":
         output_data_as_json(result, console)
         return
@@ -833,6 +1047,7 @@ def _set_archived(names: List[str], archived: bool, output: str) -> None:
                 owner,
                 lambda ref=ref: _archive_one("task", client.tasks, ref, archived),
                 lambda ref=ref: _archive_one("taskset", client.tasksets, ref, archived),
+                _package_refuses(ref, "and packages can't be archived"),
             )
             done.append(found)
             if output != "json":

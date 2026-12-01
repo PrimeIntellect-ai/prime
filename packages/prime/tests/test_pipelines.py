@@ -1476,6 +1476,18 @@ def test_launch_says_when_the_machine_never_came_up(machine: Dict[str, Any]) -> 
     assert [endpoint for endpoint, _ in machine["posts"]] == ["/pipelines/runs/run1/up"]
 
 
+def test_launch_starts_nothing_on_a_run_stopped_while_its_machine_came_up(
+    machine: Dict[str, Any],
+) -> None:
+    machine["reads"] = [COMING_UP, COMING_UP, {**COMING_UP, "stopping": True}]
+    result = runner.invoke(
+        app, ["pipelines", "launch", "run1"], env={**TEST_ENV, "COLUMNS": "2000"}
+    )
+    assert result.exit_code == 1
+    assert "the run was stopped while its machine came up: nothing is launched" in _flat(result)
+    assert machine["posts"] == []
+
+
 def test_launch_gives_up_waiting_and_says_how_to_look(
     machine: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:

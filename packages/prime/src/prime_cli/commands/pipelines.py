@@ -859,6 +859,9 @@ def _wait_for_machine(run_id: str) -> None:
         if found.get("status") not in _LIVE:
             why = f": {found['error']}" if found.get("error") else ""
             _fail(APIError(f"its machine didn't come up, and the run has ended again{why}"))
+        # Stopped meanwhile, by anyone who sees the run: it is going down, and takes no launch.
+        if found.get("stopping") or found.get("stopped"):
+            _fail(APIError("the run was stopped while its machine came up: nothing is launched"))
         if not found.get("restoring"):
             return
         if time.monotonic() >= deadline:

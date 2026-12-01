@@ -57,7 +57,6 @@ from ..utils import (
     validate_output_format,
 )
 from ..utils.display import SANDBOX_STATUS_COLORS
-from ..utils.formatters import format_file_size
 from ..utils.plain import _PlainTyperCommand
 from ..utils.time_utils import now_utc, to_utc
 from .sandbox_ssh import ssh_transport
@@ -943,23 +942,32 @@ def checkpoint_list(
     client = SandboxClient(APIClient())
     truncated = False
     storage: Optional[CheckpointStorage] = None
+    states = [s.upper() for s in state] if state else None
+    team = team_id or client.client.config.team_id
+    created_before = _older_than(older_than)
+    # Storage totals count only retained (DURABLE) checkpoints, so skip them for
+    # a single checkpoint or a state filter that excludes DURABLE.
+    if checkpoint_id is None and (not states or "DURABLE" in states):
+        try:
+            storage = client.get_checkpoint_storage(
+                team_id=team,
+                sandbox_id=sandbox_id,
+                states=states,
+                created_before=created_before,
+                user_id=user_id,
+                labels=label,
+            )
+        except APIError:
+            storage = None  # the totals are a convenience; never fail the listing
     try:
         if sandbox_id and not filtered:
             results = client.list_checkpoints(sandbox_id, checkpoint_id)
         else:
-            storage = client.get_checkpoint_storage(
-                team_id=team_id or client.client.config.team_id,
-                sandbox_id=sandbox_id,
-                states=[s.upper() for s in state] if state else None,
-                created_before=_older_than(older_than),
-                user_id=user_id,
-                labels=label,
-            )
             results = client.list_all_checkpoints(
-                team_id=team_id or client.client.config.team_id,
+                team_id=team,
                 sandbox_id=sandbox_id,
-                states=[s.upper() for s in state] if state else None,
-                created_before=_older_than(older_than),
+                states=states,
+                created_before=created_before,
                 user_id=user_id,
                 labels=label,
                 # One extra tells whether more exist past the limit.
@@ -1031,7 +1039,7 @@ def _print_checkpoint_storage(storage: CheckpointStorage, matched: bool) -> None
     if storage.used_bytes is None:
         return
     line = f"{'Matched' if matched else 'Checkpoint storage'}: "
-    line += f"{format_file_size(storage.used_bytes)} used"
+    line += f"{_gib(storage.used_bytes)} used"
     if storage.checkpoint_count is not None:
         line += f" by {storage.checkpoint_count:,} retained checkpoints"
     if storage.limit_gb is not None:
@@ -1039,6 +1047,10 @@ def _print_checkpoint_storage(storage: CheckpointStorage, matched: bool) -> None
     if storage.computed_at is not None:
         line += f", as of {human_age(storage.computed_at)} ago"
     console.print(line)
+
+
+def _gib(size_bytes: int) -> str:
+    return f"{size_bytes / 1024**3:.1f} GiB" if size_bytes >= 1024**3 else _mib(size_bytes)
 
 
 def _mib(size_bytes: Optional[int]) -> str:

@@ -58,6 +58,15 @@ def test_checkpoint_command_and_status(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "prime_cli.commands.sandbox.SandboxClient.list_checkpoints", list_checkpoints
     )
+    storage_sandboxes: list[Any] = []
+
+    def get_storage(self: Any, **kwargs: Any) -> CheckpointStorage:
+        storage_sandboxes.append(kwargs["sandbox_id"])
+        return CheckpointStorage(used_bytes=512 * 1024**2, checkpoint_count=1, limit_gb=2048)
+
+    monkeypatch.setattr(
+        "prime_cli.commands.sandbox.SandboxClient.get_checkpoint_storage", get_storage
+    )
 
     created = runner.invoke(app, ["sandbox", "checkpoint", "create", "sandbox-1"])
     assert created.exit_code == 0, created.output
@@ -70,6 +79,9 @@ def test_checkpoint_command_and_status(monkeypatch: pytest.MonkeyPatch) -> None:
     table = runner.invoke(app, ["sandbox", "checkpoint", "list", "sandbox-1"])
     assert table.exit_code == 0, table.output
     assert "checkpoint-1" in table.output and "DURABLE" in table.output
+    # One sandbox, unfiltered, still totals its retained checkpoints.
+    assert "Matched: 512.0 MiB used by 1 retained checkpoints" in _flat(table.output)
+    assert storage_sandboxes[-1] == "sandbox-1"
     # Size (uncompressed data) and Stored (compressed) both shown.
     assert "Size" in table.output and "2.0 MiB" in table.output
     assert "1.0 MiB" in table.output
@@ -2253,7 +2265,7 @@ def test_account_checkpoint_list_defaults_to_a_limit(monkeypatch: pytest.MonkeyP
     assert capped_json["storage"]["checkpoint_count"] == 743784
     table = runner.invoke(app, ["sandbox", "checkpoint", "list", "--limit", "2"])
     assert "Showing the oldest 2" in _flat(table.output)
-    assert "Checkpoint storage: 3.0 GB used by 743,784 retained checkpoints" in _flat(table.output)
+    assert "Checkpoint storage: 3.0 GiB used by 743,784 retained checkpoints" in _flat(table.output)
     everything = runner.invoke(app, ["sandbox", "checkpoint", "list", "--all", "-o", "json"])
     assert len(json.loads(everything.output)["checkpoints"]) == 5
     # A filter totals all its matches, even on a capped page.
@@ -2262,10 +2274,17 @@ def test_account_checkpoint_list_defaults_to_a_limit(monkeypatch: pytest.MonkeyP
     )
     assert json.loads(labelled.output)["storage"]["checkpoint_count"] == 1210
     labelled_table = runner.invoke(app, ["sandbox", "checkpoint", "list", "-l", "run"])
-    assert "Matched: 5.0 GB used by 1,210 retained checkpoints (account limit 2048 GiB)" in (
+    assert "Matched: 5.0 GiB used by 1,210 retained checkpoints (account limit 2048 GiB)" in (
         _flat(labelled_table.output)
     )
-    assert limits == [3, 3, None, 3, 101]
+    # A state filter without DURABLE matches no retained storage: no line.
+    failed = runner.invoke(app, ["sandbox", "checkpoint", "list", "--state", "failed"])
+    assert "Matched" not in _flat(failed.output)
+    failed_json = runner.invoke(
+        app, ["sandbox", "checkpoint", "list", "--state", "failed", "-o", "json"]
+    )
+    assert "storage" not in json.loads(failed_json.output)
+    assert limits == [3, 3, None, 3, 101, 101, 101]
     assert storage_filters == [None, None, None, ["run"], ["run"]]
 
 

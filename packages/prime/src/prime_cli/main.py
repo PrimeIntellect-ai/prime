@@ -29,7 +29,7 @@ from .commands.traces import app as traces_app
 from .commands.tunnel import app as tunnel_app
 from .commands.upgrade import app as upgrade_app
 from .commands.volumes import app as volumes_app
-from .commands.wallet import WALLET_JSON_HELP, wallet_command
+from .commands.wallet import app as wallet_app
 from .commands.whoami import app as whoami_app
 from .core import Config
 from .utils import PlainTyper, get_console
@@ -42,12 +42,24 @@ app = PlainTyper(
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 
+# Inference commands
+app.add_typer(inference_app, name="inference", rich_help_panel="Inference")
+
+# Data Factory commands
+app.add_typer(traces_app, name="traces", rich_help_panel="Data Factory")
+app.add_typer(env_app, name="env", rich_help_panel="Data Factory")
+app.command(
+    "fork",
+    rich_help_panel="Data Factory",
+    hidden=True,
+    epilog=FORK_JSON_HELP,
+)(fork_command)
+
 # Model Factory commands
 app.add_typer(lab_app, name="lab", hidden=True, deprecated=True)
-app.add_typer(env_app, name="env", rich_help_panel="Model Factory")
-app.command("fork", rich_help_panel="Model Factory", epilog=FORK_JSON_HELP)(fork_command)
 app.add_typer(evals_app, name="eval", rich_help_panel="Model Factory")
 app.add_typer(train_app, name="train", rich_help_panel="Model Factory")
+app.add_typer(factory_app, name="factory", rich_help_panel="Model Factory")
 app.add_typer(volumes_app, name="volumes", rich_help_panel="Model Factory")
 app.add_typer(
     train_app,
@@ -56,17 +68,14 @@ app.add_typer(
     hidden=True,
     rich_help_panel="Model Factory",
 )
-app.add_typer(traces_app, name="traces", rich_help_panel="Model Factory")
 
 # Compute commands
-app.add_typer(factory_app, name="factory", rich_help_panel="Compute")
-app.add_typer(availability_app, name="availability", rich_help_panel="Compute")
-app.add_typer(disks_app, name="disks", rich_help_panel="Compute")
-app.add_typer(pods_app, name="pods", rich_help_panel="Compute")
 app.add_typer(sandbox_app, name="sandbox", rich_help_panel="Compute")
 app.add_typer(images_app, name="images", rich_help_panel="Compute")
+app.add_typer(pods_app, name="pods", rich_help_panel="Compute")
+app.add_typer(availability_app, name="availability", rich_help_panel="Compute")
+app.add_typer(disks_app, name="disks", rich_help_panel="Compute")
 app.add_typer(tunnel_app, name="tunnel", rich_help_panel="Compute")
-app.add_typer(inference_app, name="inference", rich_help_panel="Compute")
 
 # Account commands
 app.add_typer(login_app, name="login", rich_help_panel="Account")
@@ -78,7 +87,7 @@ app.add_typer(config_app, name="config", rich_help_panel="Account")
 app.add_typer(auth_app, name="auth", rich_help_panel="Account")
 app.add_typer(teams_app, name="teams", rich_help_panel="Account")
 app.add_typer(secret_app, name="secret", rich_help_panel="Account")
-app.command("wallet", rich_help_panel="Account", epilog=WALLET_JSON_HELP)(wallet_command)
+app.add_typer(wallet_app, name="wallet", rich_help_panel="Account")
 app.add_typer(upgrade_app, name="upgrade", rich_help_panel="Account")
 app.add_typer(upgrade_app, name="update", rich_help_panel="Account", hidden=True)
 app.add_typer(feedback_app, name="feedback", rich_help_panel="Account")

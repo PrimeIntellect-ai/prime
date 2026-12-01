@@ -47,6 +47,8 @@ from ..utils.prompt import (
 from ..utils.time_utils import format_time_ago, iso_timestamp
 from ..utils.workspace_python import resolve_workspace_python
 from .config import TEAM_ID_PATTERN
+from .fork import FORK_JSON_HELP
+from .fork import fork as fork_command
 
 app = PlainTyper(help="Manage verifiers environments", no_args_is_help=True)
 console = get_console()
@@ -77,6 +79,8 @@ app.add_typer(secret_app, name="secret", rich_help_panel="Manage")
 # Variable subcommand app
 var_app = PlainTyper(help="Manage environment variables", no_args_is_help=True)
 app.add_typer(var_app, name="var", rich_help_panel="Manage")
+
+app.command("fork", rich_help_panel="Manage", epilog=FORK_JSON_HELP)(fork_command)
 
 ENV_LIST_JSON_HELP = json_output_help(
     ".environments[] = {environment, description, visibility, version, stars, updated_at, tags[]?}",

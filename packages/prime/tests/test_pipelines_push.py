@@ -35,7 +35,11 @@ def pipeline(tmp_path, monkeypatch) -> Path:
 
 
 def _push(*args: str):
-    return runner.invoke(app, ["pipelines", "push", *args], env={"COLUMNS": "200"})
+    return runner.invoke(
+        app,
+        ["pipelines", "push", *args],
+        env={"COLUMNS": "200", "PRIME_DISABLE_VERSION_CHECK": "1"},
+    )
 
 
 def test_push_declares_a_pipeline_and_prints_the_reference(hub: FakeHub, pipeline):
@@ -60,7 +64,7 @@ def test_push_json(hub: FakeHub, pipeline):
     result = _push("--path", str(pipeline), "--team", "research", "--output", "json")
 
     assert result.exit_code == 0, result.output
-    data = json.loads(result.output)
+    data = json.loads(result.stdout)
     assert data["reference"] == "research/math-loop@1.0.0"
     assert data["created_package"] is True
     assert [c["kind"] for c in data["components"]] == ["taskset", "pipeline"]
@@ -103,7 +107,7 @@ def test_json_stays_clean_when_a_username_is_chosen_first(hub: FakeHub, pipeline
         app,
         ["pipelines", "push", "--path", str(pipeline), "--output", "json"],
         input="bob\n",
-        env={"COLUMNS": "200"},
+        env={"COLUMNS": "200", "PRIME_DISABLE_VERSION_CHECK": "1"},
     )
 
     assert result.exit_code == 0, result.output

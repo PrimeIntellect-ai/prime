@@ -272,17 +272,17 @@ uv run pytest packages/prime/tests
 uv run pytest packages/prime-sandboxes/tests
 ```
 
-All workspace packages (`prime`, `prime-sandboxes`, `prime-evals`, `prime-hub`, `prime-tunnel`) are installed in editable mode. Changes to code are immediately reflected.
+All workspace packages (`prime`, `prime-sandboxes`, `prime-evals`, `prime-tasks`, `prime-tunnel`) are installed in editable mode. Changes to code are immediately reflected.
 
 ### Releasing
 
-This monorepo contains independently versioned packages: `prime` (CLI + full SDK), `prime-sandboxes`, `prime-evals`, `prime-hub`, and `prime-tunnel` (lightweight SDKs).
+This monorepo contains independently versioned packages: `prime` (CLI + full SDK), `prime-sandboxes`, `prime-evals`, `prime-tasks`, and `prime-tunnel` (lightweight SDKs).
 
 Versions are single-sourced from each package's `__init__.py` file:
 - **prime**: `packages/prime/src/prime_cli/__init__.py`
 - **prime-sandboxes**: `packages/prime-sandboxes/src/prime_sandboxes/__init__.py`
 - **prime-evals**: `packages/prime-evals/src/prime_evals/__init__.py`
-- **prime-hub**: `packages/prime-hub/src/prime_hub/__init__.py`
+- **prime-tasks**: `packages/prime-tasks/src/prime_tasks/__init__.py`
 - **prime-tunnel**: `packages/prime-tunnel/src/prime_tunnel/__init__.py`
 
 #### To release a new version:

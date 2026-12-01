@@ -17,10 +17,10 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence,
 
 from . import archive, folder, transfer
 from .exceptions import (
-    HubError,
+    APIError,
     IntegrityError,
     NotFoundError,
-    PrimeHubError,
+    PrimeTasksError,
     StorageError,
     TaskFolderError,
     TransportError,
@@ -36,7 +36,7 @@ JOBS = 128
 MANIFEST_FILE = "manifest.json"
 PATHS_FILE = "paths.json"
 TASKS_FOLDER = "tasks"
-_STAGING = ".prime-hub-"
+_STAGING = ".prime-tasks-"
 _SPOOL_BYTES = 1024**2
 _LONGEST_FOLDER = 180
 # Signing a link takes the Hub over a millisecond, so a short first page gets the
@@ -141,9 +141,9 @@ def archive_link(http: HubHTTP, ref: Ref) -> ArchiveLink:
     )
 
 
-def archive_links(http: HubHTTP, refs: Sequence[Ref]) -> List[Union[ArchiveLink, PrimeHubError]]:
+def archive_links(http: HubHTTP, refs: Sequence[Ref]) -> List[Union[ArchiveLink, PrimeTasksError]]:
     """A link for each task, or why there is none, in order. Many to a request."""
-    results: List[Union[ArchiveLink, PrimeHubError]] = [
+    results: List[Union[ArchiveLink, PrimeTasksError]] = [
         TransportError("The Hub gave no answer for this task") for _ in refs
     ]
     by_owner: Dict[str, List[int]] = {}
@@ -176,7 +176,7 @@ def archive_links(http: HubHTTP, refs: Sequence[Ref]) -> List[Union[ArchiveLink,
                     results[index] = ArchiveLink.model_validate(
                         {**outcome, "expires_at": answer["expires_at"]}
                     )
-        except PrimeHubError as exc:
+        except PrimeTasksError as exc:
             for index in indices:
                 results[index] = exc
 
@@ -215,7 +215,7 @@ def download(http: HubHTTP, link: ArchiveLink, target: Path) -> TransferItem:
 def _failed(item: TransferItem, exc: Exception) -> TransferItem:
     item.status = "failed"
     item.error = str(exc) or type(exc).__name__
-    item.error_code = exc.code if isinstance(exc, HubError) else None
+    item.error_code = exc.code if isinstance(exc, APIError) else None
     return item
 
 
@@ -281,7 +281,7 @@ def download_many(
         index, link = entry
         try:
             items[index] = download(http, link, destination / folders[index])
-        except (PrimeHubError, OSError) as exc:
+        except (PrimeTasksError, OSError) as exc:
             _failed(items[index], exc)
 
     finished = len(wanted) - len(found)
@@ -433,7 +433,7 @@ def download_release(
                 item.status = "skipped"
             else:
                 item.status = "wanted"
-        except (PrimeHubError, OSError) as exc:
+        except (PrimeTasksError, OSError) as exc:
             _failed(item, exc)
 
     finished = 0
@@ -461,14 +461,14 @@ def download_release(
                 lambda: url,
                 lambda: version_link(http, task.version_id).url,
             )
-        except (PrimeHubError, OSError) as exc:
+        except (PrimeTasksError, OSError) as exc:
             _failed(item, exc)
 
     path = release_path(owner, name, str(fetched.release.release))
     try:
         for _ in transfer.unordered(_links(http, path, wanted), fetch, jobs):
             tell()
-    except PrimeHubError as exc:
+    except PrimeTasksError as exc:
         # The links stopped coming; what was downloaded stays.
         for item in items.values():
             if item.status == "wanted":

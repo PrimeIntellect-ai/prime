@@ -1541,14 +1541,16 @@ def create_run(
         prime train rl.toml
         prime train sft.toml --volume research
         prime train pretrain.toml --volume research
-        prime train rl.toml gpu/h200.toml data/swe.toml
+        prime train rl.toml gpu/rl/h200.toml ../data/rl/swe.toml
         prime train recipe:muse-glimmer-30b/swe -e HF_TOKEN
         prime train recipe:qwen3.8-27b/math my-overrides.toml
 
     Several configs merge in order, later files winning, as in prime-rl's
-    `uv run rl @ rl.toml @ gpu/h200.toml @ data/swe.toml` (which also works here).
-    `recipe:<model>[/<data>]` pulls a recipe stack (model, H200 overlay, data)
-    from prime-rl's latest release.
+    `uv run rl @ rl.toml @ gpu/rl/h200.toml @ ../data/rl/swe.toml` (which also works here).
+    `recipe:<model>[/<data>]` pulls a recipe stack from prime-rl's latest release:
+    the model config, its RL GPU overlay (if overlays exist, `h200` else the sole
+    overlay, which must map to a known Hosted Training GPU type; with no overlay,
+    no GPU pin is added), and an optional RL data overlay.
     The config's top-level `mode` ("rl", "sft" or "pretrain") picks the run kind.
     """
     validate_output_format(output, console)
@@ -1614,9 +1616,14 @@ def create_run(
 def list_recipes(
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
-    """List the RL recipes `prime train recipe:<model>/<data>` launches.
+    """List discoverable RL recipes from prime-rl's latest release.
 
-    Recipes come from prime-rl's latest release.
+    Lists recipes with no GPU overlay (no GPU pin added) or whose selected RL
+    GPU overlay (`h200`, else the model's sole overlay) maps to a known Hosted
+    Training GPU type. Some overlays or data configs may still need local TOML
+    overrides for Hosted Training validation (check with
+    `prime train validate recipe:...`); `/fake` fit tests in particular may
+    need batch-size and routing overrides from the GPU overlay header.
 
     Example:
 
@@ -1655,10 +1662,15 @@ def list_recipes(
         table.add_row(r.model, r.gpu or "-", ", ".join(r.data) or "-")
     console.print(table)
     example = recipes[0]
-    spec = f"{example.model}/{example.data[0]}" if example.data else example.model
+    example_data = next(
+        (d for d in ("swe", "math") if d in example.data),
+        example.data[0] if example.data else None,
+    )
+    spec = f"{example.model}/{example_data}" if example_data else example.model
     console.print(
         f"\nLaunch one: [bold]prime train recipe:{spec}[/bold] "
-        "(add your own TOML after it to override settings)."
+        "(add your own TOML after it to override settings; validate first with "
+        "`prime train validate`)."
     )
 
 

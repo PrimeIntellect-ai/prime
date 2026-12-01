@@ -10,9 +10,9 @@ import httpx
 
 from . import batch, folder, transfer
 from .exceptions import (
+    APIError,
     ForbiddenError,
-    HubError,
-    PrimeHubError,
+    PrimeTasksError,
     StorageError,
     TaskFolderError,
     TransportError,
@@ -77,7 +77,7 @@ def named_folders(
 def _fail(item: TransferItem, error: Exception) -> None:
     item.status = "failed"
     item.error = str(error) or type(error).__name__
-    item.error_code = error.code if isinstance(error, HubError) else None
+    item.error_code = error.code if isinstance(error, APIError) else None
 
 
 def _record(item: TransferItem, status: str, version: TaskVersion) -> None:
@@ -181,7 +181,7 @@ class _Uploader:
             except (UnauthorizedError, ForbiddenError):
                 # The same for every other batch.
                 raise
-            except (PrimeHubError, ValueError) as exc:
+            except (PrimeTasksError, ValueError) as exc:
                 for ready in remaining:
                     _fail(ready.item, exc)
                 return
@@ -229,14 +229,14 @@ class _Uploader:
                 return
             except (UnauthorizedError, ForbiddenError):
                 raise
-            except (PrimeHubError, OSError) as exc:
+            except (PrimeTasksError, OSError) as exc:
                 _fail(item, exc)
-                code = exc.code if isinstance(exc, HubError) else None
+                code = exc.code if isinstance(exc, APIError) else None
                 again = (
                     isinstance(exc, (TransportError, StorageError))
                     or code in _SEND_AGAIN
                     or code in _START_AGAIN
-                    or (isinstance(exc, HubError) and exc.status_code in (502, 504))
+                    or (isinstance(exc, APIError) and exc.status_code in (502, 504))
                 )
                 if not again or attempt + 1 == _ATTEMPTS:
                     return

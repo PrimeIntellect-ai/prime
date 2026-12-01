@@ -7,7 +7,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, TypeVar
 
-from .exceptions import PrimeHubError
+from .exceptions import PrimeTasksError
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -65,7 +65,7 @@ class TransferReport:
         return result
 
 
-class TransferFailed(PrimeHubError):
+class TransferFailed(PrimeTasksError):
     """Some tasks of a transfer failed. Running it again does only those."""
 
     def __init__(self, report: TransferReport):
@@ -103,7 +103,7 @@ def download_jobs(jobs: int) -> int:
 def unordered(items: Iterable[T], action: Callable[[T], R], jobs: int) -> Iterator[R]:
     """Results as they finish. `items` is read no faster than the work is done."""
     source = iter(items)
-    pool = ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="prime-hub")
+    pool = ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="prime-tasks")
     pending: Set["Future[R]"] = set()
     try:
         exhausted = False
@@ -125,7 +125,7 @@ def unordered(items: Iterable[T], action: Callable[[T], R], jobs: int) -> Iterat
 def ordered(items: Iterable[T], action: Callable[[T], R], jobs: int) -> Iterator[R]:
     """Results in the order of `items`, at most `2 * jobs` ahead of the reader."""
     source = iter(items)
-    pool = ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="prime-hub")
+    pool = ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="prime-tasks")
     pending: "deque[Future[R]]" = deque()
     try:
         exhausted = False

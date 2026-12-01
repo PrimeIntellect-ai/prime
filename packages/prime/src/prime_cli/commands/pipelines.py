@@ -933,6 +933,7 @@ def _snapshot(run_id: str, directory: Path) -> None:
     url, filename = str(found.get("url") or ""), str(found.get("filename") or "")
     if not url.startswith("https://") or not _SNAPSHOT_NAME.match(filename):
         _fail(APIError("the platform gave no download this command can save"))
+    expected = found.get("bytes")
     target = directory / filename
     partial: Optional[Path] = None
     try:
@@ -942,12 +943,25 @@ def _snapshot(run_id: str, directory: Path) -> None:
         timeout = httpx.Timeout(600.0, connect=10.0)
         with httpx.stream("GET", url, timeout=timeout, follow_redirects=False) as response:
             response.raise_for_status()
+            # The whole file or nothing: never part of it (206), nor an answer with no file.
+            if response.status_code != 200:
+                _fail(APIError(f"downloading the run's files: HTTP {response.status_code}"))
             handle, name = tempfile.mkstemp(dir=target.parent, prefix=".part-")
             partial = Path(name)
+            received = 0
             with os.fdopen(handle, "wb") as file:
                 for chunk in response.iter_bytes():
                     file.write(chunk)
-        # Only a complete download replaces what was there.
+                    received += len(chunk)
+        # Only a complete download replaces what was there: one that ended short of the size
+        # the platform gave is an archive that doesn't unpack.
+        if isinstance(expected, int) and received != expected:
+            _fail(
+                APIError(
+                    f"downloading the run's files: got {received:,} of {expected:,} bytes; "
+                    "try again"
+                )
+            )
         partial.replace(target)
         partial = None
     except httpx.HTTPStatusError as error:

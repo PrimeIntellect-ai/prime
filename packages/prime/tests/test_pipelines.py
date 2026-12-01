@@ -1723,6 +1723,34 @@ def test_outputs_all_keeps_what_was_there_when_the_download_fails_and_never_show
 
 
 @pytest.mark.parametrize(
+    ("download", "problem"),
+    [
+        # Cut short, with a status that says all is well.
+        (_Download([b"abc"]), "got 3 of 6 bytes; try again"),
+        (_Download([b"abc", b"def", b"more"]), "got 10 of 6 bytes; try again"),
+        # Part of the file, or no file.
+        (_Download([b"abcdef"], status=206), "HTTP 206"),
+        (_Download([], status=204), "HTTP 204"),
+    ],
+)
+def test_outputs_all_keeps_what_was_there_unless_the_whole_file_came(
+    storage: Dict[str, Any], tmp_path: Any, download: Any, problem: str
+) -> None:
+    there = tmp_path / "pipeline-run-run1.tar.gz"
+    there.write_bytes(b"old")
+    storage["download"] = download
+    result = runner.invoke(
+        app,
+        ["pipelines", "outputs", "run1", "--all", "--dir", str(tmp_path)],
+        env={**TEST_ENV, "COLUMNS": "2000"},
+    )
+    assert result.exit_code == 1
+    assert f"downloading the run's files: {problem}" in _flat(result)
+    assert there.read_bytes() == b"old"
+    assert [path.name for path in tmp_path.iterdir()] == ["pipeline-run-run1.tar.gz"]
+
+
+@pytest.mark.parametrize(
     "given",
     [
         {**SNAPSHOT, "url": "http://storage.test/signed"},

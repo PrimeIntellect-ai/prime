@@ -54,8 +54,9 @@ app = PlainTyper(
 console = get_console()
 
 _RUN_FIELDS = (
-    "id, pipeline_id, version, package?, status, error?, stopped, idle, idle_until?, "
-    "launches[{n, started_at?, ended_at?, ok?, error?, from_machine, settings[]}], "
+    "id, pipeline_id, version, package?, status, error?, stopped, idle, idle_until?, restoring, "
+    "forked_from?, "
+    "launches[{n, started_at?, ended_at?, ok?, error?, from_machine, settings[], version?}], "
     "outputs[{node, name, bytes}], network{allow[]}, evaluations[], trainings[], deployments[], "
     "spend_limit?, created_at, started_at?, completed_at?"
 )
@@ -78,7 +79,10 @@ MAX_PER_PAGE = 100
 # A pipeline's or a run's id, as the platform's routes take it.
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 GET_JSON_HELP = json_output_help(
-    f". = {{{_RUN_FIELDS}, spent?, state?}}",
+    f". = {{{_RUN_FIELDS}, spent?, state?, machines[], machine_seconds_limit?, secret_names[]}}",
+    ".machines[] = {n, vm?, up_at, down_at?, seconds, cost} — each time a machine was up for "
+    "the run; cost is dollars at list price, and isn't billed",
+    ".secret_names[] = the names of the secrets the run started with, never their values",
     ".state.jobs = {<status>: number} — how many jobs are ready, waiting, held or terminal (done)",
     ".state.stages.<stage> = {<status>: number}",
     ".state.waiting_on_people[] = {job, stage, reason, by?} — what waits on you",
@@ -133,20 +137,41 @@ def _idle(run: dict[str, Any]) -> None:
     else:
         again = shlex.join(["prime", "pipelines", "launch", run["id"]])
         console.print(f"  Launch it again: {escape(again)}")
+    down = shlex.join(["prime", "pipelines", "down", run["id"]])
+    console.print(f"  Take its machine down now: {escape(down)}")
+
+
+def _coming_up(run: dict[str, Any]) -> None:
+    """What a run is while a machine brought up on it fetches the run's saved files."""
+    console.print(
+        "[yellow]Coming up[/yellow]: a machine is fetching the run's saved files and installing "
+        "its package, which takes a few minutes. Nothing of it runs until it is launched."
+    )
+    if run.get("may_operate") is False:
+        console.print("  The person who started it can launch it then.")
+    else:
+        again = shlex.join(["prime", "pipelines", "launch", run["id"]])
+        console.print(f"  Launch it then: {escape(again)}")
 
 
 def _summary(run: dict[str, Any]) -> None:
-    idle = bool(run.get("idle")) and not run.get("stopped")
-    note = " (stopped)" if run.get("stopped") else " (idle)" if idle else ""
+    stopped = bool(run.get("stopped"))
+    coming_up = bool(run.get("restoring")) and not stopped
+    idle = bool(run.get("idle")) and not stopped
+    note = " (stopped)" if stopped else " (coming up)" if coming_up else " (idle)" if idle else ""
     console.print(f"Run [bold]{run['id']}[/bold]: {run['status']}{note}")
     if run.get("pipeline_id"):
         console.print(f"Pipeline: {run['pipeline_id']}")
     if run.get("package"):
         console.print(f"Package: {escape(run['package'])}")
     console.print(f"Version: {run['version'][:12]}")
-    if run.get("error") and not run.get("stopped"):
+    if run.get("forked_from"):
+        console.print(f"Forked from: run {escape(str(run['forked_from']))}")
+    if run.get("error") and not stopped:
         console.print(f"[red]{escape(run['error'])}[/red]")
-    if idle:
+    if coming_up:
+        _coming_up(run)
+    elif idle:
         _idle(run)
 
 
@@ -189,12 +214,35 @@ def _launch(path: Path) -> dict[str, Any]:
     return data
 
 
-def _start(body: dict[str, Any], agreed: bool, as_json: bool) -> dict[str, Any]:
+def _secrets_of(run: dict[str, Any], doing: str) -> dict[str, str]:
+    """The secrets a run started with, taken again from this environment by their names: the
+    platform keeps the names and never the values. `doing` is what they are for."""
+    names = [str(name) for name in run.get("secret_names") or []]
+    missing = [name for name in names if name not in os.environ]
+    if missing:
+        _fail(
+            ValueError(
+                f"set {', '.join(missing)} in your environment: the run started with "
+                f"{'it' if len(names) == 1 else 'them'}, and {doing} is given "
+                f"{'it' if len(names) == 1 else 'them'} again"
+            )
+        )
+    return {name: os.environ[name] for name in names}
+
+
+def _start(
+    body: dict[str, Any],
+    agreed: bool,
+    as_json: bool,
+    endpoint: str = "/pipelines/runs",
+    doing: str = "start the run",
+) -> dict[str, Any]:
     """Start the run. A team run needs its starter's agreement to run the package's code and to
-    what its launch declares: the platform's refusal lists it, and this asks, once."""
+    what its launch declares: the platform's refusal lists it, and this asks, once. `endpoint`
+    is where the run is started, and `doing` what the question calls that."""
     try:
         sent = {**body, "run_package": agreed}
-        return APIClient().post("/pipelines/runs", json=sent, timeout=120)
+        return APIClient().post(endpoint, json=sent, timeout=120)
     except APIError as error:
         if "with pipeline_id" in str(error):
             _fail(APIError(f"{error} Pass one of these ids with --pipeline."))
@@ -205,10 +253,10 @@ def _start(body: dict[str, Any], agreed: bool, as_json: bool) -> dict[str, Any]:
     out = get_console(stderr=True) if as_json else console
     out.print(f"[yellow]{escape(str(asked).removeprefix('HTTP 422: '))}[/yellow]")
     out.print("[dim]To agree without being asked, pass --run-package.[/dim]")
-    if not confirm_or_skip("Agree, and start the run?", False, err=as_json):
+    if not confirm_or_skip(f"Agree, and {doing}?", False, err=as_json):
         out.print("Cancelled.")
         raise typer.Exit(0)
-    return _start(body, True, as_json)
+    return _start(body, True, as_json, endpoint, doing)
 
 
 PUSH_JSON_HELP = json_output_help(
@@ -349,12 +397,21 @@ def push(
 
 @app.command("run", epilog=RUN_JSON_HELP)
 def run(
-    target: str = typer.Argument(
-        ...,
+    target: Optional[str] = typer.Argument(
+        None,
         metavar="PACKAGE | PIPELINE",
         help="A pipeline's package on the Environments Hub, to save and run: owner/name runs its "
         "latest release, owner/name@version that one. Or a saved pipeline's id, to run its latest "
-        "version.",
+        "version. Left out with --from.",
+    ),
+    source: Optional[str] = typer.Option(
+        None,
+        "--from",
+        metavar="RUN",
+        help="Fork a run you can see: a new run of yours, of the same pipeline and package "
+        "release, whose machine comes up with a copy of that run's saved files and nothing "
+        "running, for you to launch. It works with your access, not that run's. The secrets "
+        "that run started with are taken from your environment, by the same names.",
     ),
     launch: Optional[Path] = typer.Option(
         None,
@@ -412,8 +469,29 @@ def run(
     output: str = typer.Option("table", "--output", "-o", help="table or json"),
 ) -> None:
     """Start a run: of a package, saved with its launch as a version of the pipeline that has the
-    name; or of a saved pipeline, by its id. A team run asks you to agree to what it may do."""
+    name; or of a saved pipeline, by its id. Or, with --from, fork a run from its saved files.
+    A team run asks you to agree to what it may do."""
     validate_output_format(output, console)
+    if source is not None:
+        given = (target, launch, team, name, pipeline, spend_limit)
+        if any(option is not None for option in given) or secret or allow_host:
+            _fail(
+                ValueError(
+                    "--from forks a run as it is: it takes no package or pipeline, and none of "
+                    "--launch, --team, --name, --pipeline, --spend-limit, --secret and "
+                    "--allow-host. The fork runs that run's package and launch, in its account, "
+                    "with its hosts, and takes its secrets from your environment by name."
+                )
+            )
+        _fork(source, run_package, output == "json")
+        return
+    if target is None:
+        # Raised here, not through `_fail`: what follows reads `target` as a name.
+        console.print(
+            "[red]Error:[/red] name a package or a saved pipeline to run, or a run to fork "
+            "with --from"
+        )
+        raise typer.Exit(1)
     missing = [name for name in secret if name not in os.environ]
     if missing:
         _fail(ValueError(f"set {', '.join(missing)} in your environment"))
@@ -467,10 +545,31 @@ def run(
     console.print(f"Follow it with: prime pipelines get {started['id']}")
 
 
+def _fork(run_id: str, agreed: bool, as_json: bool) -> None:
+    """Fork the run, with its secrets taken from this environment by name, and say what came
+    of it."""
+    secrets = _secrets_of(_run(run_id), "a fork")
+    forked = _start(
+        {"secrets": secrets},
+        agreed,
+        as_json,
+        f"/pipelines/runs/{quote(run_id, safe='')}/fork",
+        "fork the run",
+    )
+    if as_json:
+        output_data_as_json(forked, console)
+        return
+    _summary(forked)
+    console.print(f"Follow it with: prime pipelines get {forked['id']}")
+
+
 def _status(found: dict[str, Any]) -> str:
     if found.get("stopped"):
         return "STOPPED"
-    # Its status is RUNNING, and nothing of it runs: its process has ended, its machine is up.
+    # Its status is RUNNING, and nothing of it runs: a machine brought up on it is fetching its
+    # files, or its process has ended and its machine is up.
+    if found.get("restoring"):
+        return "COMING UP"
     return "IDLE" if found.get("idle") else str(found["status"])
 
 
@@ -595,7 +694,36 @@ def _launched(launch: dict[str, Any]) -> str:
         went = "running"
     else:
         went = ("succeeded" if launch.get("ok") else "failed") + f" {_when(launch['ended_at'])}"
-    return f"Launch {launch['n']} ({escape(by)}): {went}"
+    ran = f", version {escape(str(launch['version']))}" if launch.get("version") else ""
+    return f"Launch {launch['n']} ({escape(by)}{ran}): {went}"
+
+
+def _span(seconds: float) -> str:
+    """A length of time in words: `2h 5m`, `9m 12s`, `40s`."""
+    hours, rest = divmod(int(seconds), 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m {secs}s" if minutes else f"{secs}s"
+
+
+def _machines(run: dict[str, Any]) -> None:
+    """Each time a machine was up for the run, and how long its machines may still be up."""
+    machines = [m for m in run.get("machines") or [] if isinstance(m, dict)]
+    for count, machine in enumerate(machines, 1):
+        up = f"up {_when(machine.get('up_at'))}"
+        down = f", down {_when(machine['down_at'])}" if machine.get("down_at") else ", up still"
+        took = _span(machine.get("seconds") or 0)
+        cost = f"${machine.get('cost') or 0:,.2f}"
+        console.print(f"Machine {count}: {up}{down} ({took}, {cost} at list price, not billed)")
+    limit = run.get("machine_seconds_limit")
+    if machines and limit is not None:
+        used = sum(machine.get("seconds") or 0 for machine in machines)
+        left = max(0, limit - used)
+        console.print(
+            f"Machine time: {_span(used)} of {_span(limit)}"
+            + ("" if left else "; none is brought up on it again")
+        )
 
 
 @app.command("get", epilog=GET_JSON_HELP)
@@ -604,8 +732,8 @@ def get(
     output: str = typer.Option("table", "--output", "-o", help="table or json"),
 ) -> None:
     """A run: its status, each stage's job counts, what waits on you and how to answer, what it
-    started and spent, and its outputs. An idle run says until when its machine stays up, and how
-    to launch it again."""
+    started and spent, its machines and its outputs. An idle run says until when its machine
+    stays up, and how to launch it again or take the machine down."""
     validate_output_format(output, console)
     found = _run(run_id)
     if output == "json":
@@ -622,6 +750,7 @@ def get(
         console.print(table)
     for launch in found.get("launches") or []:
         console.print(_launched(launch))
+    _machines(found)
     for control in state.get("skipped_controls") or []:
         console.print(
             f"[red]Not applied[/red] (control {control['seq']}): {escape(control['error'])}"
@@ -722,6 +851,114 @@ def launch_again(
         f"Sent (control {seq}). The run starts again in a few seconds; "
         f"prime pipelines get {escape(shlex.quote(run_id))} shows it."
     )
+
+
+@app.command("up")
+def bring_up(
+    run_id: str = typer.Argument(..., help="The run's id."),
+    output: str = typer.Option("table", "--output", "-o", help="table or json"),
+) -> None:
+    """Bring a machine up on a run that has ended: it fetches the run's saved files and its
+    package's code, then waits with nothing running for you to launch it (`prime pipelines
+    launch`). It goes down by itself if you don't. Only the person who started the run can. The
+    secrets the run started with are taken from your environment, by the same names."""
+    validate_output_format(output, console)
+    secrets = _secrets_of(_run(run_id), "its machine")
+    try:
+        up = APIClient().post(
+            f"/pipelines/runs/{quote(run_id, safe='')}/up", json={"secrets": secrets}, timeout=120
+        )
+    except APIError as error:
+        _fail(error)
+    if output == "json":
+        output_data_as_json(up, console)
+        return
+    _summary(up)
+
+
+@app.command("down")
+def take_down(
+    run_id: str = typer.Argument(..., help="The run's id."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation."),
+) -> None:
+    """Take down the machine of a run that has nothing running: one that is idle, or whose
+    machine is still coming up. The run's files are saved first, and the run ends as its last
+    launch did. A run that is running is refused: `prime pipelines stop` ends that."""
+    question = (
+        f"Take down the machine of run {run_id}? Nothing of it is running, so the run ends as "
+        "its last launch did, once its files are saved."
+    )
+    if not confirm_or_skip(question, yes):
+        console.print("Cancelled.")
+        raise typer.Exit(0)
+    try:
+        down = APIClient().post(f"/pipelines/runs/{quote(run_id, safe='')}/down")
+    except APIError as error:
+        _fail(error)
+    _summary(down)
+
+
+# What a download of a run's files is saved as: a file's name, never a path.
+_SNAPSHOT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.tar\.gz$")
+
+
+def _megabytes(size: float) -> str:
+    return f"{size / (1024 * 1024):,.1f} MB" if size >= 1024 * 1024 else f"{int(size):,} bytes"
+
+
+@app.command("pull")
+def pull(
+    run_id: str = typer.Argument(..., help="The run's id."),
+    to: Optional[Path] = typer.Option(
+        None,
+        "--to",
+        help="The file to save it as, or a folder to save it in (default: here, under the name "
+        "the platform gives it).",
+    ),
+) -> None:
+    """Download a run's files as its machine last saved them: one .tar.gz with the run's state,
+    history, traces and artifacts, and under code/ its copy of the package's code, with the
+    commits made on the machine. They are saved when a launch ends, on a stop, and while the
+    machine idles."""
+    try:
+        found = APIClient().get(f"/pipelines/runs/{quote(run_id, safe='')}/snapshot")
+    except APIError as error:
+        _fail(error)
+    url, filename = str(found.get("url") or ""), str(found.get("filename") or "")
+    if not url.startswith("https://") or not _SNAPSHOT_NAME.match(filename):
+        _fail(APIError("the platform gave no download this command can save"))
+    target = to if to is not None else Path(".")
+    if target.is_dir():
+        target = target / filename
+    partial: Optional[Path] = None
+    try:
+        # The link is to storage and signed for a minute: it is fetched as it is, with none
+        # of this command's own credentials.
+        timeout = httpx.Timeout(600.0, connect=10.0)
+        with httpx.stream("GET", url, timeout=timeout, follow_redirects=False) as response:
+            response.raise_for_status()
+            handle, name = tempfile.mkstemp(dir=target.parent, prefix=".part-")
+            partial = Path(name)
+            with os.fdopen(handle, "wb") as file:
+                for chunk in response.iter_bytes():
+                    file.write(chunk)
+        # Only a complete download replaces what was there.
+        partial.replace(target)
+        partial = None
+    except httpx.HTTPStatusError as error:
+        # Never the link itself: whoever reads it could fetch the files while it lasts.
+        _fail(APIError(f"downloading the run's files: HTTP {error.response.status_code}"))
+    except httpx.HTTPError as error:
+        _fail(APIError(f"downloading the run's files: {type(error).__name__}"))
+    except OSError as error:
+        _fail(APIError(f"saving {target}: {error.strerror or error}"))
+    finally:
+        # Also on Ctrl-C, which is no Exception: a partial file is never left behind.
+        if partial is not None:
+            partial.unlink(missing_ok=True)
+    saved = f", saved {_when(str(found['saved_at']))} UTC" if found.get("saved_at") else ""
+    console.print(f"Saved {escape(str(target))} ({_megabytes(target.stat().st_size)}{saved})")
+    console.print(f"Unpack it with: {escape(shlex.join(['tar', '-xzf', str(target)]))}")
 
 
 # Characters and device names Windows can't use in a file name.

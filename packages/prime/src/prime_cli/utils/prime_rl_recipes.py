@@ -2,8 +2,9 @@
 recipe without the user downloading TOML files first.
 
 `recipe:<model>[/<data>]`, anywhere a config path is accepted, expands to
-prime-rl's recipe stack `recipes/<model>/rl.toml`, its compute overlay under
-`recipes/<model>/gpu/` and, when given, `recipes/data/<data>.toml`.
+prime-rl's recipe stack `recipes/<model>/rl.toml`, its RL compute overlay under
+`recipes/<model>/gpu/rl/` (or `recipes/<model>/gpu/` on older layouts) and,
+when given, `recipes/data/rl/<data>.toml` (or `recipes/data/<data>.toml`).
 
 Recipes come from prime-rl's latest release (GitHub's "Latest" release, so
 dev tags and prereleases are skipped), resolved to a commit once; every file is
@@ -35,6 +36,9 @@ _DEFAULT_GPU = "h200"
 GPU_TYPES = {"h200": "H200_141GB", "b300": "B300_288GB"}
 # Recipe-folder entries that are not models.
 _NON_MODEL_DIRS = frozenset({"data"})
+# Legacy flat data overlays that are not RL data overlays (filtered from the
+# pre-#4835 `recipes/data/` fallback).
+_NON_RL_FLAT_DATA = frozenset({"sft"})
 _TIMEOUT = 15.0
 # `recipe:<model>` or `recipe:<model>/<data>`.
 _SPEC_RE = re.compile(r"\A([A-Za-z0-9][A-Za-z0-9._-]*)(?:/([A-Za-z0-9][A-Za-z0-9._-]*))?\Z")
@@ -84,10 +88,18 @@ class Recipe:
 
 def overlay_gpu_type(repo_path: str) -> Optional[str]:
     """Hosted GPU type for a recipe GPU overlay path, None for other layers."""
+    if not repo_path.endswith(".toml"):
+        return None
     parts = repo_path.split("/")
-    if len(parts) == 4 and parts[0] == _RECIPES_DIR and parts[2] == "gpu":
-        return GPU_TYPES.get(parts[3].removesuffix(".toml"))
-    return None
+    if parts[0] != _RECIPES_DIR or len(parts) not in (4, 5) or not parts[1] or parts[2] != "gpu":
+        return None
+    if len(parts) == 4:
+        stem = parts[3].removesuffix(".toml")
+    elif parts[3] == "rl":
+        stem = parts[4].removesuffix(".toml")
+    else:
+        return None
+    return GPU_TYPES.get(stem)
 
 
 def _headers(accept: str) -> Dict[str, str]:
@@ -192,13 +204,35 @@ class PrimeRLSource:
             raise ValueError(f"GitHub returned HTTP {resp.status_code} for {what}.")
         return resp.text
 
-    def recipes(self) -> List[Recipe]:
-        prefix = f"{_RECIPES_DIR}/"
-        data = sorted(
-            p[len(prefix + "data/") : -len(".toml")]
+    def _direct_toml_files(self, directory: str) -> Dict[str, str]:
+        """Direct `<name>.toml` children of `directory` -> `{name: repo_path}`."""
+        prefix = f"{directory}/"
+        depth = prefix.count("/")
+        return {
+            p[len(prefix) : -len(".toml")]: p
             for p in self.paths
-            if p.startswith(prefix + "data/") and p.endswith(".toml") and p.count("/") == 2
-        )
+            if p.startswith(prefix) and p.endswith(".toml") and p.count("/") == depth
+        }
+
+    def _data_overlays(self) -> Dict[str, str]:
+        """RL data overlays: merges legacy `recipes/data/<name>.toml` (excluding
+        known non-RL flat overlays like `sft`) with `recipes/data/rl/<name>.toml`,
+        with `rl/` winning on collision."""
+        legacy = {
+            name: path
+            for name, path in self._direct_toml_files(f"{_RECIPES_DIR}/data").items()
+            if name not in _NON_RL_FLAT_DATA
+        }
+        return {**legacy, **self._direct_toml_files(f"{_RECIPES_DIR}/data/rl")}
+
+    def _gpu_overlays(self, model: str) -> Dict[str, str]:
+        """RL GPU overlays for `model`: merges legacy `recipes/<model>/gpu/<gpu>.toml`
+        with `recipes/<model>/gpu/rl/<gpu>.toml`, with `rl/` winning on collision."""
+        legacy = self._direct_toml_files(f"{_RECIPES_DIR}/{model}/gpu")
+        return {**legacy, **self._direct_toml_files(f"{_RECIPES_DIR}/{model}/gpu/rl")}
+
+    def recipes(self) -> List[Recipe]:
+        data = sorted(self._data_overlays())
         found: List[Recipe] = []
         for path in self.paths:
             parts = path.split("/")
@@ -206,13 +240,7 @@ class PrimeRLSource:
                 model = parts[1]
                 if model in _NON_MODEL_DIRS:
                     continue
-                gpus = sorted(
-                    p.split("/")[-1][: -len(".toml")]
-                    for p in self.paths
-                    if p.startswith(f"{prefix}{model}/gpu/")
-                    and p.endswith(".toml")
-                    and p.count("/") == 3
-                )
+                gpus = sorted(self._gpu_overlays(model))
                 found.append(Recipe(model=model, gpus=gpus, data=data))
         return sorted(found, key=lambda r: r.model)
 
@@ -228,6 +256,7 @@ class PrimeRLSource:
                 f"Available: {known}. See `prime train recipes`."
             )
         paths = [f"{_RECIPES_DIR}/{model}/rl.toml"]
+        gpu_overlays = self._gpu_overlays(model)
         if recipe.gpus:
             gpu = recipe.gpu
             if gpu is None:
@@ -242,12 +271,13 @@ class PrimeRLSource:
                     f"Hosted Training GPU type; download the recipe from prime-rl's "
                     f"{_RECIPES_DIR}/{model}/ and pass the files with --gpu-type."
                 )
-            paths.append(f"{_RECIPES_DIR}/{model}/gpu/{gpu}.toml")
+            paths.append(gpu_overlays[gpu])
         if data:
-            if data not in recipe.data:
+            data_overlays = self._data_overlays()
+            if data not in data_overlays:
                 raise ValueError(
                     f"Unknown data overlay {data!r} for recipe {model!r}. "
                     f"Available: {', '.join(recipe.data) or 'none'}."
                 )
-            paths.append(f"{_RECIPES_DIR}/data/{data}.toml")
+            paths.append(data_overlays[data])
         return paths

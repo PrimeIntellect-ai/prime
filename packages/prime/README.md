@@ -121,11 +121,15 @@ prime train rl.toml
 
 # Layer configs as prime-rl does: later files win, tables merge key by key,
 # arrays replace. prime-rl's `@ a.toml @ b.toml` form works as-is.
-prime train @ rl.toml @ gpu/h200.toml @ data/swe.toml
+prime train @ rl.toml @ gpu/rl/h200.toml @ ../data/rl/swe.toml
 
-# Launch a prime-rl recipe without downloading anything: recipe:<model>/<data>
-# pulls the model, H200 overlay and data configs from prime-rl's latest release.
-# Local files after it override the recipe's settings.
+# Launch a prime-rl recipe without downloading anything: recipe:<model>[/<data>]
+# pulls the model, its RL GPU overlay (if overlays exist: `h200`, else the sole
+# overlay, which must map to a known Hosted Training GPU type; with no overlay,
+# no GPU pin is added) and optional RL data overlay from prime-rl's latest
+# release. Local files after it override the recipe's settings (e.g. `/fake`
+# fit overlays may need batch-size or routing overrides from the GPU overlay
+# header).
 prime train recipes
 prime train recipe:muse-glimmer-30b/swe -e HF_TOKEN
 prime train recipe:qwen3.8-27b/math my-overrides.toml
@@ -489,7 +493,7 @@ by Platform, including its default image:
 ```bash
 prime train validate rl.toml
 prime train validate rl.toml --ref your-branch
-prime train validate @ rl.toml @ gpu/h200.toml @ data/swe.toml
+prime train validate @ rl.toml @ gpu/rl/h200.toml @ ../data/rl/swe.toml
 prime train validate sft.toml --artifact-out normalized.json
 ```
 

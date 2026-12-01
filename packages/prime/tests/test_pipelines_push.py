@@ -98,6 +98,15 @@ def test_a_verifiers_v0_package_is_refused_before_anything_is_sent(
     assert not hub.releases and not hub.calls
 
 
+def test_a_team_id_is_refused_where_a_team_slug_is_taken(hub: FakeHub, pipeline):
+    result = _push("--path", str(pipeline), "--team", "c" + "t" * 24)
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), output
+    assert "--team takes a team slug here" in output and "prime teams list" in output
+    assert not hub.releases and not hub.calls
+
+
 def test_a_folder_without_a_project_is_refused(hub: FakeHub, tmp_path):
     result = _push("--path", str(tmp_path))
 

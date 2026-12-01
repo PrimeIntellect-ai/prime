@@ -1,9 +1,9 @@
-"""Tables for `prime hub`."""
+"""Tables for `prime tasks` and `prime tasksets`."""
 
 from datetime import datetime
 from typing import List, Optional, Sequence
 
-from prime_hub import (
+from prime_tasks import (
     ManifestTask,
     Task,
     TaskDetail,

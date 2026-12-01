@@ -1,26 +1,28 @@
-"""`prime hub`: stored tasks and tasksets."""
+"""`prime tasks`: upload, version, and pull stored tasks."""
 
 import contextlib
 import sys
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 import typer
-from prime_hub import (
-    HubClient,
-    HubError,
+from prime_tasks import (
+    APIError as TasksAPIError,
+)
+from prime_tasks import (
     MembersResult,
     NotFoundError,
-    PrimeHubError,
+    PrimeTasksError,
     Ref,
     TaskFolderError,
+    TasksClient,
     TransferReport,
     discover,
     parse,
     parse_many,
 )
-from prime_hub.client import MAX_PER_EDIT
-from prime_hub.refs import check_taskset_name
+from prime_tasks.client import MAX_PER_EDIT
+from prime_tasks.refs import check_taskset_name
 from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
 
@@ -36,20 +38,13 @@ from ..utils import (
     output_data_as_json,
     validate_output_format,
 )
-from . import hub_views as views
+from . import tasks_views as views
 from .teams import fetch_teams
 
-app = PlainTyper(help="Store, version and download tasks and tasksets", no_args_is_help=True)
-
-taskset_app = PlainTyper(
-    help="Change which tasks a taskset has, and release it", no_args_is_help=True
-)
-app.add_typer(taskset_app, name="taskset")
+app = PlainTyper(help="Upload, version, and pull tasks", no_args_is_help=True)
 
 console = get_console()
 error_console = get_console(stderr=True)
-
-T = TypeVar("T")
 
 _CONFIRM_FROM = 10
 _DOWNLOAD_JOBS = 128
@@ -71,41 +66,29 @@ PULL_JSON_HELP = json_output_help(
     ".destination = string",
 )
 LIST_JSON_HELP = json_output_help(
-    "task: .items[] = {id, owner, name, description, labels[], task_type, latest_version,"
+    ".items[] = {id, owner, name, description, labels[], task_type, latest_version,"
     " archived_at, created_at, updated_at}",
-    "taskset: .items[] = {id, owner, name, description, task_type, member_count,"
-    " latest_release, archived_at, created_at, updated_at}",
 )
 SHOW_JSON_HELP = json_output_help(
-    ".kind = task | taskset | release",
-    "task: .task = {owner, name, labels[], version{...}, versions[], version_count, ...}",
-    "taskset: .taskset = {owner, name, member_count, latest{...}, ...}, .releases[],"
-    " .members[] = {position, task{owner, name, latest_version}}",
-    "release: .release = {release, member_count, ...}, .tasks[] = {position, owner, name,"
-    " version, version_id, content_hash, archive_sha256, archive_size}",
-)
-MEMBERS_JSON_HELP = json_output_help(". = {added, removed, member_count}")
-RELEASE_JSON_HELP = json_output_help(
-    ".status = created | unchanged",
-    ".release = {owner, name, release, member_count, manifest_sha256, created_at, ...}",
+    ".task = {owner, name, labels[], version{...}, versions[], version_count, ...}",
 )
 EDIT_JSON_HELP = json_output_help(
-    ".task? or .taskset? = the edited one",
+    ".task? = the edited task",
     ".labels? = {total, updated, unchanged, dry_run, changes[]}",
 )
-STATE_JSON_HELP = json_output_help(".items[] = {kind, owner, name, archived}")
+STATE_JSON_HELP = json_output_help(".items[] = {owner, name, archived}")
 
 _OUTPUT = typer.Option("table", "--output", "-o", help="Output format: table or json")
 _TASK_ARGUMENT = "OWNER/NAME, or NAME for your own"
-_STDIN_HELP = "Use - to read names, or the JSON of `prime hub list`, from stdin."
+_STDIN_HELP = "Use - to read names, or the JSON of `prime tasks list`, from stdin."
 
 
-# --- shared -------------------------------------------------------------------
+# --- shared helpers (also used by tasksets.py) --------------------------------
 
 
-def _client() -> HubClient:
+def _client() -> TasksClient:
     config = Config()
-    return HubClient(
+    return TasksClient(
         api_key=config.api_key, base_url=config.base_url, user_agent=default_user_agent()
     )
 
@@ -174,52 +157,44 @@ class _Owner:
 def _errors() -> Iterator[None]:
     try:
         yield
-    except HubError as exc:
+    except TasksAPIError as exc:
         error_console.print(
             f"[red]Error:[/red] {escape(exc.message)} [dim]({exc.code})[/dim]", soft_wrap=True
         )
         if exc.status_code == 401:
             error_console.print("[dim]Run `prime login`, or set PRIME_API_KEY.[/dim]")
         raise typer.Exit(1) from None
-    except (PrimeHubError, APIError, OSError, ValueError) as exc:
+    except (PrimeTasksError, APIError, OSError, ValueError) as exc:
         error_console.print(f"[red]Error:[/red] {escape(str(exc))}", soft_wrap=True)
         raise typer.Exit(1) from None
 
 
-def _not_found(text: str, ref: Ref, owner: _Owner) -> TaskFolderError:
-    message = f"There is no task or taskset '{ref.owner}/{ref.name}' that you can read."
+def _not_found(kind: str, text: str, ref: Ref, owner: _Owner) -> TaskFolderError:
+    message = f"There is no {kind} '{ref.owner}/{ref.name}' that you can read."
     if "/" in text:
         # Only a hint: who you are may not be known, and isn't what went wrong.
-        with contextlib.suppress(PrimeHubError, APIError):
+        with contextlib.suppress(PrimeTasksError, APIError):
             if ref.owner != owner.slug:
                 message += (
-                    " The part before the first `/` is the owner: for a task of yours with "
+                    f" The part before the first `/` is the owner: for a {kind} of yours with "
                     f"that name, write {owner.slug}/{text}."
                 )
-    return TaskFolderError(message + " (For a package, use `prime env info`.)")
+    return TaskFolderError(message)
 
 
-def _either(
-    text: str,
-    ref: Ref,
-    owner: _Owner,
-    task: Callable[[], T],
-    taskset: Callable[[], T],
-) -> T:
-    """What a name means is found by asking: an owner's tasks and tasksets share one
-    set of names, and only a task's can hold `/`."""
-    try:
-        return task()
-    except NotFoundError as exc:
-        if exc.code != "task_not_found":
-            raise
-    if "/" not in ref.name:
-        try:
-            return taskset()
-        except NotFoundError as exc:
-            if exc.code != "taskset_not_found":
-                raise
-    raise _not_found(text, ref, owner)
+def _no_at(owner: _Owner, text: str, noun: str) -> Ref:
+    ref = owner.parse(text)
+    if "@" in text:
+        raise TaskFolderError(f"{text!r}: give the {noun}'s name without @")
+    return ref
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    return value.model_dump(mode="json") if hasattr(value, "model_dump") else value
 
 
 @contextlib.contextmanager
@@ -281,32 +256,41 @@ def _tasks(count: int) -> str:
 # --- commands -----------------------------------------------------------------
 
 
-def _task_folders(folder: Path, max_depth: int, kind: Optional[str]) -> Tuple[List[Path], bool]:
+def _task_folders(folder: Path, max_depth: int) -> Tuple[List[Path], bool]:
     """The tasks to upload, and whether `folder` is itself the task."""
     if not folder.is_dir():
         raise TaskFolderError(f"{folder} isn't a folder")
-    if kind not in (None, "task"):
-        raise TaskFolderError("--kind can be: task")
-    is_task = (folder / "task.toml").is_file()
-    if (folder / "pyproject.toml").is_file() and kind is None:
-        if is_task:
-            raise TaskFolderError(
-                f"{folder} holds both a task.toml and a pyproject.toml. Pass --kind task to "
-                "upload it as a task, or use `prime env push` to publish it as a package."
-            )
-        raise TaskFolderError(
-            f"{folder} holds a pyproject.toml, so it's a package: publish it with "
-            "`prime env push`. To upload the tasks under it, pass --kind task."
-        )
-    if is_task:
+    if (folder / "task.toml").is_file():
         return [folder], True
     found = discover(folder, max_depth)
     if not found:
+        if (folder / "pyproject.toml").is_file():
+            raise TaskFolderError(
+                f"No task.toml in {folder}. It holds a pyproject.toml, so if it's a package, "
+                "publish it with `prime env push` or `prime pipelines push`."
+            )
         raise TaskFolderError(
             f"No task.toml in {folder}, or up to {max_depth} levels under it. "
             "Use --max-depth to search deeper."
         )
     return found, False
+
+
+def _require_open_taskset(client: TasksClient, taskset: Ref) -> None:
+    """Find out before the uploads, not after, that they can't go in this taskset."""
+    try:
+        found = client.tasksets.get(taskset.owner, taskset.name)
+    except NotFoundError:
+        try:
+            client.tasks.archive_link(taskset)
+        except NotFoundError:
+            return
+        raise TaskFolderError(f"{taskset} is a task, so a taskset can't have that name.") from None
+    if found.archived_at is not None:
+        raise TaskFolderError(
+            f"The taskset {taskset} is archived. Bring it back with "
+            f"`prime tasksets restore {taskset}`."
+        )
 
 
 @app.command("push", epilog=PUSH_JSON_HELP)
@@ -327,9 +311,6 @@ def push(
     taskset: Optional[str] = typer.Option(
         None, "--taskset", help="Also add them to this taskset, creating it if needed"
     ),
-    kind: Optional[str] = typer.Option(
-        None, "--kind", help="Say what the folder is, when it could be a package too: task"
-    ),
     max_depth: int = typer.Option(3, "--max-depth", min=0, help="Levels to search for tasks"),
     jobs: int = typer.Option(_UPLOAD_JOBS, "--jobs", min=1, help="Uploads at once"),
     yes: bool = typer.Option(
@@ -348,13 +329,13 @@ def push(
     validate_output_format(output, console)
     labels = list(dict.fromkeys(labels or []))
     with _errors():
-        folders, single = _task_folders(folder, max_depth, kind)
+        folders, single = _task_folders(folder, max_depth)
         if name and not single:
             raise TaskFolderError("--name is for one task; this is a folder of them")
         into: Optional[Ref] = None
         default = _Owner(owner)
         if taskset:
-            into = _taskset(default, taskset)
+            into = _no_at(default, taskset, "taskset")
             check_taskset_name(into.name)
         under = default.slug
 
@@ -367,7 +348,7 @@ def push(
 
         with _client() as client:
             if into is not None:
-                _require_open(client, into)
+                _require_open_taskset(client, into)
             with _progress("Uploading tasks", output) as tell:
                 report = client.tasks.upload(
                     folders,
@@ -404,7 +385,7 @@ def push(
         if output != "json" and not report.failures:
             if len(report.items) == 1:
                 item = report.items[0]
-                what = "Uploaded" if item.status == "created" else "Already on the Hub:"
+                what = "Uploaded" if item.status == "created" else "Already uploaded:"
                 _say(f"{what} {item.owner}/{item.name}@{item.version}")
             else:
                 _say(
@@ -420,25 +401,8 @@ def push(
         _finish(report, output, extra)
 
 
-def _require_open(client: HubClient, taskset: Ref) -> None:
-    """Find out before the uploads, not after, that they can't go in this taskset."""
-    try:
-        found = client.tasksets.get(taskset.owner, taskset.name)
-    except NotFoundError:
-        try:
-            client.tasks.archive_link(taskset)
-        except NotFoundError:
-            return
-        raise TaskFolderError(f"{taskset} is a task, so a taskset can't have that name.") from None
-    if found.archived_at is not None:
-        raise TaskFolderError(
-            f"The taskset {taskset} is archived. Bring it back with `prime hub restore {taskset}`."
-        )
-
-
 @app.command("list", epilog=LIST_JSON_HELP)
 def list_(
-    kind: str = typer.Option(..., "--kind", help="What to list: task or taskset"),
     owner: Optional[str] = typer.Option(
         None, "--owner", help="A user's or team's (default: the selected team's, or yours)"
     ),
@@ -454,118 +418,67 @@ def list_(
     ),
     output: str = _OUTPUT,
 ) -> None:
-    """List tasks or tasksets. Every match is listed unless --limit is given.
+    """List tasks. Every match is listed unless --limit is given.
 
     To download a selection:
-    prime hub list --kind task --label swe --ids | prime hub pull - ./tasks
+    prime tasks list --label swe --ids | prime tasks pull - ./tasks
     """
     validate_output_format(output, console)
     with _errors():
-        if kind not in ("task", "taskset"):
-            raise TaskFolderError("--kind is task or taskset")
         if sort not in ("name", "newest"):
             raise TaskFolderError("--sort is name or newest")
         if ids and output == "json":
             raise TaskFolderError("Choose either --ids or --output json")
         if everyone and owner:
             raise TaskFolderError("Choose either --owner or --all")
-        if labels and kind != "task":
-            raise TaskFolderError("Only tasks have labels")
         under = None if everyone else _Owner(owner).slug
         order: Any = sort
-        items: List[Any]
         with _client() as client:
-            if kind == "task":
-                items = list(
-                    client.tasks.list(
-                        owner=under,
-                        labels=labels or [],
-                        sort=order,
-                        archived=archived,
-                        limit=limit,
-                    )
+            items = list(
+                client.tasks.list(
+                    owner=under,
+                    labels=labels or [],
+                    sort=order,
+                    archived=archived,
+                    limit=limit,
                 )
-            else:
-                items = list(
-                    client.tasksets.list(owner=under, sort=order, archived=archived, limit=limit)
-                )
+            )
     if ids:
         for item in items:
             typer.echo(f"{item.owner}/{item.name}")
     elif output == "json":
         output_data_as_json({"items": [item.model_dump(mode="json") for item in items]}, console)
-    elif kind == "task":
-        views.show_tasks(items)
     else:
-        views.show_tasksets(items)
+        views.show_tasks(items)
 
 
 @app.command("show", epilog=SHOW_JSON_HELP)
 def show(
-    name: str = typer.Argument(..., help=f"{_TASK_ARGUMENT}, with @VERSION or @RELEASE"),
-    all_members: bool = typer.Option(False, "--members", help="List every task of a taskset"),
+    name: str = typer.Argument(..., help=f"{_TASK_ARGUMENT}, with @VERSION"),
     output: str = _OUTPUT,
 ) -> None:
-    """Show a task and its versions, or a taskset, its tasks and its releases."""
+    """Show a task and its versions."""
     validate_output_format(output, console)
     with _errors(), _client() as client:
         owner = _Owner()
         ref = owner.parse(name)
-        result: dict
-
-        def task() -> dict:
+        try:
             found = client.tasks.get(ref.owner, ref.name, version=ref.version)
-            return {"kind": "task", "task": found}
-
-        def taskset() -> dict:
-            found = client.tasksets.get(ref.owner, ref.name)
-            if "@" in name:
-                sealed = client.tasksets.manifest(ref.owner, ref.name, ref.version or "latest")
-                return {
-                    "kind": "release",
-                    "release": sealed.release,
-                    "tasks": sealed.manifest.tasks,
-                }
-            return {
-                "kind": "taskset",
-                "taskset": found,
-                "members": client.tasksets.members(
-                    ref.owner,
-                    ref.name,
-                    limit=None if all_members or output == "json" else views.MEMBERS_SHOWN,
-                ),
-                "releases": client.tasksets.releases(
-                    ref.owner,
-                    ref.name,
-                    limit=None if output == "json" else views.RELEASES_SHOWN,
-                ),
-            }
-
-        result = _either(name, ref, owner, task, taskset)
+        except NotFoundError as exc:
+            if exc.code == "task_not_found":
+                raise _not_found("task", name, ref, owner) from None
+            raise
     if output == "json":
-        output_data_as_json(_plain(result), console)
-    elif result["kind"] == "task":
-        views.show_task(result["task"])
-    elif result["kind"] == "release":
-        views.show_release(result["release"], result["tasks"], all_members)
+        output_data_as_json({"task": found.model_dump(mode="json")}, console)
     else:
-        views.show_taskset(result["taskset"], result["members"], result["releases"])
-
-
-def _plain(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {key: _plain(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_plain(item) for item in value]
-    return value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+        views.show_task(found)
 
 
 @app.command("pull", epilog=PULL_JSON_HELP)
 def pull(
     name: str = typer.Argument(
         ...,
-        help=f"A task or taskset: {_TASK_ARGUMENT}, with @VERSION or @RELEASE if not the "
-        f"latest. {_STDIN_HELP}",
+        help=f"A task: {_TASK_ARGUMENT}, with @VERSION if not the latest. {_STDIN_HELP}",
     ),
     destination: Optional[Path] = typer.Argument(
         None, help="Folder to create (default: the name's last part)"
@@ -573,9 +486,8 @@ def pull(
     jobs: int = typer.Option(_DOWNLOAD_JOBS, "--jobs", min=1, help="Downloads at once"),
     output: str = _OUTPUT,
 ) -> None:
-    """Download a task, a taskset's release, or the tasks named on stdin.
+    """Download a task, or the tasks named on stdin.
 
-    A release is written as manifest.json, paths.json and a folder per task under tasks/.
     Every download is checked against its hashes before its folder appears. Run the
     command again to resume: what is already there is checked and kept, and a folder you
     edited is never written over.
@@ -593,23 +505,13 @@ def pull(
         else:
             ref = owner.parse(name)
             target = destination or Path(ref.name.rpartition("/")[2])
-
-            def task() -> TransferReport:
+            try:
                 item = client.tasks.download(ref, target)
-                return TransferReport([item], destination=item.folder)
-
-            def taskset() -> TransferReport:
-                with _progress("Downloading tasks", output) as tell:
-                    return client.tasksets.download(
-                        ref.owner,
-                        ref.name,
-                        target,
-                        release=ref.version or "latest",
-                        jobs=jobs,
-                        progress=tell,
-                    )
-
-            report = _either(name, ref, owner, task, taskset)
+            except NotFoundError as exc:
+                if exc.code == "task_not_found":
+                    raise _not_found("task", name, ref, owner) from None
+                raise
+            report = TransferReport([item], destination=item.folder)
         if output != "json" and not report.failures:
             kept = report.count("skipped")
             _say(
@@ -619,115 +521,10 @@ def pull(
         _finish(report, output)
 
 
-@taskset_app.command("add", epilog=MEMBERS_JSON_HELP)
-def add(
-    taskset: str = typer.Argument(..., help=f"Taskset: {_TASK_ARGUMENT}"),
-    tasks: List[str] = typer.Argument(..., help=f"Tasks: {_TASK_ARGUMENT}. {_STDIN_HELP}"),
-    output: str = _OUTPUT,
-) -> None:
-    """Add tasks to a taskset, creating it if needed.
-
-    The list holds tasks. A release is what pins their versions.
-    """
-    validate_output_format(output, console)
-    with _errors(), _client() as client:
-        owner = _Owner()
-        ref = _taskset(owner, taskset)
-        check_taskset_name(ref.name)
-        members = owner.parse_all(tasks, _NO_MEMBER_VERSIONS)
-        if not members:
-            raise TaskFolderError("There are no tasks to add")
-        # All of them before anything changes: a taskset can't be deleted, and a long list
-        # is added in several requests.
-        for link in client.tasks.archive_links(members):
-            if isinstance(link, PrimeHubError):
-                raise link from None
-        client.tasksets.get_or_create(ref.owner, ref.name)
-        result = client.tasksets.add(ref.owner, ref.name, members)
-    if output == "json":
-        output_data_as_json(result.model_dump(mode="json"), console)
-        return
-    _say(
-        f"Added {_tasks(result.added)} to {ref.owner}/{ref.name}, now {_tasks(result.member_count)}"
-    )
-
-
-@taskset_app.command("remove", epilog=MEMBERS_JSON_HELP)
-def remove(
-    taskset: str = typer.Argument(..., help=f"Taskset: {_TASK_ARGUMENT}"),
-    tasks: Optional[List[str]] = typer.Argument(
-        None, help=f"Tasks: {_TASK_ARGUMENT}. {_STDIN_HELP}"
-    ),
-    positions: Optional[List[int]] = typer.Option(
-        None, "--position", min=1, help="Take out by position: for a task you can't read"
-    ),
-    output: str = _OUTPUT,
-) -> None:
-    """Take tasks out of a taskset. Releases already made don't change."""
-    validate_output_format(output, console)
-    with _errors(), _client() as client:
-        owner = _Owner()
-        ref = _taskset(owner, taskset)
-        members = owner.parse_all(tasks or [], _NO_MEMBER_VERSIONS)
-        if not members and not positions:
-            raise TaskFolderError("There are no tasks to remove")
-        result = client.tasksets.remove(ref.owner, ref.name, members, positions=positions or [])
-    if output == "json":
-        output_data_as_json(result.model_dump(mode="json"), console)
-        return
-    _say(
-        f"Removed {_tasks(result.removed)} from {ref.owner}/{ref.name}, "
-        f"now {_tasks(result.member_count)}"
-    )
-
-
-_NO_MEMBER_VERSIONS = (
-    "A taskset's list holds tasks, not versions: leave out the @. "
-    "`prime hub taskset release` pins the latest version of each."
-)
-
-
-def _taskset(owner: _Owner, text: str) -> Ref:
-    ref = owner.parse(text)
-    if "@" in text:
-        raise TaskFolderError(f"{text!r}: give the taskset's name without @")
-    return ref
-
-
-@taskset_app.command("release", epilog=RELEASE_JSON_HELP)
-def release(
-    taskset: str = typer.Argument(..., help=f"Taskset: {_TASK_ARGUMENT}"),
-    description: Optional[str] = typer.Option(None, "--description", help="What this release is"),
-    output: str = _OUTPUT,
-) -> None:
-    """Seal a release of a taskset: the latest version of each of its tasks.
-
-    A release never changes. If nothing changed since the latest one, that one is the
-    answer.
-    """
-    validate_output_format(output, console)
-    with _errors(), _client() as client:
-        ref = _taskset(_Owner(), taskset)
-        outcome = client.tasksets.release(ref.owner, ref.name, description=description)
-    if output == "json":
-        output_data_as_json(outcome.model_dump(mode="json"), console)
-        return
-    made = outcome.release
-    label = f"{made.owner}/{made.name}@{made.release}"
-    if outcome.status == "unchanged":
-        console.print(
-            f"Nothing changed since {escape(label)} ({_tasks(made.member_count)}).",
-            soft_wrap=True,
-            highlight=False,
-        )
-    else:
-        _say(f"Released {label} with {_tasks(made.member_count)}")
-
-
 @app.command("edit", epilog=EDIT_JSON_HELP)
 def edit(
     names: List[str] = typer.Argument(
-        ..., help=f"A task or taskset: {_TASK_ARGUMENT}. Several for labels. {_STDIN_HELP}"
+        ..., help=f"Tasks: {_TASK_ARGUMENT}. Several for labels. {_STDIN_HELP}"
     ),
     new_name: Optional[str] = typer.Option(None, "--name", help="Rename a task"),
     description: Optional[str] = typer.Option(
@@ -742,9 +539,9 @@ def edit(
     dry_run: bool = typer.Option(False, "--dry-run", help="Show which labels would change"),
     output: str = _OUTPUT,
 ) -> None:
-    """Rename or describe a task or taskset, or change labels on many tasks at once.
+    """Rename or describe a task, or change labels on many tasks at once.
 
-    prime hub list --kind task --ids | prime hub edit - --label swe
+    prime tasks list --ids | prime tasks edit - --label swe
     """
     validate_output_format(output, console)
     with _errors(), _client() as client:
@@ -755,7 +552,7 @@ def edit(
         if not labelling and not describing:
             raise TaskFolderError("Say what to change: --name, --description or --label")
         if describing and (len(refs) != 1 or names == ["-"]):
-            raise TaskFolderError("--name and --description change one task or taskset")
+            raise TaskFolderError("--name and --description change one task")
         if dry_run and (describing or not labelling):
             raise TaskFolderError("--dry-run is for --label and --remove-label")
         result: dict = {}
@@ -767,21 +564,14 @@ def edit(
             changes: dict = {}
             if description is not None:
                 changes["description"] = description or None
-
-            def task() -> dict:
+            try:
                 edited = client.tasks.update(ref.owner, ref.name, new_name=new_name, **changes)
-                return {"task": edited.model_dump(mode="json")}
-
-            def taskset() -> dict:
-                if new_name is not None:
-                    client.tasksets.get(ref.owner, ref.name)
-                    raise TaskFolderError("A taskset can't be renamed")
-                edited = client.tasksets.update(ref.owner, ref.name, **changes)
-                return {"taskset": edited.model_dump(mode="json")}
-
-            result.update(_either(names[0], ref, owner, task, taskset))
-            if "task" in result:
-                refs = [Ref(ref.owner, result["task"]["name"])]
+            except NotFoundError as exc:
+                if exc.code == "task_not_found":
+                    raise _not_found("task", names[0], ref, owner) from None
+                raise
+            result["task"] = edited.model_dump(mode="json")
+            refs = [Ref(ref.owner, edited.name)]
         if labelling:
             result["labels"] = _edit_labels(
                 client, refs, labels or [], remove_labels or [], dry_run
@@ -797,17 +587,17 @@ def edit(
             for change in changed["changes"][:50]:
                 before, after = ", ".join(change["before"]), ", ".join(change["after"])
                 console.print(escape(f"  {change['name']}: {before or '-'} -> {after or '-'}"))
-    edited = result.get("task") or result.get("taskset")
-    if edited is not None:
-        _say(f"Edited {edited['owner']}/{edited['name']}")
+    edited_task = result.get("task")
+    if edited_task is not None:
+        _say(f"Edited {edited_task['owner']}/{edited_task['name']}")
 
 
 def _edit_labels(
-    client: HubClient, refs: List[Ref], add: List[str], remove: List[str], dry_run: bool
+    client: TasksClient, refs: List[Ref], add: List[str], remove: List[str], dry_run: bool
 ) -> dict:
     several = len({ref.owner for ref in refs}) > 1 or len(refs) > MAX_PER_EDIT
     if several and not dry_run:
-        # The Hub changes one request's tasks together or not at all. This takes more
+        # The API changes one request's tasks together or not at all. This takes more
         # than one, so find out first what any of them would refuse.
         _edit_labels(client, refs, add, remove, True)
     changes: List[dict] = []
@@ -832,46 +622,41 @@ def _set_archived(names: List[str], archived: bool, output: str) -> None:
     done: List[dict] = []
     with _errors(), _client() as client:
         owner = _Owner()
-        refs = [(text, _taskset(owner, text)) for text in dict.fromkeys(names)]
+        refs = [(text, _no_at(owner, text, "task")) for text in dict.fromkeys(names)]
+        change = client.tasks.archive if archived else client.tasks.restore
         for text, ref in refs:
-            found: dict = _either(
-                text,
-                ref,
-                owner,
-                lambda ref=ref: _archive_one("task", client.tasks, ref, archived),
-                lambda ref=ref: _archive_one("taskset", client.tasksets, ref, archived),
-            )
-            done.append(found)
+            try:
+                found = change(ref.owner, ref.name)
+            except NotFoundError as exc:
+                if exc.code == "task_not_found":
+                    raise _not_found("task", text, ref, owner) from None
+                raise
+            entry = {"owner": found.owner, "name": found.name, "archived": archived}
+            done.append(entry)
             if output != "json":
                 verb = "Archived" if archived else "Restored"
-                _say(f"{verb} the {found['kind']} {found['owner']}/{found['name']}")
+                _say(f"{verb} the task {found.owner}/{found.name}")
     if output == "json":
         output_data_as_json({"items": done}, console)
 
 
-def _archive_one(kind: str, resource: Any, ref: Ref, archived: bool) -> dict:
-    change = resource.archive if archived else resource.restore
-    found = change(ref.owner, ref.name)
-    return {"kind": kind, "owner": found.owner, "name": found.name, "archived": archived}
-
-
 @app.command("archive", epilog=STATE_JSON_HELP)
 def archive(
-    names: List[str] = typer.Argument(..., help=f"Tasks or tasksets: {_TASK_ARGUMENT}"),
+    names: List[str] = typer.Argument(..., help=f"Tasks: {_TASK_ARGUMENT}"),
     output: str = _OUTPUT,
 ) -> None:
-    """Hide a task or taskset from lists. Nothing is deleted.
+    """Hide tasks from lists. Nothing is deleted.
 
-    An archived task takes no new versions and an archived taskset no new releases.
-    What was released before can still be downloaded.
+    An archived task takes no new versions. Versions already released in a taskset
+    can still be downloaded.
     """
     _set_archived(names, True, output)
 
 
 @app.command("restore", epilog=STATE_JSON_HELP)
 def restore(
-    names: List[str] = typer.Argument(..., help=f"Tasks or tasksets: {_TASK_ARGUMENT}"),
+    names: List[str] = typer.Argument(..., help=f"Tasks: {_TASK_ARGUMENT}"),
     output: str = _OUTPUT,
 ) -> None:
-    """Bring back an archived task or taskset."""
+    """Bring back archived tasks."""
     _set_archived(names, False, output)

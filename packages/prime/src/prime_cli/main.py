@@ -14,7 +14,6 @@ from .commands.factory import app as factory_app
 from .commands.feedback import app as feedback_app
 from .commands.fork import FORK_JSON_HELP
 from .commands.fork import fork as fork_command
-from .commands.hub import app as hub_app
 from .commands.images import app as images_app
 from .commands.inference import app as inference_app
 from .commands.lab import app as lab_app
@@ -25,6 +24,8 @@ from .commands.rl import app as train_app
 from .commands.sandbox import app as sandbox_app
 from .commands.secrets import app as secret_app
 from .commands.switch import app as switch_app
+from .commands.tasks import app as tasks_app
+from .commands.tasksets import app as tasksets_app
 from .commands.teams import app as teams_app
 from .commands.traces import app as traces_app
 from .commands.tunnel import app as tunnel_app
@@ -43,9 +44,12 @@ app = PlainTyper(
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 
+# Data Factory commands
+app.add_typer(tasks_app, name="tasks", rich_help_panel="Data Factory")
+app.add_typer(tasksets_app, name="tasksets", rich_help_panel="Data Factory")
+
 # Model Factory commands
 app.add_typer(lab_app, name="lab", hidden=True, deprecated=True)
-app.add_typer(hub_app, name="hub", rich_help_panel="Model Factory")
 app.add_typer(env_app, name="env", rich_help_panel="Model Factory")
 app.command("fork", rich_help_panel="Model Factory", epilog=FORK_JSON_HELP)(fork_command)
 app.add_typer(evals_app, name="eval", rich_help_panel="Model Factory")

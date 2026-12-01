@@ -357,7 +357,7 @@ def remote_script(config: RemoteConfig) -> str:
                     "-e",
                     str(SOURCE_ROOT / "packages" / "prime-evals"),
                     "-e",
-                    str(SOURCE_ROOT / "packages" / "prime-hub"),
+                    str(SOURCE_ROOT / "packages" / "prime-tasks"),
                     "-e",
                     str(SOURCE_ROOT / "packages" / "prime-sandboxes"),
                     "-e",

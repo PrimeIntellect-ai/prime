@@ -167,40 +167,43 @@ Environments provide pre-configured setups for machine learning, data science, a
 
 ### Tasks and Tasksets
 
-Store Harbor-format tasks on the Hub, each with its own versions, and group them into
+Store Harbor-format tasks on the platform, each with its own versions, and group them into
 tasksets with sealed releases. They are private to you or your team.
 
 ```bash
 # Upload a task: a folder with a task.toml
-prime hub push ./hello
+prime tasks push ./hello
 
 # Upload every task under a folder, into a taskset
-prime hub push ./tasks --taskset my-set --label swe
+prime tasks push ./tasks --taskset my-set --label swe
 
 # Find and look at them. NAME is yours; OWNER/NAME is anyone's you can read
-prime hub list --kind task
-prime hub list --kind taskset
-prime hub show my-set
+prime tasks list
+prime tasksets list
+prime tasksets show my-set
 
 # Pin the latest version of every task, and download exactly that anywhere
-prime hub taskset release my-set
-prime hub pull my-set@1 ./my-set
+prime tasksets release my-set
+prime tasksets pull my-set@1 ./my-set
 
 # Download one task, or a selection
-prime hub pull my-team/hello ./hello-copy
-prime hub list --kind task --label swe --ids | prime hub pull - ./selection
+prime tasks pull my-team/hello ./hello-copy
+prime tasks list --label swe --ids | prime tasks pull - ./selection
 
 # Change which tasks a taskset has
-prime hub taskset add my-set my-team/hello
-prime hub taskset remove my-set my-team/hello
+prime tasksets add my-set my-team/hello
+prime tasksets remove my-set my-team/hello
 
 # Change a name, a description or labels
-prime hub edit my-team/hello --name greetings/hello --description "Says hello"
-prime hub list --kind task --ids | prime hub edit - --label reviewed
+prime tasks edit my-team/hello --name greetings/hello --description "Says hello"
+prime tasks list --ids | prime tasks edit - --label reviewed
+prime tasksets edit my-set --description "SWE benchmark tasks"
 
 # Hide, and bring back
-prime hub archive my-set
-prime hub restore my-set
+prime tasks archive my-team/hello
+prime tasks restore my-team/hello
+prime tasksets archive my-set
+prime tasksets restore my-set
 ```
 
 ### GPU Pod Management

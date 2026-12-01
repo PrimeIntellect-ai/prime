@@ -18,7 +18,7 @@ def _pythonpath(repo: Path) -> str:
     paths = [
         repo / "packages" / "prime" / "src",
         repo / "packages" / "prime-evals" / "src",
-        repo / "packages" / "prime-hub" / "src",
+        repo / "packages" / "prime-tasks" / "src",
         repo / "packages" / "prime-sandboxes" / "src",
         repo / "packages" / "prime-traces" / "src",
         repo / "packages" / "prime-tunnel" / "src",

@@ -375,11 +375,15 @@ def push(
                 )
             extra: dict = {}
             members: Optional[MembersResult] = None
+            # A task that was already there keeps its labels on upload.
+            known = [
+                item.name
+                for item in report.items
+                if item.status == "exists" or (item.status == "created" and item.version != 1)
+            ]
+            if labels and known:
+                client.tasks.label(under, known, add=labels)
             if not report.failures:
-                # A task that was already there keeps its labels on upload.
-                known = [i.name for i in report.items if i.status == "exists" or i.version != 1]
-                if labels and known:
-                    client.tasks.label(under, known, add=labels)
                 if into is not None:
                     client.tasksets.get_or_create(into.owner, into.name)
                     members = client.tasksets.add(
@@ -757,12 +761,11 @@ def edit(
         if any("@" in name for name in names):
             raise TaskFolderError("Versions never change: leave out the @")
         result: dict = {}
-        if labelling:
-            result["labels"] = _edit_labels(
-                client, refs, labels or [], remove_labels or [], dry_run
-            )
         if describing:
             ref = refs[0]
+            if labelling:
+                # A refusal of the labels comes before the other change.
+                _edit_labels(client, refs, labels or [], remove_labels or [], True)
             changes: dict = {}
             if description is not None:
                 changes["description"] = description or None
@@ -779,6 +782,12 @@ def edit(
                 return {"taskset": edited.model_dump(mode="json")}
 
             result.update(_either(names[0], ref, owner, task, taskset))
+            if "task" in result:
+                refs = [Ref(ref.owner, result["task"]["name"])]
+        if labelling:
+            result["labels"] = _edit_labels(
+                client, refs, labels or [], remove_labels or [], dry_run
+            )
     if output == "json":
         output_data_as_json(result, console)
         return

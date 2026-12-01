@@ -372,6 +372,28 @@ def test_labels_on_many(hub):
     assert [task["labels"] for task in hub.tasks.values()] == [["y"], ["y"], ["x"]]
 
 
+def test_a_failed_task_does_not_cost_the_others_their_labels(hub):
+    make("all", 3)
+    run("push", "all")
+    Path("all/t01/instruction.md").unlink()
+    run("push", "all", "--label", "x", ok=False)
+    assert [task["labels"] for task in hub.tasks.values()] == [["x"], [], ["x"]]
+
+
+def test_rename_and_label_in_one_edit(hub):
+    make("hello")
+    run("push", "hello")
+    run("edit", "hello", "--name", "renamed", "--label", "x")
+    assert hub.tasks["research/renamed"]["labels"] == ["x"]
+    hub.intercept = lambda request: (
+        fake_hub.error(409, "name_taken")
+        if request.method == "PATCH" and request.url.path.endswith("/renamed")
+        else None
+    )
+    run("edit", "renamed", "--name", "taken", "--label", "y", ok=False)
+    assert hub.tasks["research/renamed"]["labels"] == ["x"]
+
+
 def test_archive_and_restore(hub):
     make("all", 2)
     run("push", "all", "--taskset", "my-set")

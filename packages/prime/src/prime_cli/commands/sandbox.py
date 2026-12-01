@@ -15,6 +15,7 @@ from prime_sandboxes import (
     APIClient,
     APIError,
     BulkDeleteSandboxResponse,
+    CheckpointStorage,
     CommandTimeoutError,
     Config,
     CreateSandboxRequest,
@@ -940,15 +941,33 @@ def checkpoint_list(
         raise typer.Exit(1)
     client = SandboxClient(APIClient())
     truncated = False
+    storage: Optional[CheckpointStorage] = None
+    states = [s.upper() for s in state] if state else None
+    team = team_id or client.client.config.team_id
+    created_before = _older_than(older_than)
+    # Storage totals count only retained (DURABLE) checkpoints, so skip them for
+    # a single checkpoint or a state filter that excludes DURABLE.
+    if checkpoint_id is None and (not states or "DURABLE" in states):
+        try:
+            storage = client.get_checkpoint_storage(
+                team_id=team,
+                sandbox_id=sandbox_id,
+                states=states,
+                created_before=created_before,
+                user_id=user_id,
+                labels=label,
+            )
+        except APIError:
+            storage = None  # the totals are a convenience; never fail the listing
     try:
         if sandbox_id and not filtered:
             results = client.list_checkpoints(sandbox_id, checkpoint_id)
         else:
             results = client.list_all_checkpoints(
-                team_id=team_id or client.client.config.team_id,
+                team_id=team,
                 sandbox_id=sandbox_id,
-                states=[s.upper() for s in state] if state else None,
-                created_before=_older_than(older_than),
+                states=states,
+                created_before=created_before,
                 user_id=user_id,
                 labels=label,
                 # One extra tells whether more exist past the limit.
@@ -960,8 +979,13 @@ def checkpoint_list(
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     if output == "json":
-        output_data_as_json({"checkpoints": [c.model_dump(mode="json") for c in results]}, console)
+        data: dict = {"checkpoints": [c.model_dump(mode="json") for c in results]}
+        if storage is not None:
+            data["storage"] = storage.model_dump(mode="json")
+        output_data_as_json(data, console)
         return
+    if storage is not None:
+        _print_checkpoint_storage(storage, matched=filtered or bool(sandbox_id))
     if not results:
         console.print("No checkpoints found.")
         return
@@ -1008,6 +1032,25 @@ def checkpoint_list(
             f"[yellow]Showing the oldest {limit}; narrow with --state/--older-than/--label, "
             "or use --limit N / --all.[/yellow]"
         )
+
+
+def _print_checkpoint_storage(storage: CheckpointStorage, matched: bool) -> None:
+    """Retained checkpoints the listing matches across all pages, and the limit."""
+    if storage.used_bytes is None:
+        return
+    line = f"{'Matched' if matched else 'Checkpoint storage'}: "
+    line += f"{_gib(storage.used_bytes)} used"
+    if storage.checkpoint_count is not None:
+        line += f" by {storage.checkpoint_count:,} retained checkpoints"
+    if storage.limit_gb is not None:
+        line += f" (account limit {storage.limit_gb} GiB)"
+    if storage.computed_at is not None:
+        line += f", as of {human_age(storage.computed_at)} ago"
+    console.print(line)
+
+
+def _gib(size_bytes: int) -> str:
+    return f"{size_bytes / 1024**3:.1f} GiB" if size_bytes >= 1024**3 else _mib(size_bytes)
 
 
 def _mib(size_bytes: Optional[int]) -> str:

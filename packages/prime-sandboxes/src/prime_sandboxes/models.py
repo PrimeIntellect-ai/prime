@@ -587,6 +587,21 @@ class SandboxCheckpoint(BaseModel):
         return self.stored_bytes + (self.snapshot_bytes or 0)
 
 
+class CheckpointStorage(BaseModel):
+    """Retained (DURABLE) checkpoints a list matches across all pages (the
+    whole account when unfiltered), against the account's storage limit.
+
+    Unfiltered values come from a snapshot refreshed every few minutes, as of
+    computed_at; filtered ones are live (computed_at None). used_bytes and
+    checkpoint_count are None when unavailable: no snapshot yet, a timed-out
+    filtered total, or a server without storage totals."""
+
+    used_bytes: Optional[int] = None
+    checkpoint_count: Optional[int] = None
+    limit_gb: Optional[int] = None
+    computed_at: Optional[datetime] = None
+
+
 class CheckpointLookupError(BaseModel):
     """A missing or inaccessible checkpoint in a batch lookup."""
 

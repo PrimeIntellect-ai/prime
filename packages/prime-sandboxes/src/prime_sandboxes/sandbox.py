@@ -86,6 +86,7 @@ from .models import (
     BatchSandboxStatusResponse,
     BulkDeleteSandboxRequest,
     BulkDeleteSandboxResponse,
+    CheckpointStorage,
     CommandResponse,
     CreateSandboxRequest,
     DeleteSandboxCheckpointsResponse,
@@ -3151,6 +3152,26 @@ class SandboxClient:
             )
         return checkpoint
 
+    def get_checkpoint_storage(
+        self,
+        team_id: Optional[str] = None,
+        sandbox_id: Optional[str] = None,
+        states: Optional[List[str]] = None,
+        created_before: Optional[datetime] = None,
+        user_id: Optional[str] = None,
+        labels: Optional[List[str]] = None,
+    ) -> CheckpointStorage:
+        """Storage and count of the retained checkpoints matching these filters
+        (as in list_all_checkpoints; none = your whole account or team_id),
+        and the account's checkpoint storage limit."""
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        params = _owner_checkpoint_params(
+            team_id, sandbox_id, states, created_before, user_id, labels
+        )
+        params.update(limit=1, totals="true")
+        response = self.client.request("GET", "/sandbox/checkpoints", params=params)
+        return CheckpointStorage.model_validate(response.get("storage") or {})
+
     def list_all_checkpoints(
         self,
         team_id: Optional[str] = None,
@@ -5393,6 +5414,26 @@ class AsyncSandboxClient:
                 f"'prime sandbox resume {sandbox_id}' (or resume())",
             )
         return checkpoint
+
+    async def get_checkpoint_storage(
+        self,
+        team_id: Optional[str] = None,
+        sandbox_id: Optional[str] = None,
+        states: Optional[List[str]] = None,
+        created_before: Optional[datetime] = None,
+        user_id: Optional[str] = None,
+        labels: Optional[List[str]] = None,
+    ) -> CheckpointStorage:
+        """Storage and count of the retained checkpoints matching these filters
+        (as in list_all_checkpoints; none = your whole account or team_id),
+        and the account's checkpoint storage limit."""
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        params = _owner_checkpoint_params(
+            team_id, sandbox_id, states, created_before, user_id, labels
+        )
+        params.update(limit=1, totals="true")
+        response = await self.client.request("GET", "/sandbox/checkpoints", params=params)
+        return CheckpointStorage.model_validate(response.get("storage") or {})
 
     async def list_all_checkpoints(
         self,

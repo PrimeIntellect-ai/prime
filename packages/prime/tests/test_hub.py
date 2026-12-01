@@ -372,6 +372,20 @@ def test_labels_on_many(hub):
     assert [task["labels"] for task in hub.tasks.values()] == [["y"], ["y"], ["x"]]
 
 
+def test_versions_on_stdin_are_refused_where_they_mean_nothing(hub):
+    make("all", 2)
+    run("push", "all", "--taskset", "my-set")
+    listed = run("list", "--kind", "task", "--output", "json").stdout
+    for text in ("t00@1", "research/t00@latest"):
+        for command in (["edit", "-", "--label", "x"], ["taskset", "remove", "my-set", "-"]):
+            assert "leave out the @" in run(*command, input=text, ok=False).output
+        run("taskset", "add", "new-set", "-", input=text, ok=False)
+    assert list(hub.tasksets) == ["research/my-set"]
+    assert len(hub.tasksets["research/my-set"]["members"]) == 2
+    run("edit", "-", "--label", "x", input=listed)
+    assert all(task["labels"] == ["x"] for task in hub.tasks.values())
+
+
 def test_a_failed_task_does_not_cost_the_others_their_labels(hub):
     make("all", 3)
     run("push", "all")

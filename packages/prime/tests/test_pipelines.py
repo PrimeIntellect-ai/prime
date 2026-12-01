@@ -362,9 +362,6 @@ def test_the_group_is_these_commands(api: Dict[str, Any]) -> None:
         "get",
         "reply",
         "launch",
-        "up",
-        "down",
-        "pull",
         "outputs",
         "stop",
         "delete",
@@ -1341,12 +1338,15 @@ def test_launch_says_why_the_platform_refused(monkeypatch: pytest.MonkeyPatch) -
         raise APIError("This run is running: it can be launched again once it has ended")
 
     monkeypatch.setattr("prime_cli.client.APIClient.post", refuse)
+    monkeypatch.setattr(
+        "prime_cli.client.APIClient.get", lambda self, endpoint, params=None, timeout=None: RUN
+    )
     result = runner.invoke(app, ["pipelines", "launch", "run1"], env=TEST_ENV)
     assert result.exit_code == 1
     assert "it can be launched again once it has ended" in " ".join(result.output.split())
 
 
-# -- a run's machine: up, down, and what it had ---------------------------------
+# -- a run that has ended is launched again on a machine of its own -------------
 
 ENDED = {
     **RUN,
@@ -1359,26 +1359,28 @@ COMING_UP = {**ENDED, "status": "RUNNING", "restoring": True}
 
 @pytest.fixture
 def machine(monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
-    """The platform, for the commands that act on a run's machine: `run` is the run a read
-    gives, `answer` what a post gives, and `refuse` an error a post raises instead."""
-    calls: Dict[str, Any] = {"posts": [], "gets": [], "run": ENDED, "answer": COMING_UP}
+    """The platform, for the commands that act on a run's machine. `reads` is what each read of
+    the run gives, in turn, the last one from then on; `refuse` is an error a post raises."""
+    calls: Dict[str, Any] = {"posts": [], "gets": [], "reads": [ENDED], "slept": []}
 
     def post(
         self: Any, endpoint: str, json: Optional[Dict[str, Any]] = None, timeout: Any = None
     ) -> Dict[str, Any]:
         calls["posts"].append((endpoint, json))
         if (refusal := calls.get("refuse")) is not None:
-            raise refusal(len(calls["posts"])) if callable(refusal) else refusal
-        return calls["answer"]
+            raise refusal
+        return {"seq": 7} if endpoint.endswith("/control") else COMING_UP
 
     def get(self: Any, endpoint: str, params: Any = None, timeout: Any = None) -> Dict[str, Any]:
         calls["gets"].append(endpoint)
-        return (
-            calls.get("snapshot", calls["run"]) if endpoint.endswith("/snapshot") else calls["run"]
-        )
+        if endpoint.endswith("/snapshot"):
+            return calls["snapshot"]
+        reads = calls["reads"]
+        return reads.pop(0) if len(reads) > 1 else reads[0]
 
     monkeypatch.setattr("prime_cli.client.APIClient.post", post)
     monkeypatch.setattr("prime_cli.client.APIClient.get", get)
+    monkeypatch.setattr("prime_cli.commands.pipelines.time.sleep", calls["slept"].append)
     return calls
 
 
@@ -1386,70 +1388,106 @@ def _flat(result: Any) -> str:
     return " ".join(strip_ansi(result.output).split())
 
 
-def test_up_gives_the_runs_secrets_again_from_the_environment_by_name(
+def test_launch_brings_a_machine_up_on_an_ended_run_waits_for_it_then_starts_it(
     machine: Dict[str, Any],
 ) -> None:
+    # Ended; then coming up, twice; then idle on its new machine.
+    machine["reads"] = [ENDED, COMING_UP, COMING_UP, {**COMING_UP, "restoring": False}]
     env = {**TEST_ENV, "HF_TOKEN": "hf", "GITHUB_TOKEN": "gh", "OTHER": "x", "COLUMNS": "2000"}
-    result = runner.invoke(app, ["pipelines", "up", "run1"], env=env)
+    result = runner.invoke(app, ["pipelines", "launch", "run1"], env=env)
     assert result.exit_code == 0, result.output
-    assert machine["gets"] == ["/pipelines/runs/run1"]
+    # The run's secrets again, from the environment by name, and nothing else of it.
     assert machine["posts"] == [
-        ("/pipelines/runs/run1/up", {"secrets": {"HF_TOKEN": "hf", "GITHUB_TOKEN": "gh"}})
+        ("/pipelines/runs/run1/up", {"secrets": {"HF_TOKEN": "hf", "GITHUB_TOKEN": "gh"}}),
+        ("/pipelines/runs/run1/control", {"control": {"type": "launch"}}),
     ]
+    assert machine["slept"] == [5.0, 5.0]
     text = _flat(result)
-    assert "Run run1: RUNNING (coming up)" in text
-    assert "Coming up: a machine is fetching the run's saved files" in text
-    assert "Launch it then: prime pipelines launch run1" in text
+    assert "Run run1 had ended: a machine is coming up on it." in text
+    assert "Waiting for its machine to have the run's saved files" in text
+    assert "Sent (control 7). The run starts again in a few seconds" in text
     # Never a value.
-    assert "hf" not in text.replace("fetching", "") and "gh" not in text
+    assert "hf" not in text.replace("which", "") and "gh" not in text
 
 
-def test_up_names_the_secrets_that_are_missing_and_sends_nothing(
+def test_launch_names_the_secrets_that_are_missing_and_sends_nothing(
     machine: Dict[str, Any],
 ) -> None:
-    result = runner.invoke(app, ["pipelines", "up", "run1"], env={**TEST_ENV, "HF_TOKEN": "hf"})
+    result = runner.invoke(app, ["pipelines", "launch", "run1"], env={**TEST_ENV, "HF_TOKEN": "hf"})
     assert result.exit_code == 1
     assert "set GITHUB_TOKEN in your environment" in _flat(result)
     assert machine["posts"] == []
 
 
-def test_up_of_a_run_with_no_secrets_sends_none_and_says_why_it_was_refused(
+def test_launch_with_hold_brings_the_machine_up_and_starts_nothing(
     machine: Dict[str, Any],
 ) -> None:
+    machine["reads"] = [{**ENDED, "secret_names": []}]
+    result = runner.invoke(
+        app, ["pipelines", "launch", "run1", "--hold"], env={**TEST_ENV, "COLUMNS": "2000"}
+    )
+    assert result.exit_code == 0, result.output
+    assert machine["posts"] == [("/pipelines/runs/run1/up", {"secrets": {}})]
+    assert machine["slept"] == []
+    text = _flat(result)
+    assert "It waits there with nothing running" in text
+    assert "Start it with: prime pipelines launch run1" in text
+
+
+def test_launch_with_hold_leaves_a_run_that_has_a_machine_alone(machine: Dict[str, Any]) -> None:
+    for run in (IDLE, COMING_UP, RUN):
+        machine["reads"] = [run]
+        result = runner.invoke(app, ["pipelines", "launch", "run1", "--hold"], env=TEST_ENV)
+        assert result.exit_code == 0, result.output
+        assert "has a machine already" in _flat(result)
+    assert machine["posts"] == []
+
+
+def test_launch_of_a_run_that_is_coming_up_waits_and_brings_no_second_machine(
+    machine: Dict[str, Any],
+) -> None:
+    machine["reads"] = [COMING_UP, COMING_UP, {**COMING_UP, "restoring": False}]
+    result = runner.invoke(app, ["pipelines", "launch", "run1"], env=TEST_ENV)
+    assert result.exit_code == 0, result.output
+    assert machine["posts"] == [("/pipelines/runs/run1/control", {"control": {"type": "launch"}})]
+
+
+def test_launch_says_why_no_machine_was_brought_up(machine: Dict[str, Any]) -> None:
     from prime_cli.client import APIError
 
-    machine["run"] = {**ENDED, "secret_names": []}
-    machine["refuse"] = APIError("HTTP 409: This run hasn't ended: its machine is still up")
-    result = runner.invoke(app, ["pipelines", "up", "run1"], env=TEST_ENV)
+    machine["reads"] = [{**ENDED, "secret_names": []}]
+    machine["refuse"] = APIError("HTTP 409: This run has no saved folder to bring a machine up on")
+    result = runner.invoke(app, ["pipelines", "launch", "run1"], env=TEST_ENV)
     assert result.exit_code == 1
     assert machine["posts"] == [("/pipelines/runs/run1/up", {"secrets": {}})]
-    assert "its machine is still up" in _flat(result)
+    assert "no saved folder" in _flat(result)
 
 
-def test_up_prints_the_run_as_json(machine: Dict[str, Any]) -> None:
-    machine["run"] = {**ENDED, "secret_names": []}
-    result = runner.invoke(app, ["pipelines", "up", "run1", "-o", "json"], env=TEST_ENV)
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["restoring"] is True
+def test_launch_says_when_the_machine_never_came_up(machine: Dict[str, Any]) -> None:
+    failed = {**ENDED, "secret_names": [], "status": "FAILED", "error": "2 jobs held by an error"}
+    machine["reads"] = [{**ENDED, "secret_names": []}, COMING_UP, failed]
+    result = runner.invoke(
+        app, ["pipelines", "launch", "run1"], env={**TEST_ENV, "COLUMNS": "2000"}
+    )
+    assert result.exit_code == 1
+    text = _flat(result)
+    assert "its machine didn't come up, and the run has ended again: 2 jobs held" in text
+    # Nothing is launched.
+    assert [endpoint for endpoint, _ in machine["posts"]] == ["/pipelines/runs/run1/up"]
 
 
-def test_down_asks_first_then_takes_the_machine_down(machine: Dict[str, Any]) -> None:
-    machine["answer"] = {**IDLE, "stopping": True}
-    result = runner.invoke(app, ["pipelines", "down", "run1"], input="n\n", env=TEST_ENV)
-    assert result.exit_code == 0 and "Cancelled" in result.output
-    assert "the run ends as its last launch did" in _flat(result)
+def test_launch_gives_up_waiting_and_says_how_to_look(
+    machine: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    machine["reads"] = [COMING_UP]
+    clock = iter(range(0, 100_000, 600))
+    monkeypatch.setattr("prime_cli.commands.pipelines.time.monotonic", lambda: next(clock))
+    result = runner.invoke(
+        app, ["pipelines", "launch", "run1"], env={**TEST_ENV, "COLUMNS": "2000"}
+    )
+    assert result.exit_code == 1
+    assert "its machine is still coming up; prime pipelines get run1" in _flat(result)
     assert machine["posts"] == []
-    result = runner.invoke(app, ["pipelines", "down", "run1", "--yes"], env=TEST_ENV)
-    assert result.exit_code == 0, result.output
-    assert machine["posts"] == [("/pipelines/runs/run1/down", None)]
-
-
-def test_down_says_why_a_run_that_is_running_is_refused(machine: Dict[str, Any]) -> None:
-    from prime_cli.client import APIError
-
-    machine["refuse"] = APIError("HTTP 409: This run's process is running")
-    result = runner.invoke(app, ["pipelines", "down", "run1", "-y"], env=TEST_ENV)
-    assert result.exit_code == 1 and "process is running" in _flat(result)
 
 
 def test_get_lists_a_runs_machines_and_how_long_they_may_still_be_up(
@@ -1474,7 +1512,6 @@ def test_get_lists_a_runs_machines_and_how_long_they_may_still_be_up(
         # Counted in the order they came up, whatever the platform numbers them.
         "Machine 2: up 2026-11-25 18:00, up still (30m 0s, $0.09 at list price, not billed)",
         "Machine time: 2h 35m of 4h 0m",
-        "Take its machine down now: prime pipelines down run1",
     ):
         assert expected in text, text
     # With none left, it says what that means.
@@ -1509,9 +1546,15 @@ def test_runs_lists_a_run_that_is_coming_up(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_run_from_forks_the_run_with_its_secrets_from_the_environment(
-    machine: Dict[str, Any],
+    machine: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    machine["answer"] = {**COMING_UP, "id": "fork1", "forked_from": "run1"}
+    monkeypatch.setattr(
+        "prime_cli.client.APIClient.post",
+        lambda self, endpoint, json=None, timeout=None: (
+            machine["posts"].append((endpoint, json))
+            or {**COMING_UP, "id": "fork1", "forked_from": "run1"}
+        ),
+    )
     env = {**TEST_ENV, "HF_TOKEN": "mine", "GITHUB_TOKEN": "also mine", "COLUMNS": "2000"}
     result = runner.invoke(app, ["pipelines", "run", "--from", "run1", "--run-package"], env=env)
     assert result.exit_code == 0, result.output
@@ -1531,7 +1574,7 @@ def test_run_from_asks_for_the_agreement_a_team_run_needs_once(
 ) -> None:
     from prime_cli.client import APIError
 
-    machine["run"] = {**ENDED, "secret_names": []}
+    machine["reads"] = [{**ENDED, "secret_names": []}]
 
     def post(
         self: Any, endpoint: str, json: Optional[Dict[str, Any]] = None, timeout: Any = None
@@ -1623,11 +1666,13 @@ def storage(machine: Dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> Dict[st
     return machine
 
 
-def test_pull_saves_the_runs_files_under_the_name_the_platform_gives(
+def test_outputs_all_saves_everything_the_run_saved_under_the_platforms_name(
     storage: Dict[str, Any], tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    result = runner.invoke(app, ["pipelines", "pull", "run1"], env={**TEST_ENV, "COLUMNS": "2000"})
+    result = runner.invoke(
+        app, ["pipelines", "outputs", "run1", "--all"], env={**TEST_ENV, "COLUMNS": "2000"}
+    )
     assert result.exit_code == 0, result.output
     assert storage["gets"] == ["/pipelines/runs/run1/snapshot"]
     saved = tmp_path / "pipeline-run-run1.tar.gz"
@@ -1643,33 +1688,38 @@ def test_pull_saves_the_runs_files_under_the_name_the_platform_gives(
     assert [path.name for path in tmp_path.iterdir()] == ["pipeline-run-run1.tar.gz"]
 
 
-def test_pull_saves_to_a_file_or_into_a_folder(storage: Dict[str, Any], tmp_path: Any) -> None:
-    folder = tmp_path / "runs"
-    folder.mkdir()
-    result = runner.invoke(app, ["pipelines", "pull", "run1", "--to", str(folder)], env=TEST_ENV)
-    assert result.exit_code == 0, result.output
-    assert (folder / "pipeline-run-run1.tar.gz").read_bytes() == b"abcdef"
-    named = tmp_path / "mine.tar.gz"
-    named.write_bytes(b"old")
-    result = runner.invoke(app, ["pipelines", "pull", "run1", "--to", str(named)], env=TEST_ENV)
-    assert result.exit_code == 0, result.output
-    # A complete download replaces what was there.
-    assert named.read_bytes() == b"abcdef"
-
-
-def test_pull_keeps_what_was_there_when_the_download_fails_and_never_shows_the_link(
+def test_outputs_all_saves_into_the_folder_it_is_given(
     storage: Dict[str, Any], tmp_path: Any
 ) -> None:
-    named = tmp_path / "mine.tar.gz"
-    named.write_bytes(b"old")
+    folder = tmp_path / "runs" / "today"
+    args = ["pipelines", "outputs", "run1", "--all", "--dir", str(folder)]
+    result = runner.invoke(app, args, env=TEST_ENV)
+    assert result.exit_code == 0, result.output
+    saved = folder / "pipeline-run-run1.tar.gz"
+    assert saved.read_bytes() == b"abcdef"
+    # A complete download replaces what was there.
+    saved.write_bytes(b"old")
+    assert runner.invoke(app, args, env=TEST_ENV).exit_code == 0
+    assert saved.read_bytes() == b"abcdef"
+    # The run's outputs themselves are not fetched with it.
+    assert storage["gets"] == ["/pipelines/runs/run1/snapshot"] * 2
+
+
+def test_outputs_all_keeps_what_was_there_when_the_download_fails_and_never_shows_the_link(
+    storage: Dict[str, Any], tmp_path: Any
+) -> None:
+    there = tmp_path / "pipeline-run-run1.tar.gz"
+    there.write_bytes(b"old")
     storage["download"] = _Download([], status=403)
-    result = runner.invoke(app, ["pipelines", "pull", "run1", "--to", str(named)], env=TEST_ENV)
+    result = runner.invoke(
+        app, ["pipelines", "outputs", "run1", "--all", "--dir", str(tmp_path)], env=TEST_ENV
+    )
     assert result.exit_code == 1
     text = _flat(result)
     assert "downloading the run's files: HTTP 403" in text
     assert "storage.test" not in text and "secret" not in text
-    assert named.read_bytes() == b"old"
-    assert [path.name for path in tmp_path.iterdir()] == ["mine.tar.gz"]
+    assert there.read_bytes() == b"old"
+    assert [path.name for path in tmp_path.iterdir()] == ["pipeline-run-run1.tar.gz"]
 
 
 @pytest.mark.parametrize(
@@ -1681,18 +1731,18 @@ def test_pull_keeps_what_was_there_when_the_download_fails_and_never_shows_the_l
         {},
     ],
 )
-def test_pull_saves_nothing_it_wasnt_given_as_a_download(
+def test_outputs_all_saves_nothing_it_wasnt_given_as_a_download(
     storage: Dict[str, Any], tmp_path: Any, monkeypatch: pytest.MonkeyPatch, given: dict
 ) -> None:
     monkeypatch.chdir(tmp_path)
     storage["snapshot"] = given
-    result = runner.invoke(app, ["pipelines", "pull", "run1"], env=TEST_ENV)
+    result = runner.invoke(app, ["pipelines", "outputs", "run1", "--all"], env=TEST_ENV)
     assert result.exit_code == 1
     assert "gave no download this command can save" in _flat(result)
     assert storage["fetched"] == [] and list(tmp_path.iterdir()) == []
 
 
-def test_pull_says_a_run_has_no_saved_files_yet(
+def test_outputs_all_says_a_run_has_no_saved_files_yet(
     machine: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from prime_cli.client import APIError
@@ -1701,5 +1751,5 @@ def test_pull_says_a_run_has_no_saved_files_yet(
         raise APIError("HTTP 404: This run has no saved folder yet")
 
     monkeypatch.setattr("prime_cli.client.APIClient.get", get)
-    result = runner.invoke(app, ["pipelines", "pull", "run1"], env=TEST_ENV)
+    result = runner.invoke(app, ["pipelines", "outputs", "run1", "--all"], env=TEST_ENV)
     assert result.exit_code == 1 and "no saved folder yet" in _flat(result)

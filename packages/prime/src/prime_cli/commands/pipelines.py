@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 from typing import Any, List, NoReturn, Optional
@@ -137,8 +138,6 @@ def _idle(run: dict[str, Any]) -> None:
     else:
         again = shlex.join(["prime", "pipelines", "launch", run["id"]])
         console.print(f"  Launch it again: {escape(again)}")
-    down = shlex.join(["prime", "pipelines", "down", run["id"]])
-    console.print(f"  Take its machine down now: {escape(down)}")
 
 
 def _coming_up(run: dict[str, Any]) -> None:
@@ -839,66 +838,84 @@ def reply(
     )
 
 
+# A run's statuses while it has a machine.
+_LIVE = ("QUEUED", "RUNNING")
+# How often a run is read while its machine comes up, and for how long.
+_UP_POLL_SECONDS = 5.0
+_UP_WAIT_SECONDS = 30 * 60.0
+
+
+def _wait_for_machine(run_id: str) -> None:
+    """Until the machine brought up on the run has the run's saved files, when the run can be
+    launched. Fails when the run ends again first, or when that takes too long."""
+    get = shlex.join(["prime", "pipelines", "get", run_id])
+    console.print(
+        "Waiting for its machine to have the run's saved files, which takes a few minutes. "
+        "Ctrl-C leaves it coming up."
+    )
+    deadline = time.monotonic() + _UP_WAIT_SECONDS
+    while True:
+        found = _run(run_id)
+        if found.get("status") not in _LIVE:
+            why = f": {found['error']}" if found.get("error") else ""
+            _fail(APIError(f"its machine didn't come up, and the run has ended again{why}"))
+        if not found.get("restoring"):
+            return
+        if time.monotonic() >= deadline:
+            _fail(APIError(f"its machine is still coming up; {get} shows when it is idle"))
+        time.sleep(_UP_POLL_SECONDS)
+
+
 @app.command("launch")
 def launch_again(
     run_id: str = typer.Argument(..., help="The run's id."),
+    hold: bool = typer.Option(
+        False,
+        "--hold",
+        help="For a run that has ended: bring its machine up and start nothing. It waits with "
+        "the run's files, for you to change its code or to start it later with this command, "
+        "and goes down by itself if you don't.",
+    ),
 ) -> None:
-    """Start an idle run again, on the same machine and files, as the run's page does. A run is
-    idle once its process has ended while its machine is still up: `prime pipelines get` says
-    until when. Only the person who started the run can launch it again."""
+    """Start a run again, on its own files, as the run's page does. An idle run (its process has
+    ended, its machine is still up) starts at once. A run that has ended gets a machine first,
+    which fetches the run's saved files and its package's code: that takes a few minutes, and the
+    secrets the run started with are taken from your environment, by the same names. Only the
+    person who started the run can."""
+    found = _run(run_id)
+    again = shlex.join(["prime", "pipelines", "launch", run_id])
+    get = shlex.join(["prime", "pipelines", "get", run_id])
+    coming_up = bool(found.get("restoring"))
+    if found.get("status") not in _LIVE:
+        secrets = _secrets_of(found, "its machine")
+        try:
+            APIClient().post(
+                f"/pipelines/runs/{quote(run_id, safe='')}/up",
+                json={"secrets": secrets},
+                timeout=120,
+            )
+        except APIError as error:
+            _fail(error)
+        console.print(f"Run [bold]{run_id}[/bold] had ended: a machine is coming up on it.")
+        coming_up = True
+    elif hold:
+        console.print(f"Run [bold]{run_id}[/bold] has a machine already: nothing to bring up.")
+        return
+    if coming_up and hold:
+        console.print(
+            "It waits there with nothing running, once it has the run's saved files. "
+            f"Start it with: {escape(again)}"
+        )
+        return
+    if coming_up:
+        _wait_for_machine(run_id)
     seq = _control(run_id, {"type": "launch"})
     console.print(
-        f"Sent (control {seq}). The run starts again in a few seconds; "
-        f"prime pipelines get {escape(shlex.quote(run_id))} shows it."
+        f"Sent (control {seq}). The run starts again in a few seconds; {escape(get)} shows it."
     )
 
 
-@app.command("up")
-def bring_up(
-    run_id: str = typer.Argument(..., help="The run's id."),
-    output: str = typer.Option("table", "--output", "-o", help="table or json"),
-) -> None:
-    """Bring a machine up on a run that has ended: it fetches the run's saved files and its
-    package's code, then waits with nothing running for you to launch it (`prime pipelines
-    launch`). It goes down by itself if you don't. Only the person who started the run can. The
-    secrets the run started with are taken from your environment, by the same names."""
-    validate_output_format(output, console)
-    secrets = _secrets_of(_run(run_id), "its machine")
-    try:
-        up = APIClient().post(
-            f"/pipelines/runs/{quote(run_id, safe='')}/up", json={"secrets": secrets}, timeout=120
-        )
-    except APIError as error:
-        _fail(error)
-    if output == "json":
-        output_data_as_json(up, console)
-        return
-    _summary(up)
-
-
-@app.command("down")
-def take_down(
-    run_id: str = typer.Argument(..., help="The run's id."),
-    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation."),
-) -> None:
-    """Take down the machine of a run that has nothing running: one that is idle, or whose
-    machine is still coming up. The run's files are saved first, and the run ends as its last
-    launch did. A run that is running is refused: `prime pipelines stop` ends that."""
-    question = (
-        f"Take down the machine of run {run_id}? Nothing of it is running, so the run ends as "
-        "its last launch did, once its files are saved."
-    )
-    if not confirm_or_skip(question, yes):
-        console.print("Cancelled.")
-        raise typer.Exit(0)
-    try:
-        down = APIClient().post(f"/pipelines/runs/{quote(run_id, safe='')}/down")
-    except APIError as error:
-        _fail(error)
-    _summary(down)
-
-
-# What a download of a run's files is saved as: a file's name, never a path.
+# What a download of everything a run saved is named: a file's name, never a path.
 _SNAPSHOT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.tar\.gz$")
 
 
@@ -906,20 +923,9 @@ def _megabytes(size: float) -> str:
     return f"{size / (1024 * 1024):,.1f} MB" if size >= 1024 * 1024 else f"{int(size):,} bytes"
 
 
-@app.command("pull")
-def pull(
-    run_id: str = typer.Argument(..., help="The run's id."),
-    to: Optional[Path] = typer.Option(
-        None,
-        "--to",
-        help="The file to save it as, or a folder to save it in (default: here, under the name "
-        "the platform gives it).",
-    ),
-) -> None:
-    """Download a run's files as its machine last saved them: one .tar.gz with the run's state,
-    history, traces and artifacts, and under code/ its copy of the package's code, with the
-    commits made on the machine. They are saved when a launch ends, on a stop, and while the
-    machine idles."""
+def _snapshot(run_id: str, directory: Path) -> None:
+    """Download everything the run saved, as one .tar.gz in `directory`, under the name the
+    platform gives it."""
     try:
         found = APIClient().get(f"/pipelines/runs/{quote(run_id, safe='')}/snapshot")
     except APIError as error:
@@ -927,11 +933,10 @@ def pull(
     url, filename = str(found.get("url") or ""), str(found.get("filename") or "")
     if not url.startswith("https://") or not _SNAPSHOT_NAME.match(filename):
         _fail(APIError("the platform gave no download this command can save"))
-    target = to if to is not None else Path(".")
-    if target.is_dir():
-        target = target / filename
+    target = directory / filename
     partial: Optional[Path] = None
     try:
+        target.parent.mkdir(parents=True, exist_ok=True)
         # The link is to storage and signed for a minute: it is fetched as it is, with none
         # of this command's own credentials.
         timeout = httpx.Timeout(600.0, connect=10.0)
@@ -980,8 +985,20 @@ def _not_a_windows_name(part: str) -> bool:
 def outputs(
     run_id: str = typer.Argument(..., help="The run's id."),
     directory: Path = typer.Option(Path("."), "--dir", "-d", help="Where to save them."),
+    everything: bool = typer.Option(
+        False,
+        "--all",
+        help="Download everything the run saved instead, as one .tar.gz: its state, history, "
+        "traces and artifacts, and under code/ its copy of the package's code, with the commits "
+        "made on its machine. It is saved when a launch ends, on a stop, and while the machine "
+        "idles.",
+    ),
 ) -> None:
-    """Download the files a run wrote to its outputs, each into the folder it was written to."""
+    """Download the files a run wrote to its outputs, each into the folder it was written to.
+    With --all, everything the run saved, as one archive."""
+    if everything:
+        _snapshot(run_id, directory)
+        return
     client = APIClient()
     listed = _run(run_id).get("outputs") or []
     if not listed:

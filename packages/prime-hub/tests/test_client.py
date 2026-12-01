@@ -29,9 +29,12 @@ def many(client, make_task):
     return [f"t{i:03}" for i in range(120)]
 
 
-def test_lists_read_every_page(client, hub, many):
+def test_lists_read_every_page(client, hub, many, monkeypatch):
     assert [task.name for task in client.tasks.list(owner="research", sort="name")] == many
-    assert hub.calls("GET", "/api/v1/hub/tasks") == 2
+    assert hub.calls("GET", "/api/v1/hub/tasks") == 1
+    monkeypatch.setattr("prime_hub.client._PAGE", 50)
+    assert [task.name for task in client.tasks.list(owner="research", sort="name")] == many
+    assert hub.calls("GET", "/api/v1/hub/tasks") == 4
     assert len(client.tasks.list(limit=7)) == 7
     assert client.tasks.list(owner="alice") == []
 

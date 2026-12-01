@@ -27,7 +27,7 @@ from .transfer import Progress, TransferItem, TransferReport
 Sort = Literal["newest", "name"]
 PathLike = Union[str, Path]
 
-_PAGE = 100
+_PAGE = 1000
 # What the Hub takes in one edit of labels or members.
 MAX_PER_EDIT = 1000
 

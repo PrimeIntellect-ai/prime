@@ -344,6 +344,14 @@ def test_show_a_package(hub, packages):
     assert "can't be a version" in run("show", "my-pkg@0/1", ok=False).output
 
 
+@pytest.mark.parametrize("version", ["0", "20261130000000", "2026"])
+def test_a_package_version_may_be_a_number_no_task_has(hub, packages, env, version):
+    packages["research/my-pkg"]["releases"][1]["display_version"] = version
+    assert data("show", f"my-pkg@{version}")["releases"][0]["version"] == version
+    run("pull", f"my-pkg@{version}", "out")
+    env["pull"].assert_called_once_with(env_id="research/my-pkg", target="out", version=version)
+
+
 def test_a_task_is_not_looked_for_as_a_package(hub, packages):
     make("hello")
     run("push", "hello")

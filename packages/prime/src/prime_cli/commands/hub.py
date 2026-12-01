@@ -57,6 +57,8 @@ error_console = get_console(stderr=True)
 
 T = TypeVar("T")
 
+# What a task's version or a taskset's release can be.
+_NUMBER = re.compile(r"[1-9][0-9]{0,8}")
 _PACKAGE_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+!_-]*")
 
 _CONFIRM_FROM = 10
@@ -184,10 +186,10 @@ class _Owner:
         return parse(text, None if "/" in text else self.slug)
 
     def parse_any(self, text: str) -> Tuple[Ref, Optional[str]]:
-        """The name, and the version as written. One that isn't a number can only be a
+        """The name, and the version as written. One that can't be a task's can only be a
         package's; `latest` is None."""
         base, at, version = text.strip().partition("@")
-        if not at or version in ("", "latest") or re.fullmatch(r"[0-9]+", version):
+        if not at or version in ("", "latest") or _NUMBER.fullmatch(version):
             return self.parse(text), version if at and version != "latest" else None
         if _PACKAGE_VERSION.fullmatch(version) is None:
             raise TaskFolderError(f"{text!r}: {version!r} can't be a version")
@@ -245,7 +247,7 @@ def _either(
 ) -> T:
     """What a name means is found by asking: an owner's tasks, tasksets and packages
     share one set of names, and only a task's can hold `/`."""
-    numbered = version is None or version.isdecimal()
+    numbered = version is None or _NUMBER.fullmatch(version) is not None
     if numbered:
         try:
             return task()
@@ -267,7 +269,7 @@ def _either(
     if not numbered:
         raise TaskFolderError(
             f"There is no package '{ref.owner}/{ref.name}' that you can read. (A task's "
-            "version and a taskset's release are numbers.)"
+            "version and a taskset's release are numbers from 1.)"
         )
     raise _not_found(text, ref, owner)
 

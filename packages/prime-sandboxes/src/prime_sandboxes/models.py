@@ -587,6 +587,20 @@ class SandboxCheckpoint(BaseModel):
         return self.stored_bytes + (self.snapshot_bytes or 0)
 
 
+class CheckpointUsage(BaseModel):
+    """Account totals of retained (DURABLE) rootfs checkpoints, counted against
+    the checkpoint storage limit. From a snapshot the platform refreshes every
+    few minutes, as of computed_at; usage fields are None until one exists or
+    on servers that do not report usage."""
+
+    storage_used_bytes: Optional[int] = None
+    storage_limit_gb: Optional[int] = None
+    checkpoint_count: Optional[int] = None
+    computed_at: Optional[datetime] = Field(None, alias="usage_computed_at")
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class CheckpointLookupError(BaseModel):
     """A missing or inaccessible checkpoint in a batch lookup."""
 

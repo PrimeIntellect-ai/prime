@@ -15,6 +15,7 @@ from prime_sandboxes import (
     APIClient,
     APIError,
     BulkDeleteSandboxResponse,
+    CheckpointUsage,
     CommandTimeoutError,
     Config,
     CreateSandboxRequest,
@@ -56,6 +57,7 @@ from ..utils import (
     validate_output_format,
 )
 from ..utils.display import SANDBOX_STATUS_COLORS
+from ..utils.formatters import format_file_size
 from ..utils.plain import _PlainTyperCommand
 from ..utils.time_utils import now_utc, to_utc
 from .sandbox_ssh import ssh_transport
@@ -940,10 +942,12 @@ def checkpoint_list(
         raise typer.Exit(1)
     client = SandboxClient(APIClient())
     truncated = False
+    usage: Optional[CheckpointUsage] = None
     try:
         if sandbox_id and not filtered:
             results = client.list_checkpoints(sandbox_id, checkpoint_id)
         else:
+            usage = client.get_checkpoint_usage(team_id=team_id or client.client.config.team_id)
             results = client.list_all_checkpoints(
                 team_id=team_id or client.client.config.team_id,
                 sandbox_id=sandbox_id,
@@ -960,8 +964,13 @@ def checkpoint_list(
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     if output == "json":
-        output_data_as_json({"checkpoints": [c.model_dump(mode="json") for c in results]}, console)
+        data: dict = {"checkpoints": [c.model_dump(mode="json") for c in results]}
+        if usage is not None:
+            data["usage"] = usage.model_dump(mode="json")
+        output_data_as_json(data, console)
         return
+    if usage is not None:
+        _print_checkpoint_usage(usage)
     if not results:
         console.print("No checkpoints found.")
         return
@@ -1008,6 +1017,20 @@ def checkpoint_list(
             f"[yellow]Showing the oldest {limit}; narrow with --state/--older-than/--label, "
             "or use --limit N / --all.[/yellow]"
         )
+
+
+def _print_checkpoint_usage(usage: CheckpointUsage) -> None:
+    """Account totals of retained checkpoints, whatever the list filters."""
+    if usage.storage_used_bytes is None:
+        return
+    line = f"Checkpoint storage: {format_file_size(usage.storage_used_bytes)} used"
+    if usage.storage_limit_gb is not None:
+        line += f" of {usage.storage_limit_gb} GiB limit"
+    if usage.checkpoint_count is not None:
+        line += f", {usage.checkpoint_count:,} retained checkpoints"
+    if usage.computed_at is not None:
+        line += f" (as of {human_age(usage.computed_at)} ago)"
+    console.print(line)
 
 
 def _mib(size_bytes: Optional[int]) -> str:

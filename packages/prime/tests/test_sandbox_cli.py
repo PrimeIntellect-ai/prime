@@ -7,7 +7,14 @@ import pytest
 from prime_cli.commands.sandbox import _format_sandbox_expiry
 from prime_cli.main import app
 from prime_cli.utils import strip_ansi
-from prime_sandboxes import APIError, HeaderRule, SandboxCheckpoint, StartCommand, VolumeMount
+from prime_sandboxes import (
+    APIError,
+    CheckpointUsage,
+    HeaderRule,
+    SandboxCheckpoint,
+    StartCommand,
+    VolumeMount,
+)
 from typer.testing import CliRunner
 
 runner = CliRunner()
@@ -2226,11 +2233,24 @@ def test_account_checkpoint_list_defaults_to_a_limit(monkeypatch: pytest.MonkeyP
         return rows if kwargs["limit"] is None else rows[: kwargs["limit"]]
 
     monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.list_all_checkpoints", list_all)
+    usage = CheckpointUsage(
+        storage_used_bytes=3 * 1024**3,
+        storage_limit_gb=2048,
+        checkpoint_count=743784,
+        usage_computed_at=now,
+    )
+    monkeypatch.setattr(
+        "prime_cli.commands.sandbox.SandboxClient.get_checkpoint_usage",
+        lambda self, team_id=None: usage,
+    )
 
     capped = runner.invoke(app, ["sandbox", "checkpoint", "list", "--limit", "2", "-o", "json"])
-    assert [c["id"] for c in json.loads(capped.output)["checkpoints"]] == ["c0", "c1"]
+    capped_json = json.loads(capped.output)
+    assert [c["id"] for c in capped_json["checkpoints"]] == ["c0", "c1"]
+    assert capped_json["usage"]["checkpoint_count"] == 743784
     table = runner.invoke(app, ["sandbox", "checkpoint", "list", "--limit", "2"])
     assert "Showing the oldest 2" in _flat(table.output)
+    assert "of 2048 GiB limit, 743,784 retained checkpoints" in _flat(table.output)
     everything = runner.invoke(app, ["sandbox", "checkpoint", "list", "--all", "-o", "json"])
     assert len(json.loads(everything.output)["checkpoints"]) == 5
     assert limits == [3, 3, None]

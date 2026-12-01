@@ -86,6 +86,7 @@ from .models import (
     BatchSandboxStatusResponse,
     BulkDeleteSandboxRequest,
     BulkDeleteSandboxResponse,
+    CheckpointUsage,
     CommandResponse,
     CreateSandboxRequest,
     DeleteSandboxCheckpointsResponse,
@@ -3151,6 +3152,15 @@ class SandboxClient:
             )
         return checkpoint
 
+    def get_checkpoint_usage(self, team_id: Optional[str] = None) -> CheckpointUsage:
+        """How many retained checkpoints your account (or team_id) has and the
+        storage they use against its checkpoint storage limit."""
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        params = _owner_checkpoint_params(team_id, None, None, None)
+        params["limit"] = 1
+        response = self.client.request("GET", "/sandbox/checkpoints", params=params)
+        return CheckpointUsage.model_validate(response)
+
     def list_all_checkpoints(
         self,
         team_id: Optional[str] = None,
@@ -5393,6 +5403,15 @@ class AsyncSandboxClient:
                 f"'prime sandbox resume {sandbox_id}' (or resume())",
             )
         return checkpoint
+
+    async def get_checkpoint_usage(self, team_id: Optional[str] = None) -> CheckpointUsage:
+        """How many retained checkpoints your account (or team_id) has and the
+        storage they use against its checkpoint storage limit."""
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        params = _owner_checkpoint_params(team_id, None, None, None)
+        params["limit"] = 1
+        response = await self.client.request("GET", "/sandbox/checkpoints", params=params)
+        return CheckpointUsage.model_validate(response)
 
     async def list_all_checkpoints(
         self,

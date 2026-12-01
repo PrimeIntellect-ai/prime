@@ -579,7 +579,11 @@ def outputs(
     if not listed:
         console.print("This run has no outputs yet.")
         return
-    base = directory.resolve()
+    try:
+        base = directory.resolve()
+    except (OSError, RuntimeError) as error:
+        # A symlink loop in the path is a RuntimeError before Python 3.13.
+        _fail(APIError(f"can't save to {directory}: {error}"))
     # The files saved so far, as the filesystem knows them.
     saved: set[tuple[int, int]] = set()
     for out in listed:

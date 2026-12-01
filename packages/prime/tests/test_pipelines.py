@@ -809,6 +809,15 @@ def test_outputs_say_when_the_folder_cannot_be_made(api: Dict[str, Any], tmp_pat
     assert "Traceback" not in result.output
 
 
+def test_outputs_say_when_the_directory_is_a_symlink_loop(api: Dict[str, Any], tmp_path) -> None:
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    result = runner.invoke(app, ["pipelines", "outputs", "run1", "--dir", str(loop)], env=TEST_ENV)
+    # Before Python 3.13 resolving the path raises; from 3.13 on, making the folder does.
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert "Error:" in result.output and "loop" in strip_ansi(result.output)
+
+
 def test_an_interrupted_download_leaves_no_partial_file(
     api: Dict[str, Any], monkeypatch, tmp_path
 ) -> None:

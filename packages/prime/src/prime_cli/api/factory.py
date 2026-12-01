@@ -53,8 +53,13 @@ class FactorySource(BaseModel):
 
 
 class FactoryCluster(BaseModel):
-    """One dedicated cluster with its per-workload-group allocation summary."""
+    """One dedicated cluster with its per-workload-group allocation summary.
 
+    ``id`` is the cluster id the ``/model-factory/clusters/{id}`` routes
+    take; older servers omit it.
+    """
+
+    id: Optional[str] = None
     display_name: str
     gpu_type: Optional[str] = None
     total_gpus: Optional[int] = None
@@ -156,7 +161,8 @@ class FactoryWorkloads(BaseModel):
 class FactoryNode(BaseModel):
     """One node in a dedicated factory cluster.
 
-    ``state`` is the coarse public state (ready/cordoned/offline/unknown);
+    ``state`` is the coarse public state
+    (ready/cordoned/tainted/draining/offline/unknown);
     ``assigned_to`` is the workload group the node is claimed by
     (training/inference/slurm) or ``None`` when unassigned. ``None`` GPU
     counts mean unobserved, never zero. ``slurm_bucket`` is the Slurm-specific

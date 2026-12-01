@@ -21,6 +21,7 @@ from prime_sandboxes import (
     EgressPolicyStatus,
     HeaderRule,
     LanNetwork,
+    LanNetworkCheckpoint,
     LanRule,
     LocalhostForward,
     PaymentRequiredError,
@@ -679,6 +680,102 @@ def lan_rules(
         _lan_error(exc)
 
 
+def _print_lan_network_checkpoint(checkpoint: LanNetworkCheckpoint, output: str) -> None:
+    if output == "json":
+        output_data_as_json(checkpoint.model_dump(mode="json"), console)
+        return
+    console.print(
+        f"Network checkpoint: [cyan]{escape(checkpoint.id)}[/cyan] "
+        f"({escape(checkpoint.status)}, network {escape(checkpoint.network_id)})"
+    )
+    if checkpoint.status == "PENDING":
+        console.print(
+            "[yellow]Members are still pausing; resumes are refused until every member "
+            "has paused.[/yellow]"
+        )
+    table = build_table(
+        "Members",
+        [("Sandbox", "cyan"), ("Checkpoint", "white"), ("State", "white"), ("Error", "white")],
+    )
+    for m in checkpoint.members:
+        table.add_row(
+            escape(m.sandbox_id), escape(m.checkpoint_id), escape(m.state), escape(m.error or "")
+        )
+    console.print(table)
+
+
+@network_app.command("pause", no_args_is_help=True)
+def lan_pause(
+    network_id: str,
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Pause every member of a network together, so their pause checkpoints form a
+    consistent cut. Resume them with 'network resume' once every member has paused."""
+    validate_output_format(output, console)
+    try:
+        checkpoint = SandboxClient(APIClient()).pause_lan_network(network_id)
+    except APIError as exc:
+        _lan_error(exc)
+    _print_lan_network_checkpoint(checkpoint, output)
+
+
+@network_app.command("resume", no_args_is_help=True)
+def lan_resume(
+    network_id: str,
+    network_checkpoint_id: str,
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Resume every paused member of a network from one network checkpoint. If a
+    member is refused, the others still resume; run it again to resume the rest."""
+    validate_output_format(output, console)
+    try:
+        resumed = SandboxClient(APIClient()).resume_lan_network(network_id, network_checkpoint_id)
+    except APIError as exc:
+        _lan_error(exc)
+    if output == "json":
+        output_data_as_json(resumed.model_dump(mode="json"), console)
+        return
+    console.print(f"Resuming: {escape(', '.join(resumed.sandbox_ids) or 'none')}")
+    if resumed.already_resumed_sandbox_ids:
+        console.print(f"Already resumed: {escape(', '.join(resumed.already_resumed_sandbox_ids))}")
+
+
+@network_app.command("checkpoints", no_args_is_help=True)
+def lan_checkpoints(
+    network_id: str,
+    network_checkpoint_id: Optional[str] = typer.Argument(
+        None, help="Show one network checkpoint with its members"
+    ),
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """List a network's checkpoints from network pauses, or show one."""
+    validate_output_format(output, console)
+    client = SandboxClient(APIClient())
+    try:
+        if network_checkpoint_id is not None:
+            checkpoint = client.get_lan_network_checkpoint(network_id, network_checkpoint_id)
+            _print_lan_network_checkpoint(checkpoint, output)
+            return
+        checkpoints = client.list_lan_network_checkpoints(network_id)
+    except APIError as exc:
+        _lan_error(exc)
+    if output == "json":
+        output_data_as_json(
+            {"checkpoints": [c.model_dump(mode="json") for c in checkpoints]}, console
+        )
+        return
+    if not checkpoints:
+        console.print("No network checkpoints found.")
+        return
+    table = build_table(
+        "Network checkpoints",
+        [("ID", "cyan"), ("Status", "white"), ("Members", "white"), ("Age", "white")],
+    )
+    for c in checkpoints:
+        table.add_row(escape(c.id), escape(c.status), str(len(c.members)), human_age(c.created_at))
+    console.print(table)
+
+
 def _parse_localhost_forward(raw: str) -> LocalhostForward:
     """Parse ``PORT:PEER_SANDBOX_ID``, e.g. ``5432:sbx-db``."""
     port, sep, peer = raw.partition(":")
@@ -824,6 +921,12 @@ def checkpoint_list(
     label: Optional[List[str]] = typer.Option(
         None, "--label", "-l", help="Only checkpoints of sandboxes with this label (repeatable)"
     ),
+    limit: int = typer.Option(
+        100, "--limit", min=1, help="Account-wide: show at most this many, oldest first"
+    ),
+    all_: bool = typer.Option(
+        False, "--all", help="Account-wide: list every checkpoint (slow for large accounts)"
+    ),
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
     """List checkpoints of one sandbox, or of your whole account (incl. deleted sandboxes)."""
@@ -836,6 +939,7 @@ def checkpoint_list(
         )
         raise typer.Exit(1)
     client = SandboxClient(APIClient())
+    truncated = False
     try:
         if sandbox_id and not filtered:
             results = client.list_checkpoints(sandbox_id, checkpoint_id)
@@ -847,7 +951,11 @@ def checkpoint_list(
                 created_before=_older_than(older_than),
                 user_id=user_id,
                 labels=label,
+                # One extra tells whether more exist past the limit.
+                limit=None if all_ else limit + 1,
             )
+            truncated = len(results) > limit and not all_
+            results = results if all_ else results[:limit]
     except APIError as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
@@ -895,6 +1003,11 @@ def checkpoint_list(
             escape(c.error or ""),
         )
     console.print(table)
+    if truncated:
+        console.print(
+            f"[yellow]Showing the oldest {limit}; narrow with --state/--older-than/--label, "
+            "or use --limit N / --all.[/yellow]"
+        )
 
 
 def _mib(size_bytes: Optional[int]) -> str:
@@ -1091,7 +1204,10 @@ def checkpoint_restore(
     volume: Optional[List[str]] = typer.Option(
         None,
         "--volume",
-        help="Attach a volume as NAME:/mount/path[:ro|:rw]. Can be specified multiple times.",
+        help=(
+            "Attach a volume as NAME:/mount/path[:ro|:rw], where NAME may be NAMESPACE/NAME "
+            "for another account's public volume. Can be specified multiple times."
+        ),
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
@@ -1157,7 +1273,10 @@ def fork(
     volume: Optional[List[str]] = typer.Option(
         None,
         "--volume",
-        help="Attach a volume as NAME:/mount/path[:ro|:rw]. Can be specified multiple times.",
+        help=(
+            "Attach a volume as NAME:/mount/path[:ro|:rw], where NAME may be NAMESPACE/NAME "
+            "for another account's public volume. Can be specified multiple times."
+        ),
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
@@ -1243,14 +1362,16 @@ def snapshot(
     wait_timeout: float = typer.Option(
         300,
         "--wait-timeout",
-        help="Seconds to wait for the pause-ready wait (source PAUSED)",
+        help="Seconds to wait for the memory snapshot to be captured",
     ),
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
-    """Capture a memory snapshot of a running sandbox, then resume it.
+    """Capture a memory snapshot of a running sandbox; it keeps running.
 
-    The source is paused for the capture and resumed asynchronously. The returned
-    checkpoint restores with 'prime sandbox checkpoint restore <id> --memory'."""
+    The VM is paused for a few seconds while its memory and disk are captured, then
+    resumes; on a platform without direct snapshots the source is paused and
+    resumed instead. The returned checkpoint restores with
+    'prime sandbox checkpoint restore <id> --memory'."""
     validate_output_format(output, console)
     client = SandboxClient(APIClient())
     try:
@@ -1374,7 +1495,10 @@ def create(
     volume: Optional[List[str]] = typer.Option(
         None,
         "--volume",
-        help="Attach a volume as NAME:/mount/path[:ro|:rw]. Can be specified multiple times.",
+        help=(
+            "Attach a volume as NAME:/mount/path[:ro|:rw], where NAME may be NAMESPACE/NAME "
+            "for another account's public volume. Can be specified multiple times."
+        ),
     ),
     gang: int = typer.Option(
         1,

@@ -460,3 +460,12 @@ def test_slurm_resize_json_wait_timeout_keeps_stdout_empty(
     assert result.exit_code == 1
     assert result.stdout == ""
     assert "Timeout:" in strip_ansi(result.stderr)
+
+
+def test_resize_help_states_backend_node_cap() -> None:
+    result = runner.invoke(app, ["factory", "slurm", "resize", "--help"], env=TEST_ENV)
+    output = " ".join(strip_ansi(result.output).split())
+
+    assert result.exit_code == 0, result.output
+    assert "<= 512" in output
+    assert "max(64" not in output

@@ -59,7 +59,7 @@ app.add_typer(
 )
 app.add_typer(traces_app, name="traces", rich_help_panel="Model Factory")
 # Hidden while pipelines are behind their flag on the platform.
-app.add_typer(pipelines_app, name="pipelines", rich_help_panel="Model Factory", hidden=True)
+app.add_typer(pipelines_app, name="pipelines", rich_help_panel="Data Factory", hidden=True)
 
 # Compute commands
 app.add_typer(factory_app, name="factory", rich_help_panel="Compute")

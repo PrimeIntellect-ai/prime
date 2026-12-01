@@ -681,6 +681,7 @@ def show(
     with _errors(), _client() as client:
         owner = _Owner()
         ref, version = owner.parse_any(name)
+        release = version or ("latest" if "@" in name else None)
         result: dict
 
         def task() -> dict:
@@ -715,8 +716,8 @@ def show(
             with _packages() as packages:
                 found = packages.get(ref.owner, ref.name)
                 at = found["owner"], found["name"]
-                if version is not None:
-                    releases = [packages.release(*at, version)]
+                if release is not None:
+                    releases = [packages.release(*at, release)]
                 else:
                     shown = None if output == "json" else views.RELEASES_SHOWN
                     releases = packages.releases(*at, limit=shown)
@@ -730,7 +731,7 @@ def show(
     elif result["kind"] == "release":
         views.show_release(result["release"], result["tasks"], all_members)
     elif result["kind"] == "package":
-        views.show_package(result["package"], result["releases"], version)
+        views.show_package(result["package"], result["releases"], release)
     else:
         views.show_taskset(result["taskset"], result["members"], result["releases"])
 

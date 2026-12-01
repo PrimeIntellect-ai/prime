@@ -250,7 +250,7 @@ def packages(hub):
         if len(rest) == 1:
             return page(row["releases"], params)
         for release in row["releases"]:
-            if release["display_version"] == rest[1]:
+            if rest[1] in ("latest", release["display_version"]):
                 return httpx.Response(200, json=release)
         return fake_hub.error(404, "release_not_found", "No release matches")
 
@@ -337,7 +337,8 @@ def test_show_a_package(hub, packages):
     assert "yanked" in text and "prime env install research/my-pkg" in text
     assert [r["version"] for r in data("show", "my-pkg@0.1.0")["releases"]] == ["0.1.0"]
     assert hub.calls("GET", "/hub/tasks") == 4
-    run("show", "my-pkg@latest")
+    assert [r["version"] for r in data("show", "my-pkg@latest")["releases"]] == ["0.2.0"]
+    assert "0.1.0" not in run("show", "my-pkg@latest").stdout
     assert "No release matches" in run("show", "my-pkg@9.9", ok=False).output
     assert "are numbers" in run("show", "nope@v1", ok=False).output
     assert "no task, taskset or package" in run("show", "nope", ok=False).output

@@ -23,7 +23,7 @@ from typing import (
 
 import httpx
 
-from .client import HubClient, Tasks, Tasksets
+from .client import Tasks, TasksClient, Tasksets
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -86,8 +86,8 @@ class AsyncTasksets(_AsyncResource[Tasksets]):
     download = _awaitable(Tasksets.download)
 
 
-class AsyncHubClient:
-    """`HubClient` for asyncio. `progress` callbacks are called from other threads."""
+class AsyncTasksClient:
+    """`TasksClient` for asyncio. `progress` callbacks are called from other threads."""
 
     def __init__(
         self,
@@ -97,10 +97,10 @@ class AsyncHubClient:
         user_agent: Optional[str] = None,
         transport: Optional[httpx.BaseTransport] = None,
     ):
-        self._client = HubClient(
+        self._client = TasksClient(
             api_key=api_key, base_url=base_url, user_agent=user_agent, transport=transport
         )
-        self._pool = ThreadPoolExecutor(max_workers=THREADS, thread_name_prefix="prime-hub")
+        self._pool = ThreadPoolExecutor(max_workers=THREADS, thread_name_prefix="prime-tasks")
         self.tasks = AsyncTasks(self._client.tasks, self._pool)
         self.tasksets = AsyncTasksets(self._client.tasksets, self._pool)
 
@@ -109,7 +109,7 @@ class AsyncHubClient:
         await asyncio.to_thread(self._pool.shutdown, wait=True, cancel_futures=True)
         self._client.close()
 
-    async def __aenter__(self) -> "AsyncHubClient":
+    async def __aenter__(self) -> "AsyncTasksClient":
         return self
 
     async def __aexit__(self, *_: object) -> None:

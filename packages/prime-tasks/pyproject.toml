@@ -1,8 +1,8 @@
 [project]
-name = "prime-hub"
-# Version is single-sourced from src/prime_hub/__init__.py via Hatch
+name = "prime-tasks"
+# Version is single-sourced from src/prime_tasks/__init__.py via Hatch
 dynamic = ["version"]
-description = "Prime Intellect Hub SDK - Store, version and download tasks and tasksets"
+description = "Prime Intellect Tasks SDK - Store, version and download tasks and tasksets"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}
@@ -32,7 +32,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/PrimeIntellect-ai/prime"
-Documentation = "https://github.com/PrimeIntellect-ai/prime/tree/main/packages/prime-hub"
+Documentation = "https://github.com/PrimeIntellect-ai/prime/tree/main/packages/prime-tasks"
 Repository = "https://github.com/PrimeIntellect-ai/prime.git"
 
 [project.optional-dependencies]
@@ -46,10 +46,10 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.version]
-path = "src/prime_hub/__init__.py"
+path = "src/prime_tasks/__init__.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/prime_hub"]
+packages = ["src/prime_tasks"]
 
 [tool.pytest.ini_options]
 addopts = "-v"

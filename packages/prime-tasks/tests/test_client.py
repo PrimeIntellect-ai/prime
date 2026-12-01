@@ -6,16 +6,16 @@ import httpx
 import pytest
 from fake_hub import API, error
 
-from prime_hub import (
-    AsyncHubClient,
+from prime_tasks import (
+    APIError,
     AsyncTasks,
+    AsyncTasksClient,
     AsyncTasksets,
     ConflictError,
-    HubClient,
-    HubError,
     NotFoundError,
     RateLimitedError,
     Tasks,
+    TasksClient,
     Tasksets,
     TransportError,
     UnauthorizedError,
@@ -46,7 +46,7 @@ def test_labels_and_their_filter(client, many):
 
 
 def test_a_thousand_at_a_time(client, hub, many, monkeypatch):
-    monkeypatch.setattr("prime_hub.client.MAX_PER_EDIT", 50)
+    monkeypatch.setattr("prime_tasks.client.MAX_PER_EDIT", 50)
     assert client.tasks.label("research", many + many, add=["x"]).total == 120
     client.tasksets.create("research", "set")
     added = client.tasksets.add("research", "set", [f"research/{name}" for name in many])
@@ -114,7 +114,7 @@ def test_get_or_create_when_the_name_is_a_task(client, many):
 
 
 def test_no_key(hub):
-    with HubClient(base_url=API, transport=hub.transport) as client:
+    with TasksClient(base_url=API, transport=hub.transport) as client:
         with pytest.raises(UnauthorizedError, match="PRIME_API_KEY"):
             client.tasks.list()
     assert hub.requests == []
@@ -124,19 +124,19 @@ def test_the_key_and_address_come_from_the_environment_then_the_file(tmp_path, m
     config = tmp_path / "home" / ".prime" / "config.json"
     config.parent.mkdir(parents=True)
     config.write_text(json.dumps({"api_key": "file", "base_url": "https://file.test/api/v1/"}))
-    with HubClient() as client:
+    with TasksClient() as client:
         assert (client._http.api_key, client._http.base_url) == ("file", "https://file.test")
     monkeypatch.setenv("PRIME_API_KEY", "env")
     monkeypatch.setenv("PRIME_API_BASE_URL", "https://env.test")
-    with HubClient() as client:
+    with TasksClient() as client:
         assert (client._http.api_key, client._http.base_url) == ("env", "https://env.test")
-    with HubClient(api_key="", base_url="https://given.test") as client:
+    with TasksClient(api_key="", base_url="https://given.test") as client:
         assert (client._http.api_key, client._http.base_url) == ("", "https://given.test")
 
 
 def test_errors_carry_the_hubs_code(client, hub):
     hub.intercept = lambda request: error(418, "odd", "Why")
-    with pytest.raises(HubError) as caught:
+    with pytest.raises(APIError) as caught:
         client.tasks.list()
     assert (caught.value.status_code, caught.value.code, str(caught.value)) == (418, "odd", "Why")
 
@@ -145,7 +145,7 @@ def test_a_validation_error_says_what_is_wrong(client, hub):
     details = {"errors": [{"loc": ["body", "labels"], "msg": "too many"}]}
     body = {"error": {"code": "invalid_request", "message": "Invalid", "details": details}}
     hub.intercept = lambda request: httpx.Response(422, json=body)
-    with pytest.raises(HubError, match="body.labels: too many"):
+    with pytest.raises(APIError, match="body.labels: too many"):
         client.tasks.list()
 
 
@@ -169,7 +169,7 @@ def test_waiting_ends(client, hub):
 def test_a_rename_is_not_repeated_blindly(client, hub, many):
     hub.requests.clear()
     hub.intercept = lambda request: httpx.Response(502)
-    with pytest.raises(HubError):
+    with pytest.raises(APIError):
         client.tasks.update("research", "t000", new_name="other")
     assert len(hub.requests) == 1
 
@@ -179,7 +179,7 @@ def test_a_rename_is_not_repeated_blindly(client, hub, many):
 
 def test_the_async_client_does_the_same(hub, make_task, tmp_path):
     async def main():
-        async with AsyncHubClient(
+        async with AsyncTasksClient(
             api_key="test-key", base_url=API, transport=hub.transport
         ) as client:
             await client.tasks.upload([make_task("a"), make_task("b")], owner="research")

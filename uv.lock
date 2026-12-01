@@ -15,9 +15,9 @@ exclude-newer-span = "P7D"
 certifi = false
 prime = false
 prime-evals = false
-prime-hub = false
 prime-runs = false
 prime-sandboxes = false
+prime-tasks = false
 prime-traces = false
 prime-tunnel = false
 
@@ -25,9 +25,9 @@ prime-tunnel = false
 members = [
     "prime",
     "prime-evals",
-    "prime-hub",
     "prime-runs",
     "prime-sandboxes",
+    "prime-tasks",
     "prime-traces",
     "prime-tunnel",
 ]
@@ -591,31 +591,6 @@ requires-dist = [
 provides-extras = ["dev"]
 
 [[package]]
-name = "prime-hub"
-source = { editable = "packages/prime-hub" }
-dependencies = [
-    { name = "httpx" },
-    { name = "pathspec" },
-    { name = "pydantic" },
-]
-
-[package.optional-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "httpx", specifier = ">=0.25.0" },
-    { name = "pathspec", specifier = ">=0.12.0" },
-    { name = "pydantic", specifier = ">=2.0.0" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
-    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.13.1" },
-]
-provides-extras = ["dev"]
-
-[[package]]
 name = "prime-runs"
 source = { editable = "packages/prime-runs" }
 dependencies = [
@@ -682,6 +657,31 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.13.1" },
     { name = "tenacity", specifier = ">=8.0.0" },
+]
+provides-extras = ["dev"]
+
+[[package]]
+name = "prime-tasks"
+source = { editable = "packages/prime-tasks" }
+dependencies = [
+    { name = "httpx" },
+    { name = "pathspec" },
+    { name = "pydantic" },
+]
+
+[package.optional-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx", specifier = ">=0.25.0" },
+    { name = "pathspec", specifier = ">=0.12.0" },
+    { name = "pydantic", specifier = ">=2.0.0" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.13.1" },
 ]
 provides-extras = ["dev"]
 

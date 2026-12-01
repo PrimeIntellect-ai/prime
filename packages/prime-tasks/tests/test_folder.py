@@ -4,7 +4,7 @@ import tarfile
 
 import pytest
 
-from prime_hub import TaskFolderError, archive, folder
+from prime_tasks import TaskFolderError, archive, folder
 
 
 def names(root):

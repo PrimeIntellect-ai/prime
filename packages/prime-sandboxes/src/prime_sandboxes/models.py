@@ -413,6 +413,42 @@ class LanNetwork(BaseModel):
     members: Optional[List[LanNetworkMember]] = None
 
 
+class LanNetworkCheckpointMember(BaseModel):
+    """One member's pause checkpoint in a network checkpoint."""
+
+    sandbox_id: str
+    checkpoint_id: str
+    state: str
+    has_memory_durable: bool = False
+    error: Optional[str] = None
+
+
+class LanNetworkCheckpoint(BaseModel):
+    """A network pause: one pause checkpoint per member, taken together so the
+    members restore to a consistent cut.
+
+    ``status`` is derived from the member checkpoints: ``PENDING`` while any
+    member is still pausing (resumes are refused until every pause finished),
+    ``FROZEN`` once every member paused, ``DURABLE`` once every member's memory
+    and disk are stored, and ``FAILED`` if any member's checkpoint failed."""
+
+    id: str
+    network_id: str
+    status: str
+    members: List[LanNetworkCheckpointMember]
+    created_at: datetime
+    updated_at: datetime
+
+
+class LanNetworkResume(BaseModel):
+    """The members a network resume resumed, and those an earlier attempt had."""
+
+    network_id: str
+    network_checkpoint_id: str
+    sandbox_ids: List[str]
+    already_resumed_sandbox_ids: List[str] = Field(default_factory=list)
+
+
 class SSHSession(BaseModel):
     """Ephemeral SSH access to a VM sandbox."""
 
@@ -551,6 +587,21 @@ class SandboxCheckpoint(BaseModel):
         return self.stored_bytes + (self.snapshot_bytes or 0)
 
 
+class CheckpointStorage(BaseModel):
+    """Retained (DURABLE) checkpoints a list matches across all pages (the
+    whole account when unfiltered), against the account's storage limit.
+
+    Unfiltered values come from a snapshot refreshed every few minutes, as of
+    computed_at; filtered ones are live (computed_at None). used_bytes and
+    checkpoint_count are None when unavailable: no snapshot yet, a timed-out
+    filtered total, or a server without storage totals."""
+
+    used_bytes: Optional[int] = None
+    checkpoint_count: Optional[int] = None
+    limit_gb: Optional[int] = None
+    computed_at: Optional[datetime] = None
+
+
 class CheckpointLookupError(BaseModel):
     """A missing or inaccessible checkpoint in a batch lookup."""
 
@@ -606,9 +657,21 @@ class BatchSandboxStatusResponse(BaseModel):
     errors: List[SandboxStatusLookupError]
 
 
+class VolumeVisibility(str, Enum):
+    """Who can mount a volume: any account (PUBLIC) or its owner scope only."""
+
+    PRIVATE = "PRIVATE"
+    PUBLIC = "PUBLIC"
+
+
 class VolumeMount(BaseModel):
-    """One volume to mount in the sandbox, resolved by name in the
-    caller's scope (team scope when team_id is set)."""
+    """One volume to mount in the sandbox.
+
+    A bare name resolves in the sandbox's own scope (team scope when team_id
+    is set). A ``<namespace>/<name>`` ref (a user id or slug, a team slug, or
+    ``team-<teamId>``) names a PUBLIC volume owned by another account;
+    recipient writes stay in the sandbox and cannot be published.
+    """
 
     name: str
     mount_path: str
@@ -616,10 +679,22 @@ class VolumeMount(BaseModel):
 
 
 class Volume(BaseModel):
-    """A sandbox volume, owned by exactly one of user/team scope."""
+    """A sandbox volume, owned by exactly one of user/team scope.
 
-    id: str
+    A foreign PUBLIC volume read by ref carries only name, namespace,
+    visibility, occupied_bytes, size_gb and created_at: it has no id, owner
+    fields or head checkpoint.
+    """
+
+    # None only for a foreign PUBLIC volume, whose GET never exposes ids.
+    id: Optional[str] = None
     name: str
+    # Display namespace of the owner: the user or team slug, or the id form
+    # (the user id, or ``team-<teamId>``) when the owner has no slug, its slug
+    # starts with ``team-``, or its slug is an existing user id, which would
+    # resolve to that user. ``namespace/name`` is the ref to share; refs accept
+    # both forms. Absent on responses from servers older than the field.
+    namespace: Optional[str] = None
     user_id: Optional[str] = None
     team_id: Optional[str] = None
     # Capacity in whole GiB (100 GiB unless set at create or grown via
@@ -628,6 +703,10 @@ class Volume(BaseModel):
     # Newest durable publish, or null for a volume that was never published.
     # Older responses may omit the field entirely.
     head_checkpoint_id: Optional[str] = None
+    # PUBLIC volumes mount from any account by ref; PRIVATE ones only in
+    # their owner scope. Older responses omit the field, which then reads as
+    # PRIVATE (the server default).
+    visibility: VolumeVisibility = VolumeVisibility.PRIVATE
     created_at: datetime
     # Occupied bytes of the latest published version (its checkpoint's
     # occupied_bytes); 0 until the first publish and for grandfathered

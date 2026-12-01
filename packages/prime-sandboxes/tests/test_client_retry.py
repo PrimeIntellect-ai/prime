@@ -194,7 +194,7 @@ class TestSyncAPIClientRetry:
         assert transport.call_count == 3
 
     def test_rate_limit_retries_use_long_waits(self, monkeypatch):
-        """Platform rate limits wait 10s then 30s across three attempts."""
+        """Platform rate limits wait ~10s then ~30s (jittered) across three attempts."""
         call_count = 0
         delays = []
 
@@ -213,7 +213,7 @@ class TestSyncAPIClientRetry:
 
         assert result == {"success": True}
         assert call_count == 3
-        assert delays == [10.0, 30.0]
+        assert 5.0 <= delays[0] <= 15.0 and 15.0 <= delays[1] <= 45.0
 
     def test_connection_error_retry_keeps_tight_wait(self, monkeypatch):
         """Connection errors keep the existing fast first retry."""
@@ -702,7 +702,9 @@ class TestSyncGatewayRetry:
         result = rate_limit_then_succeed()
         assert result == "success"
         assert call_count == 4
-        assert delays == [10.0, 30.0, 40.0]
+        assert [lo <= d <= hi for d, (lo, hi) in zip(delays, [(5, 15), (15, 45), (20, 60)])] == [
+            True
+        ] * 3
 
     def test_gateway_retry_on_read_error(self):
         """Test retry on ReadError (TCP drop mid-response) — idempotent path."""

@@ -119,6 +119,21 @@ prime train models
 # ("rl", "sft" or "pretrain") picks the run kind
 prime train rl.toml
 
+# Layer configs as prime-rl does: later files win, tables merge key by key,
+# arrays replace. prime-rl's `@ a.toml @ b.toml` form works as-is.
+prime train @ rl.toml @ gpu/rl/h200.toml @ ../data/rl/swe.toml
+
+# Launch a prime-rl recipe without downloading anything: recipe:<model>[/<data>]
+# pulls the model, its RL GPU overlay (if overlays exist: `h200`, else the sole
+# overlay, which must map to a known Hosted Training GPU type; with no overlay,
+# no GPU pin is added) and optional RL data overlay from prime-rl's latest
+# release. Local files after it override the recipe's settings (e.g. `/fake`
+# fit overlays may need batch-size or routing overrides from the GPU overlay
+# header).
+prime train recipes
+prime train recipe:muse-glimmer-30b/swe -e HF_TOKEN
+prime train recipe:qwen3.8-27b/math my-overrides.toml
+
 # Inspect and manage Hosted Training runs
 prime train list              # Your runs
 prime train list --all-users  # Include teammates' runs
@@ -213,6 +228,8 @@ prime sandbox download <sandbox-id> /remote/file.txt ./local/
 
 # Attach persistent volumes (repeatable; :ro mounts read-only, :rw is the default)
 prime sandbox create --volume data:/data --volume cache:/mnt:ro python:3.11
+# Mount another account's public volume by ref
+prime sandbox create --volume alice/dataset:/data:ro python:3.11
 
 # Manage volumes (create takes --size-gb; default capacity is 100 GiB)
 prime sandbox volumes create data
@@ -220,6 +237,10 @@ prime sandbox volumes list [--page N] [--num N] [--json]
 prime sandbox volumes get data
 prime sandbox volumes grow data --size-gb 512
 prime sandbox volumes delete data
+
+# Sharing: a public volume mounts from any account through <namespace>/<name>
+prime sandbox volumes set-visibility data --public
+prime sandbox volumes set-visibility data --private
 
 # Publish a sandbox's private volume writes as a durable checkpoint
 prime sandbox volumes publish data --sandbox <sandbox-id> [--no-wait]
@@ -231,17 +252,19 @@ prime sandbox volumes create data --from ~/datasets/my-data
 prime sandbox delete <sandbox-id>
 ```
 
-`prime sandbox snapshot` pauses the source, waits until the memory snapshot is
-restorable, then resumes the same source asynchronously; `--wait-timeout` bounds
-only that pause-ready wait. It prints the captured checkpoint, which is not
+`prime sandbox snapshot` captures the source's memory and disk while it keeps
+running: the VM is paused for a few seconds, then resumes in place.
+`--wait-timeout` bounds the wait for the snapshot to be captured. On a platform
+without direct snapshots it pauses the source, waits until the snapshot is
+restorable, then resumes the same source asynchronously. It prints the captured checkpoint, which is not
 necessarily `DURABLE`; `prime sandbox checkpoint get` shows the upload. A
 non-durable snapshot is usable on the pausing node while the source exists.
 Restore with `prime sandbox checkpoint restore <checkpoint-id> --memory`, which
 creates a new sandbox. GPU sandboxes and sandboxes with volumes cannot be paused,
 and a memory restore needs the source sandbox record to exist. A memory snapshot
 copies userspace random state and keys or tokens already in memory, so rekey or
-regenerate them in the workload. If the pause request fails or its response is
-lost, `prime sandbox get <sandbox-id>` shows whether the source became PAUSED;
+regenerate them in the workload. If a fallback pause request fails or its response
+is lost, `prime sandbox get <sandbox-id>` shows whether the source became PAUSED;
 `prime sandbox resume <sandbox-id>` continues it.
 
 `prime sandbox fork` checkpoints the source's filesystem and restores it into a
@@ -266,6 +289,18 @@ prints the checkpoint id and state; the data is published once that
 checkpoint is DURABLE and, on servers that merge volume publishes, its
 merge finishes — both checkable with
 `prime sandbox checkpoint get <checkpoint-id>`.
+
+Making a volume public lets any account mount it read-only or read-write, and
+sync it, by its `<namespace>/<name>` ref (a user id or slug, a team slug, or
+`team-<teamId>`); a bare name always means the caller's or sandbox's own
+scope. `volumes get` shows the ref with the owner's slug-or-id namespace.
+Volumes are unlisted: a recipient needs the ref, and
+`volumes list` stays own-scope while showing each volume's `visibility`. Only
+the owner can make a volume public or private, publish to it, or delete it.
+Recipient sync always discards: the recipient's unpublished writes are replaced
+by the current head and never reach the owner's volume. Making a volume private
+stops new recipient mounts, syncs and gets; running recipient sandboxes keep
+their attachment.
 
 `volumes create --from` copies a local directory into a disposable
 read-write importer sandbox, publishes it, waits until DURABLE, and only
@@ -458,6 +493,7 @@ by Platform, including its default image:
 ```bash
 prime train validate rl.toml
 prime train validate rl.toml --ref your-branch
+prime train validate @ rl.toml @ gpu/rl/h200.toml @ ../data/rl/swe.toml
 prime train validate sft.toml --artifact-out normalized.json
 ```
 
@@ -466,7 +502,10 @@ interpreter can be supplied with `--schema-python`. No FFT checkout is required.
 Schema setup precompiles Python bytecode to speed up later validations, and the
 CLI removes cached environments unused for 14 days or beyond the four most recent.
 Platform supplies the pinned image digest and schema commit before local parsing;
-`--image-tag`, `--ref`, and `--pr` override runtime selection when needed.
+`--image-tag`, `--ref`, and `--pr` override runtime selection when needed. They
+apply only to teams with their own dedicated cluster; on-demand runs always use
+the platform's default prime-rl image, and the platform refuses them with any of
+these set.
 With `--ref`, `--pr`, or a top-level `source_ref`, validation installs and runs
 that prime-rl commit's schema package on your machine, including on `prime train`
 before the confirmation prompt.

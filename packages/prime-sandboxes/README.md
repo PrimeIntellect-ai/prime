@@ -173,11 +173,20 @@ Volumes are persistent ext4 block volumes mounted into VM sandboxes. A volume
 starts empty; every sandbox that mounts it attaches the current head, and its
 writes are private to that sandbox until a publish becomes DURABLE. Names are
 resolved in the caller's scope: pass `team_id` (or set a team in the client
-config) for team scope, otherwise the personal scope applies. `list` responses
-include `total`, `page`, `per_page`, and `has_next`.
+config) for team scope, otherwise the personal scope applies. A
+`<namespace>/<name>` ref names a PUBLIC volume owned by another account and
+is sent with its slash literal; the namespace may be a user id or slug, a
+team slug, or `team-<teamId>`. `list` stays own-scope and responses include
+each volume's `namespace` and `visibility`, plus `total`, `page`, `per_page`,
+and `has_next`. A response's `namespace` is the owner's user or team slug, or
+the id form (the user id, or `team-<teamId>`) when it has no slug, its slug
+starts with `team-`, or its slug is an existing user id (that namespace
+resolves to that user, not to the owner). `get` by a foreign ref returns only
+`name`, `namespace`, `visibility`, `size_gb`, `occupied_bytes`, and
+`created_at`.
 
 ```python
-from prime_sandboxes import APIClient, SandboxClient
+from prime_sandboxes import APIClient, SandboxClient, VolumeVisibility
 
 volumes = SandboxClient(APIClient()).volumes
 volume = volumes.create("dataset", team_id="team-id")
@@ -185,6 +194,7 @@ volume = volumes.create("dataset", size_gb=512)  # 100 GiB when omitted
 page = volumes.list(team_id="team-id", page=1, per_page=50)
 volume = volumes.get("dataset", team_id="team-id")
 volume = volumes.grow("dataset", 512)
+volume = volumes.set_visibility("dataset", VolumeVisibility.PUBLIC)
 volumes.delete("dataset", team_id="team-id")  # 204, returns None
 ```
 
@@ -196,6 +206,15 @@ lifecycle of its own. `size_gb` is the volume's capacity in whole GiB;
 `grow` is grow-only: the server rejects a size at or below the current
 effective size, and the new size applies to sandboxes created after the
 change — running attachments keep their size.
+
+`set_visibility` makes a volume PUBLIC or PRIVATE for its owner: its user for
+a personal volume, any team member for a team volume. A PUBLIC volume mounts
+and syncs from any account through its `<namespace>/<name>` ref; volumes stay
+unlisted, so a recipient needs the ref. Recipients read the shared head and
+their writes stay in their own sandbox — they cannot publish, and their sync
+always discards local writes, whatever `discard` says. Making a volume PRIVATE
+stops new recipient mounts, syncs, and gets; running recipient sandboxes keep
+their attachment.
 
 Mount volumes when creating a sandbox. Each mount names the volume and the
 absolute guest path to mount it at; a read-only mount cannot publish:
@@ -239,9 +258,9 @@ that moved since the sandbox was created is also HTTP 409.
 transport and polling work, while the namespace owns neither.
 
 Deleting a volume that is attached to a sandbox in any active state (PENDING,
-PROVISIONING, RUNNING, PAUSED, or TERMINATING) fails with HTTP 409. Deleting a
-team volume additionally requires team admin and fails with HTTP 403 otherwise.
-Volume deletes retry transient 5xx automatically.
+PROVISIONING, RUNNING, PAUSED, or TERMINATING) fails with HTTP 409. Any team
+member can delete a team volume. Volume deletes retry transient 5xx
+automatically.
 
 ## Authentication
 
@@ -360,7 +379,7 @@ another sandbox. `checkpoint()` stays filesystem-only:
 
 ```python
 snapshot = sandbox_client.snapshot(sandbox.id)
-# The source is resuming asynchronously; the snapshot may still be uploading.
+# The source keeps running; the snapshot may still be uploading.
 restored = sandbox_client.create(CreateSandboxRequest(
     name="restored-sandbox",
     checkpoint_id=snapshot.id,
@@ -368,11 +387,15 @@ restored = sandbox_client.create(CreateSandboxRequest(
 ))
 ```
 
-`AsyncSandboxClient.snapshot()` is the same, awaited. The call pauses the source,
-waits until the pause checkpoint is `FROZEN` or `DURABLE` and the source is
-`PAUSED`, then requests a resume of the same source and returns the checkpoint it
-observed. The resume is accepted asynchronously: the source reports `RUNNING`
-later, and `timeout_seconds` (default 300) bounds only the pause-ready wait. The
+`AsyncSandboxClient.snapshot()` is the same, awaited. The call asks the platform
+to snapshot the source (`POST /sandbox/{id}/snapshot`): the VM is paused for a
+few seconds while its memory and disk are captured, then the same VM resumes, so
+the source stays `RUNNING`. It waits until the checkpoint is `FROZEN` or
+`DURABLE` and returns it; `timeout_seconds` (default 300) bounds that wait. On a
+platform without that endpoint it falls back to pausing the source, waiting until
+the pause checkpoint is `FROZEN` or `DURABLE` and the source is `PAUSED`, and
+requesting a resume, which is accepted asynchronously (the source reports
+`RUNNING` later). The
 returned checkpoint is not necessarily `DURABLE`; `wait_for_checkpoint` waits for
 disk durability, not proof that the memory snapshot was stored. A non-durable
 snapshot is usable only on the pausing node and is discarded if the source is
@@ -384,9 +407,25 @@ platform's pause window (currently 6 hours) becomes `FAILED`. A `DURABLE` pause
 whose memory misses that same window stays `DURABLE` and loses its memory claim.
 If the source does not resume after the capture, the raised error names the
 checkpoint id and the source id. If the pause request fails or its response is
-lost, the source may still become PAUSED; check `get()` and continue it with
-`resume()` (`prime sandbox resume <id>`). The result is a `SandboxCheckpoint`,
+lost on the fallback path, the source may still become PAUSED; check `get()` and
+continue it with `resume()` (`prime sandbox resume <id>`). The result is a `SandboxCheckpoint`,
 so `checkpoint restore --memory` and other memory restores take its id.
+
+To drive the pause and resume yourself, `wait_for_pause()` and `wait_for_resume()`
+wait until the sandbox reports `PAUSED` or `RUNNING` again:
+
+```python
+paused = sandbox_client.pause(sandbox.id)
+sandbox_client.wait_for_pause(sandbox.id)
+sandbox_client.resume(sandbox.id)
+sandbox_client.wait_for_resume(sandbox.id)
+```
+
+Concurrent waits share batched status lookups and back off like
+`wait_for_creation`, so thousands of sandboxes can wait at once without
+exhausting the status rate limit. They raise `RuntimeError` when the pause or
+resume failed, `SandboxNotRunningError` when the sandbox stopped, and
+`TimeoutError` after `timeout_seconds` (default 300).
 
 No sandbox is created. Restoring always creates a new sandbox; the platform does
 not restore into the same running sandbox. A memory restore needs the source

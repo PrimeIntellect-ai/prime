@@ -1403,7 +1403,9 @@ def _print_empty_workloads_result(
 # the only node vocabulary shown to users.
 # v1.5.2: `draining` = a Slurm-claimed node carrying a drain flag
 # (takes no new work; GPU counts still show what is ON it).
-NODE_STATES = ("ready", "cordoned", "draining", "offline", "unknown")
+# `tainted` = the node carries a blocking taint (e.g. pending hardware
+# validation) and is not schedulable.
+NODE_STATES = ("ready", "cordoned", "tainted", "draining", "offline", "unknown")
 UNDER_INSPECTION_LEGEND = "under inspection = pulled from scheduling by Prime"
 # The backend only ever populates slurm claims in v1.5; per-node
 # training/inference placement is NOT observed and must not be filterable
@@ -1434,6 +1436,7 @@ def _node_state_cell(node: FactoryNode) -> str:
     state_styles = {
         "ready": "green",
         "cordoned": "yellow",
+        "tainted": "yellow",
         # Draining renders lowercase dim (user spec): the node takes no
         # new work but still holds its GPUs/jobs — a caution note, not
         # the red of a dead node.
@@ -1535,7 +1538,7 @@ def factory_nodes(
     state: Optional[str] = typer.Option(
         None,
         "--state",
-        help="Filter nodes by state: ready, cordoned, draining, offline, or unknown",
+        help="Filter nodes by state: ready, cordoned, tainted, draining, offline, or unknown",
     ),
     assigned_to: Optional[str] = typer.Option(
         None,
@@ -1681,3 +1684,13 @@ def factory_nodes(
 from .factory_slurm import app as slurm_app  # noqa: E402
 
 app.add_typer(slurm_app, name="slurm", rich_help_panel="Model Factory")
+
+from .factory_clusters import METRICS_JSON_HELP, cluster_metrics  # noqa: E402
+
+app.command(name="metrics", no_args_is_help=True, epilog=METRICS_JSON_HELP)(cluster_metrics)
+
+# Researcher kubeconfig setup for the team's Kubernetes reservations.
+from .factory_k8s import app as k8s_app  # noqa: E402
+
+app.add_typer(k8s_app, name="k8s", rich_help_panel="Model Factory")
+app.add_typer(k8s_app, name="kubernetes", rich_help_panel="Model Factory", hidden=True)

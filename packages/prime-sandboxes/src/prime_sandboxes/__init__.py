@@ -44,6 +44,7 @@ from .models import (
     BulkDeleteSandboxResponse,
     CheckpointDeleteError,
     CheckpointLookupError,
+    CheckpointStorage,
     CommandResponse,
     CreateSandboxRequest,
     DeleteSandboxCheckpointsResponse,
@@ -64,7 +65,10 @@ from .models import (
     ImageUpdateSource,
     ImageVisibility,
     LanNetwork,
+    LanNetworkCheckpoint,
+    LanNetworkCheckpointMember,
     LanNetworkMember,
+    LanNetworkResume,
     LanRule,
     LocalhostForward,
     PausedSandbox,
@@ -90,11 +94,12 @@ from .models import (
     VolumeListResponse,
     VolumeMount,
     VolumeSync,
+    VolumeVisibility,
 )
 from .process import AsyncSandboxProcess
 from .sandbox import AsyncSandboxClient, SandboxClient
 
-__version__ = "0.5.15"
+__version__ = "0.5.20"
 
 # Deprecated alias for backward compatibility
 TimeoutError = APITimeoutError
@@ -116,6 +121,7 @@ __all__ = [
     "Sandbox",
     "PausedSandbox",
     "SandboxCheckpoint",
+    "CheckpointStorage",
     "SandboxEgressPolicy",
     "SandboxStatus",
     "SandboxListResponse",
@@ -128,7 +134,10 @@ __all__ = [
     "BulkDeleteSandboxResponse",
     "EgressPolicyStatus",
     "LanNetwork",
+    "LanNetworkCheckpoint",
+    "LanNetworkCheckpointMember",
     "LanNetworkMember",
+    "LanNetworkResume",
     "LanRule",
     "LocalhostForward",
     "AdvancedConfigs",
@@ -170,6 +179,7 @@ __all__ = [
     "VolumeListResponse",
     "VolumeMount",
     "VolumeSync",
+    "VolumeVisibility",
     # Exceptions
     "APIError",
     "BatchStatusUnsupportedError",

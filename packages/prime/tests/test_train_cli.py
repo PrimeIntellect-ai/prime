@@ -2082,7 +2082,7 @@ def test_train_non_bool_on_demand_in_toml_fails_before_dispatch(
 
     assert result.exit_code == 1, result.output
     assert "on_demand in" in result.output
-    assert "must be true or false" in result.output
+    assert "must be true or false" in " ".join(result.output.split())
     assert captured == []
 
 
@@ -2253,4 +2253,4 @@ def test_train_validate_rejects_non_bool_on_demand(tmp_path: Path) -> None:
     result = runner.invoke(app, ["train", "validate", str(cfg)], env=TEST_ENV)
 
     assert result.exit_code == 1, result.output
-    assert "must be true or false" in result.output
+    assert "must be true or false" in " ".join(result.output.split())

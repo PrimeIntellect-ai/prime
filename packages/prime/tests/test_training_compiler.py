@@ -90,6 +90,83 @@ def test_normalization_preserves_selected_schema_fields_without_fft(fake_schema,
     assert len(calls) == (1 if shared_serializer else 0)
 
 
+def test_rl_components_come_from_prime_rls_builders(fake_schema, monkeypatch):
+    """prime-rl builds every process config from the entrypoint; contract 4 keeps the trainer,
+    the orchestrator and the inference config the platform serves."""
+    from types import ModuleType
+
+    from prime_cli.utils import training_schema_worker as worker
+
+    entrypoints = ModuleType("prime_rl.configs.entrypoints.rl")
+    entrypoints.RLConfig = sys.modules["prime_rl.configs.rl"].RLConfig
+    monkeypatch.setitem(sys.modules, "prime_rl.configs.entrypoints", ModuleType("entrypoints"))
+    monkeypatch.setitem(sys.modules, "prime_rl.configs.entrypoints.rl", entrypoints)
+    monkeypatch.setitem(sys.modules, "prime_rl.configs.rl", None)
+    fake_schema.dump_components = lambda config: {
+        "trainer": {"output_dir": "/data/outputs/run"},
+        "orchestrator": {"output_dir": "/data/outputs/run"},
+        "engine": {"server": {"port": 8100}},
+        "router": {"port": 8000},
+    }
+
+    artifact = worker.normalize({"config": {}, "mode": "rl", "schema_commit": "a" * 40})
+
+    assert artifact["components"] == {
+        "trainer": {"output_dir": "/data/outputs/run"},
+        "orchestrator": {"output_dir": "/data/outputs/run"},
+        "inference": {"resume": None, "new_option": {"disabled": None}, "router": None},
+    }
+
+
+def test_supervised_online_evals_build_components_without_their_sources(fake_schema):
+    """prime-rl builds the components while it validates. The hosted check removes the eval
+    sources, so it skips that build and keeps only the trainer's own fields."""
+    from prime_cli.utils import training_schema_worker as worker
+    from pydantic import BaseModel, ConfigDict, model_validator
+
+    base = _supervised_eval_schema(False)
+    eval_section = base.model_fields["eval"].annotation.__args__[0]
+    shared_monitors = base.model_fields["monitors"].annotation
+
+    class Trainer(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        model: dict
+        max_steps: int
+        log: dict
+        monitors: dict
+        eval: dict | None
+        weight_broadcast: dict | None
+        deployment: dict
+
+    class OnlineEval(eval_section):
+        model: str | None = None
+        monitors: shared_monitors | None = None
+
+    class SFT(base):
+        def trainer_config(self) -> Trainer:
+            raise AssertionError("the hosted check builds no components")
+
+        def online_eval_config(self) -> OnlineEval | None:
+            raise AssertionError("the hosted check builds no components")
+
+        def components(self):
+            raise AssertionError("the hosted check builds no components")
+
+        @model_validator(mode="after")
+        def validate_components(self):
+            self.components()
+            return self
+
+    sys.modules["prime_rl.configs.sft"].SFTConfig = SFT
+    request = {"mode": "sft", "schema_commit": "a" * 40, "online_eval_components": True}
+    config = {"eval": {"source": [{"env": {"id": "a"}}]}, "inference": {"vllm": {}}}
+
+    components = worker.normalize({**request, "config": config})["components"]
+
+    assert components["trainer"].keys() == Trainer.model_fields.keys()
+    assert components["orchestrator"]["monitors"]["prime"] == {"name": "run", "upload": True}
+
+
 @pytest.mark.parametrize(
     ("config", "message"),
     [

@@ -1,9 +1,10 @@
+import importlib
 import json
 import re
 import sys
 from copy import deepcopy
 from importlib import metadata
-from typing import Any, get_args
+from typing import Any, get_args, get_type_hints
 
 
 def defer_environments(orch):
@@ -22,6 +23,25 @@ def model_class(annotation, attribute):
         (cls for cls in get_args(annotation) or (annotation,) if hasattr(cls, attribute)),
         None,
     )
+
+
+def component_class(model, builder):
+    """The component config class that `model.<builder>()` returns, on prime-rl builds that
+    build their components from the entrypoint config."""
+    method = getattr(model, builder, None)
+    if method is None:
+        return None
+    return model_class(get_type_hints(method).get("return"), "model_fields")
+
+
+def legacy_inference(config):
+    """The inference component of contract 4, which the platform serves with `--router None`."""
+    inference = config.inference.model_dump(
+        mode="json", exclude={"deployment", "slurm", "output_dir", "dry_run"}
+    )
+    if config.deployment.type == "multi_node":
+        inference["router"] = None
+    return inference
 
 
 def inherit_group_defaults(model, orch, saved):
@@ -162,8 +182,16 @@ def supervised_online_eval(model, data):
         def validate_non_empty_sources(self):
             return self
 
+    validators = {}
+    if hasattr(model, "components"):
+        # prime-rl builds every component while it validates, and the online evals need their
+        # sources: the cluster's launch builds them.
+        validators["validate_components"] = model_validator(mode="after")(lambda self: self)
     hosted = create_model(
-        f"Hosted{model.__name__}", __base__=model, eval=(EvalWithoutSources | None, None)
+        f"Hosted{model.__name__}",
+        __base__=model,
+        __validators__=validators,
+        eval=(EvalWithoutSources | None, None),
     )
     config = hosted.model_validate({**data, "eval": {**data["eval"], "source": []}})
     group = model_class(model.model_fields["eval"].annotation, "inherit_group_defaults")
@@ -177,6 +205,11 @@ def supervised_online_eval(model, data):
         mode="json",
         exclude={"inference"} | ({"deployment", "slurm", "dry_run", "clean"} if multi else set()),
     )
+    trainer_class = component_class(model, "trainer_config")
+    if trainer_class is not None:
+        trainer = {
+            key: value for key, value in trainer.items() if key in trainer_class.model_fields
+        }
     # The trainer schedules its weight broadcasts from the eval sources.
     trainer["eval"]["source"] = sources
     evals = config.eval.model_dump(mode="json")
@@ -188,14 +221,14 @@ def supervised_online_eval(model, data):
         weight_broadcast=config.weight_broadcast
         and config.weight_broadcast.model_dump(mode="json"),
     )
-    if "monitors" in type(config.eval).model_fields:
-        evals["monitors"] = eval_monitors(config)
-    inference = config.inference.model_dump(
-        mode="json", exclude={"deployment", "slurm", "output_dir", "dry_run"}
-    )
-    if multi:
-        inference["router"] = None
-    return config, {"trainer": trainer, "orchestrator": evals, "inference": inference}
+    evaluation = component_class(model, "online_eval_config") or type(config.eval)
+    if "monitors" in evaluation.model_fields:
+        evals["monitors"] = eval_monitors(config, evaluation)
+    return config, {
+        "trainer": trainer,
+        "orchestrator": evals,
+        "inference": legacy_inference(config),
+    }
 
 
 def reject_unsupported_online_eval_settings(config):
@@ -218,11 +251,11 @@ def reject_unsupported_online_eval_settings(config):
         )
 
 
-def eval_monitors(config):
+def eval_monitors(config, evaluation):
     """The eval process reports to the trainer's monitors. Schemas before the
     shared monitors config give it its own, whose platform monitor only names
     the run."""
-    monitors = model_class(type(config.eval).model_fields["monitors"].annotation, "model_fields")
+    monitors = model_class(evaluation.model_fields["monitors"].annotation, "model_fields")
     if monitors is not None and isinstance(config.monitors, monitors):
         return config.monitors.model_dump(mode="json")
     prime = config.monitors.prime
@@ -231,6 +264,13 @@ def eval_monitors(config):
         "file": config.monitors.file and config.monitors.file.model_dump(mode="json"),
         "prime": prime and {"name": prime.name},
     }
+
+
+def trainer_component(config, serialization):
+    """The trainer's config: built by prime-rl when it builds components, else the whole config."""
+    if hasattr(serialization, "dump_components"):
+        return serialization.dump_components(config)["trainer"]
+    return config.model_dump(mode="json")
 
 
 def installed_commit(install):
@@ -246,21 +286,19 @@ def installed_commit(install):
 
 
 def config_class(mode):
-    if mode == "rl":
-        from prime_rl.configs.rl import RLConfig
-
-        return RLConfig
-    if mode == "sft":
-        from prime_rl.configs.sft import SFTConfig
-
-        return SFTConfig
-    try:
-        from prime_rl.configs.pretrain import PretrainConfig
-    except ImportError as error:
+    """The entrypoint config of `mode`, after or before prime-rl moved it to configs.entrypoints."""
+    name = {"rl": "RLConfig", "sft": "SFTConfig", "pretrain": "PretrainConfig"}[mode]
+    for module in (f"prime_rl.configs.entrypoints.{mode}", f"prime_rl.configs.{mode}"):
+        try:
+            return getattr(importlib.import_module(module), name)
+        except ModuleNotFoundError as error:
+            if not module.startswith(error.name or "-"):
+                raise
+    if mode == "pretrain":
         raise ValueError(
             "This prime-rl build has no pretrain mode: pick a newer image with --image-tag."
-        ) from error
-    return PretrainConfig
+        )
+    raise ValueError(f"This prime-rl build has no {mode} config.")
 
 
 def normalize(request):
@@ -291,33 +329,34 @@ def normalize(request):
                 f"[eval] block, or remove {'them' if len(stray) > 1 else 'it'}."
             )
         config = model.model_validate(data)
-        components = {"trainer": config.model_dump(mode="json")}
+        components = {"trainer": trainer_component(config, serialization)}
     elif mode != "rl":
         deferred = {key: data.pop(key) for key in request["sft_online_eval_keys"] if key in data}
         config = model.model_validate(data)
         check_deferred_settings(model, data, deferred, mode)
-        components = {"trainer": config.model_dump(mode="json") | deferred}
+        components = {"trainer": trainer_component(config, serialization) | deferred}
     else:
         deferred = defer_environments(data.get("orchestrator") or {})
         config = model.model_validate(data)
         reject_unsupported_hosted_settings(config)
         check_deferred_settings(model, data, deferred, mode)
-        dump = getattr(serialization, "dump_rl_components", None)
-        if dump is not None:
-            components = dump(config)
+        if hasattr(serialization, "dump_components"):
+            built = serialization.dump_components(config)
+            components = {key: built[key] for key in ("trainer", "orchestrator") if key in built}
+            if config.inference is not None:
+                components["inference"] = legacy_inference(config)
+        elif hasattr(serialization, "dump_rl_components"):
+            components = serialization.dump_rl_components(config)
         else:
             components = {
                 "trainer": config.trainer.model_dump(mode="json"),
                 "orchestrator": config.orchestrator.model_dump(mode="json"),
             }
             if config.inference is not None:
-                components["inference"] = config.inference.model_dump(
-                    mode="json", exclude={"deployment", "slurm", "output_dir", "dry_run"}
-                )
-                if config.deployment.type == "multi_node":
-                    components["inference"]["router"] = None
+                components["inference"] = legacy_inference(config)
         inherit_group_defaults(model, data.get("orchestrator") or {}, deferred)
-        restore_environments(components["orchestrator"], deferred)
+        if "orchestrator" in components:
+            restore_environments(components["orchestrator"], deferred)
     return {
         "contract_version": 4,
         "mode": mode,

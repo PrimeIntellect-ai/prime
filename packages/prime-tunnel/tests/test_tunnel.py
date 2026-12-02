@@ -779,6 +779,23 @@ def test_frpc_config_disables_login_fail_exit(monkeypatch, tmp_path):
     assert 'auth.token = "tok"' in content
 
 
+@pytest.mark.parametrize(("compression", "value"), [(True, "true"), (False, "false")])
+def test_frpc_config_sets_proxy_compression(monkeypatch, tmp_path, compression, value):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    tunnel = _make_started_tunnel()
+    tunnel.compression = compression
+    content = tunnel._write_frpc_config().read_text()
+    # The setting belongs to the proxy; frpc ignores it at the top level.
+    client_settings, proxy_settings = content.split("[[proxies]]")
+    assert f"transport.useCompression = {value}" in proxy_settings
+    assert "useCompression" not in client_settings
+
+
+def test_compression_is_on_by_default():
+    assert Tunnel(local_port=8080).compression is True
+    assert Tunnel(local_port=8080, compression=False).compression is False
+
+
 def _make_fake_frpc(lines: list[str]):
     """Fake Popen whose stdout is a real pipe fed with lines and left open."""
     read_fd, write_fd = os.pipe()

@@ -1059,3 +1059,117 @@ def test_models_json_keeps_an_empty_cluster_list(monkeypatch: pytest.MonkeyPatch
 
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["clusters"] == []
+
+
+# --- owned-type on-demand capacity (ENG-8952) --------------------------------
+
+
+def _recording_discovery_mock(payload: dict[str, Any], seen: list[dict[str, Any]]):
+    def mock_get(self: Any, endpoint: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert endpoint == "/training/available-fft-models"
+        seen.append(dict(params or {}))
+        return payload
+
+    return mock_get
+
+
+_OWNED_PAYLOAD = {
+    "models": [],
+    "onDemand": [
+        {"gpuType": "B200_180GB", "pricePerGpuHour": 5.0, "availableNow": True},
+        {"gpuType": "H200_141GB", "pricePerGpuHour": 3.0, "availableNow": True, "ownedType": True},
+    ],
+    "clusters": [
+        {"clusterId": "cluster-a", "clusterName": "athens", "gpuType": "H200_141GB"},
+        {
+            "clusterId": "od-h200",
+            "clusterName": "pool-h200",
+            "gpuType": "H200_141GB",
+            "onDemand": True,
+            "ownedType": True,
+        },
+        {
+            "clusterId": "od-b200",
+            "clusterName": "pool-b200",
+            "gpuType": "B200_180GB",
+            "onDemand": True,
+        },
+    ],
+}
+
+_OWNED_NOTE = "Rows marked (--on-demand) are GPU types your team also reserves"
+
+
+def test_models_requests_owned_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "prime_cli.core.APIClient.get", _recording_discovery_mock({"models": []}, seen)
+    )
+
+    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
+
+    assert result.exit_code == 0, result.output
+    assert seen and seen[0].get("includeOwnedTypes") == "true"
+
+
+def test_models_marks_owned_type_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "prime_cli.core.APIClient.get", _recording_discovery_mock(_OWNED_PAYLOAD, seen)
+    )
+
+    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
+
+    assert result.exit_code == 0, result.output
+    lines = strip_ansi(result.output).splitlines()
+
+    def row(needle: str) -> str:
+        (match,) = [ln for ln in lines if needle in ln]
+        return match
+
+    assert "On-demand (--on-demand)" in row("od-h200")
+    assert "(--on-demand)" not in row("od-b200")
+    assert "On-demand" in row("od-b200")
+    assert "Reserved" in row("cluster-a")
+    assert "(--on-demand)" in row("$3.00")
+    assert "(--on-demand)" not in row("$5.00")
+    # One footer for both tables.
+    assert sum(_OWNED_NOTE in ln for ln in lines) == 1
+
+
+def test_models_without_owned_type_looks_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {
+        "models": [],
+        "onDemand": [{"gpuType": "B200_180GB", "pricePerGpuHour": 5.0, "availableNow": True}],
+        "clusters": _PINNABLE_CLUSTERS,
+    }
+    monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(payload))
+
+    table = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
+    as_json = CliRunner().invoke(app, ["train", "models", "-o", "json"])
+
+    assert table.exit_code == 0, table.output
+    plain = strip_ansi(table.output)
+    assert "(--on-demand)" not in plain
+    assert _OWNED_NOTE not in plain
+    assert as_json.exit_code == 0, as_json.output
+    body = json.loads(as_json.output)
+    assert all("owned_type" not in entry for entry in body["on_demand"] + body["clusters"])
+
+
+def test_models_json_carries_owned_type_only_when_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "prime_cli.core.APIClient.get", _recording_discovery_mock(_OWNED_PAYLOAD, seen)
+    )
+
+    result = CliRunner().invoke(app, ["train", "models", "-o", "json"])
+
+    assert result.exit_code == 0, result.output
+    body = json.loads(result.output)
+    assert [o.get("owned_type") for o in body["on_demand"]] == [None, True]
+    assert {c["cluster_id"]: c.get("owned_type") for c in body["clusters"]} == {
+        "cluster-a": None,
+        "od-h200": True,
+        "od-b200": None,
+    }

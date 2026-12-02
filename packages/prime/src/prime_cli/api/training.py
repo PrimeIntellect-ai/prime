@@ -144,6 +144,10 @@ class OnDemandGpuTypeAvailability(BaseModel):
     all right now: listed so customers can see it and ask for dedicated
     capacity. Absent on older backends, where every listed type is
     sellable, so it defaults to False.
+
+    `owned_type` marks a GPU type the caller also has reserved capacity
+    of, listed only when asked for with `includeOwnedTypes`: a run uses
+    this rate only with `placement="on_demand"`.
     """
 
     gpu_type: str = Field(..., alias="gpuType")
@@ -153,12 +157,13 @@ class OnDemandGpuTypeAvailability(BaseModel):
     # Server-driven so the label retires without a CLI release.
     is_beta: bool = Field(False, alias="isBeta")
     at_capacity: bool = Field(False, validation_alias=AliasChoices("atCapacity", "at_capacity"))
+    owned_type: bool = Field(False, alias="ownedType")
 
     model_config = ConfigDict(populate_by_name=True)
 
-    @field_validator("at_capacity", mode="before")
+    @field_validator("at_capacity", "owned_type", mode="before")
     @classmethod
-    def _null_at_capacity_is_available(cls, value: Any) -> Any:
+    def _null_is_false(cls, value: Any) -> Any:
         return False if value is None else value
 
 
@@ -166,19 +171,22 @@ class PinnableCluster(BaseModel):
     """A cluster a run can be pinned to with `clusterId` on create.
 
     `on_demand` marks shared on-demand capacity (billed per GPU-hour)
-    rather than one of the caller's reserved clusters.
+    rather than one of the caller's reserved clusters. `owned_type` marks
+    an on-demand cluster of a GPU type the caller also reserves, reachable
+    only with `placement="on_demand"`.
     """
 
     cluster_id: str = Field(..., alias="clusterId")
     cluster_name: str = Field(..., alias="clusterName")
     gpu_type: str | None = Field(None, alias="gpuType")
     on_demand: bool = Field(False, alias="onDemand")
+    owned_type: bool = Field(False, alias="ownedType")
 
     model_config = ConfigDict(populate_by_name=True)
 
-    @field_validator("on_demand", mode="before")
+    @field_validator("on_demand", "owned_type", mode="before")
     @classmethod
-    def _null_on_demand_is_reserved(cls, value: Any) -> Any:
+    def _null_is_false(cls, value: Any) -> Any:
         return False if value is None else value
 
 
@@ -557,7 +565,9 @@ class HostedTrainingClient:
         response = self.client.get("/training/available-gpu-types", params=params)
         return AvailableGpuTypesResponse.model_validate(response)
 
-    def get_available_fft(self, team_id: str | None = None) -> AvailableFFTModelsResponse:
+    def get_available_fft(
+        self, team_id: str | None = None, *, include_owned_types: bool = False
+    ) -> AvailableFFTModelsResponse:
         """GET /v1/training/available-fft-models, whole response.
 
         Carries both capacity paths: `models` is reserved capacity (repos
@@ -577,10 +587,16 @@ class HostedTrainingClient:
         as APIError so the command layer's existing `except APIError`
         fallback catches it — otherwise a non-conforming backend payload
         would kill the LoRA table too.
+
+        `include_owned_types` also lists on-demand rates and clusters for
+        GPU types the caller reserves (flagged `owned_type`); older
+        backends ignore it.
         """
         params: dict[str, Any] = {}
         if team_id:
             params["team_id"] = team_id
+        if include_owned_types:
+            params["includeOwnedTypes"] = "true"
         try:
             response = self.client.get("/training/available-fft-models", params=params)
         except NotFoundError:
@@ -707,6 +723,7 @@ def build_payload_from_toml(
     hf_token: Optional[str] = None,
     gpu_type: Optional[str] = None,
     cluster_id: Optional[str] = None,
+    on_demand: bool = False,
     volume: Optional[str] = None,
     mode: Optional[str] = None,
     source_ref: Optional[str] = None,
@@ -732,6 +749,10 @@ def build_payload_from_toml(
       - cluster_id: pins the run to one cluster from the discovery
         response's `clusters`. A `gpu_type` sent with it must match that
         cluster's; omitted, the cluster's type is used.
+      - on_demand: sends `placement: "on_demand"`, placing the run on
+        billed on-demand capacity even when the caller has reserved
+        capacity of the GPU type. Otherwise `placement` is omitted and
+        the backend derives it.
       - volume: a named volume the run writes its outputs to, under
         runs/<runId>/, instead of a per-run PVC. For SFT runs the volume
         also supplies the dataset: it is mounted at /volume, so each
@@ -767,6 +788,8 @@ def build_payload_from_toml(
         payload["gpuType"] = gpu_type
     if cluster_id:
         payload["clusterId"] = cluster_id
+    if on_demand:
+        payload["placement"] = "on_demand"
     if volume:
         payload["volume"] = volume
     if source_ref:

@@ -27,12 +27,12 @@ STATUS_PATH = "/api/v1/factory/status"
 REQUESTED_AT = "2026-12-02T09:50:00Z"
 
 
-def _status() -> Dict[str, Any]:
+def _status(display_name: str = "research-h100") -> Dict[str, Any]:
     return {
         "schema_version": 1,
         "as_of": "2026-12-02T09:45:00Z",
         "clusters": [
-            {"id": CLUSTER_ID, "display_name": "research-h100", "allocations": [], "sources": []}
+            {"id": CLUSTER_ID, "display_name": display_name, "allocations": [], "sources": []}
         ],
     }
 
@@ -47,15 +47,20 @@ class _FakeServer:
 
     def __init__(self, reboot: httpx.Response) -> None:
         self.reboot = reboot
+        self.status = httpx.Response(200, json=_status())
         self.requests: List[httpx.Request] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if request.method == "GET" and request.url.path == STATUS_PATH:
-            return httpx.Response(200, json=_status())
+            return self.status
         if request.method == "POST" and request.url.path == REBOOT_PATH:
             return self.reboot
         return httpx.Response(404, json={"detail": "Not Found"})
+
+    @property
+    def status_requests(self) -> List[httpx.Request]:
+        return [r for r in self.requests if r.url.path == STATUS_PATH]
 
     @property
     def reboot_requests(self) -> List[httpx.Request]:
@@ -79,7 +84,9 @@ def _install(
         )
 
     monkeypatch.setattr(APIClient, "__init__", init)
-    monkeypatch.setattr("prime_cli.commands.factory_clusters.Config", lambda: _StubConfig(team_id))
+    monkeypatch.setattr(
+        "prime_cli.commands.factory_node_reboot.Config", lambda: _StubConfig(team_id)
+    )
     monkeypatch.setattr("prime_cli.main.check_for_update", lambda: (False, None))
     monkeypatch.setattr(factory_node_reboot.console, "width", 240)
     return server
@@ -313,3 +320,44 @@ def test_reboot_long_4xx_body_is_not_echoed(monkeypatch: pytest.MonkeyPatch) -> 
     assert result.exit_code == 2
     assert "This node can't be rebooted from here." in _out(result)
     assert "proxy" not in _out(result)
+
+
+def test_reboot_by_cluster_id_skips_status_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _install(monkeypatch)
+
+    result = _invoke([CLUSTER_ID, NODE, "--confirm", NODE])
+
+    assert result.exit_code == 0, result.output
+    assert server.status_requests == []
+    assert len(server.reboot_requests) == 1
+
+
+def test_reboot_id_shaped_display_name_resolves_after_404(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _install(monkeypatch)
+    server.status = httpx.Response(200, json=_status(display_name="researchclusterhundred"))
+
+    result = _invoke(["researchclusterhundred", NODE, "--confirm", NODE])
+
+    assert result.exit_code == 0, result.output
+    assert [r.url.path for r in server.reboot_requests] == [
+        f"/api/v1/model-factory/clusters/researchclusterhundred/nodes/{NODE}/reboot",
+        REBOOT_PATH,
+    ]
+
+
+def test_reboot_lookup_failure_hides_backend_detail(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _install(monkeypatch)
+    server.status = httpx.Response(
+        502, text="<html>upstream connect error: kubernetes apiserver</html>"
+    )
+
+    result = _invoke(["1", NODE, "--confirm", NODE])
+
+    assert result.exit_code == 5
+    out = _out(result)
+    assert "Could not look up cluster '1'" in out
+    assert "upstream" not in out
+    assert "kubernetes" not in out
+    assert server.reboot_requests == []

@@ -6,15 +6,17 @@ from typing import NoReturn, Optional
 import typer
 from rich.markup import escape
 
+from ..api.factory import FactoryClient
 from ..api.factory_node_reboot import (
     FactoryNodeRebootClient,
     NodeRebootRequestError,
     is_node_name,
 )
 from ..client import APIClient, APIError
-from ..core.client import APITimeoutError, UnauthorizedError
+from ..core import Config
+from ..core.client import APITimeoutError, ServerError, UnauthorizedError
 from ..utils import get_console, json_output_help, output_data_as_json
-from .factory_clusters import _resolve_cluster_id
+from .factory_clusters import CLUSTER_ID, ID_LIKE
 
 console = get_console()
 
@@ -85,6 +87,59 @@ def _request_error(error: NodeRebootRequestError, cluster: str, node: str) -> tu
     return "server_error", "The reboot could not be requested. Try again in a few minutes."
 
 
+def _resolve_cluster_id(selector: str, team: Optional[str], json_mode: bool) -> str:
+    """Map a display name or 1-based index from `prime factory status` to a cluster id.
+
+    Anything that doesn't match (or no team context) is passed through as an id.
+    A failed lookup passes through only a selector that could be an id; otherwise
+    it fails with fixed wording, never the status endpoint's own text.
+    """
+    team_id = team or Config().team_id
+    if not team_id:
+        return selector
+    try:
+        clusters = FactoryClient(APIClient()).get_status(team_id).clusters
+    except UnauthorizedError as e:
+        _fail(json_mode, "unauthorized", str(e))
+    except APIError as e:
+        if ID_LIKE.fullmatch(selector) and not selector.isdigit():
+            return selector
+        if isinstance(e, (ServerError, APITimeoutError)):
+            _fail(
+                json_mode,
+                "cluster_unreachable",
+                f"Could not look up cluster '{selector}': `prime factory status` is "
+                "unavailable. Try again in a few minutes, or pass the cluster id.",
+            )
+        _fail(
+            json_mode,
+            "server_error",
+            f"Could not resolve cluster '{selector}' by name or index. Pass the cluster id.",
+        )
+    if any(c.id == selector for c in clusters):
+        return selector
+    matches = [c for c in clusters if c.display_name == selector]
+    if not matches and selector.isascii() and selector.isdigit():
+        if 1 <= int(selector) <= len(clusters):
+            matches = [clusters[int(selector) - 1]]
+    if len(matches) > 1:
+        _fail(
+            json_mode,
+            "ambiguous_cluster",
+            f"'{selector}' matches multiple clusters. "
+            "Use its 1-based index from `prime factory status` or its id instead.",
+        )
+    if not matches:
+        return selector
+    if matches[0].id is None:
+        _fail(
+            json_mode,
+            "invalid_argument",
+            "This server does not report cluster ids yet; pass the cluster id instead of its name.",
+        )
+    return matches[0].id
+
+
 def node_reboot(
     cluster: str = typer.Argument(
         ..., help="Cluster id, or display name / 1-based index from `prime factory status`"
@@ -134,7 +189,9 @@ def node_reboot(
             f"--confirm '{confirm}' does not match node '{node}'. Nothing was requested.",
         )
 
-    cluster_id = _resolve_cluster_id(cluster, team, json_mode)
+    # A cluster id needs no `prime factory status` lookup (1.5s warm, 13s cold).
+    guessed = bool(CLUSTER_ID.fullmatch(cluster))
+    cluster_id = cluster if guessed else _resolve_cluster_id(cluster, team, json_mode)
     target = cluster if cluster == cluster_id else f"{cluster} ({cluster_id})"
 
     err_console.print(
@@ -159,8 +216,19 @@ def node_reboot(
                 f"'{typed}' does not match node '{node}'. Nothing was requested.",
             )
 
+    client = FactoryNodeRebootClient(APIClient())
     try:
-        response = FactoryNodeRebootClient(APIClient()).request_reboot(cluster_id, node, node)
+        try:
+            response = client.request_reboot(cluster_id, node, node)
+        except NodeRebootRequestError as e:
+            # An id-shaped selector skipped the lookup; a 404 changed nothing on
+            # the server, so it is safe to resolve it as a name and send again.
+            if not guessed or e.status_code != 404:
+                raise
+            resolved = _resolve_cluster_id(cluster, team, json_mode)
+            if resolved == cluster_id:
+                raise
+            response = client.request_reboot(resolved, node, node)
     except UnauthorizedError as e:
         _fail(json_mode, "unauthorized", str(e))
     except NodeRebootRequestError as e:

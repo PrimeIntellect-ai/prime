@@ -75,7 +75,7 @@ $ prime factory reboot research-h100 gpu-node-07 --confirm gpu-node-07 --json
 | 2 | `invalid_argument`, `ambiguous_cluster`, `confirmation_mismatch`, `bad_request` | Invalid usage, the confirmation did not match, or the node cannot be rebooted (control-plane nodes) |
 | 3 | `not_found` | Cluster or node not found, or you are not a member of the cluster's team |
 | 4 | `unauthorized`, `forbidden` | The API key is not authorized, or you are not a team admin |
-| 5 | `cluster_unreachable` | The cluster could not be reached; try again in a few minutes |
+| 5 | `cluster_unreachable` | The cluster, or the cluster lookup by name or index, could not be reached; try again in a few minutes |
 | 6 | `already_pending` | A reboot is already pending for this node |
 
 A mismatched `--confirm` or typed name is refused before any request is sent. The server checks the confirmation again.

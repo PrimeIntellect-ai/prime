@@ -2081,8 +2081,9 @@ def test_train_non_bool_on_demand_in_toml_fails_before_dispatch(
     result = _pin_dispatch(tmp_path, toml_extra=f"on_demand = {value}\n")
 
     assert result.exit_code == 1, result.output
-    assert "on_demand in" in result.output
-    assert "must be true or false" in result.output
+    plain = " ".join(result.output.split())
+    assert "on_demand in" in plain
+    assert "must be true or false" in plain
     assert captured == []
 
 
@@ -2152,8 +2153,9 @@ def test_train_on_demand_json_keeps_stdout_clean(monkeypatch, tmp_path: Path) ->
 
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["run"]["onDemand"] is True
-    assert "billed per GPU-hour" in " ".join(result.stderr.split())
-    assert "not honored" not in result.stderr
+    stderr = " ".join(result.stderr.split())
+    assert "billed per GPU-hour" in stderr
+    assert "not honored" not in stderr
 
 
 @pytest.mark.parametrize("output", ["table", "json"])
@@ -2175,7 +2177,7 @@ def test_train_on_demand_unhonored_by_an_older_backend_warns(
     if output == "json":
         assert json.loads(result.stdout) == {"run": {"runId": "r1"}}
     else:
-        assert "not honored" not in result.stdout
+        assert "not honored" not in " ".join(result.stdout.split())
 
 
 def test_train_on_demand_rejected_by_an_older_backend_shows_the_error(
@@ -2187,8 +2189,9 @@ def test_train_on_demand_rejected_by_an_older_backend_shows_the_error(
     result = _pin_dispatch(tmp_path, "--on-demand")
 
     assert result.exit_code == 1, result.output
-    assert detail in result.output
-    assert "not honored" not in result.output
+    plain = " ".join(result.output.split())
+    assert detail in plain
+    assert "not honored" not in plain
 
 
 def _mock_resume_post(monkeypatch, response: dict[str, Any]) -> list[tuple[str, Any]]:
@@ -2253,4 +2256,4 @@ def test_train_validate_rejects_non_bool_on_demand(tmp_path: Path) -> None:
     result = runner.invoke(app, ["train", "validate", str(cfg)], env=TEST_ENV)
 
     assert result.exit_code == 1, result.output
-    assert "must be true or false" in result.output
+    assert "must be true or false" in " ".join(result.output.split())

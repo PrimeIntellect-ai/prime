@@ -1361,6 +1361,8 @@ def test_sandbox_create_vm_supports_idle_timeout_with_unlimited_lifetime(
             "-1",
             "--idle-timeout-minutes",
             "10",
+            "--idle-action",
+            "pause",
             "--yes",
         ],
     )
@@ -1368,8 +1370,10 @@ def test_sandbox_create_vm_supports_idle_timeout_with_unlimited_lifetime(
     output = strip_ansi(result.output)
     assert result.exit_code == 0, result.output
     assert "Idle Timeout: 10 minutes" in output
+    assert "Idle Action: pause" in output
     assert captured["request"].timeout_minutes == -1
     assert captured["request"].idle_timeout_minutes == 10
+    assert captured["request"].idle_action == "pause"
 
 
 def test_sandbox_delete_by_label_scopes_to_caller(

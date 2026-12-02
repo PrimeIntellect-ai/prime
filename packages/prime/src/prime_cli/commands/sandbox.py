@@ -218,6 +218,7 @@ def _format_sandbox_for_details(sandbox: Sandbox) -> Dict[str, Any]:
         # raising AttributeError. The SDK floor will be bumped in a follow-up
         # release PR.
         "idle_timeout_minutes": getattr(sandbox, "idle_timeout_minutes", None),
+        "idle_action": getattr(sandbox, "idle_action", None),
         "termination_reason": getattr(sandbox, "termination_reason", None),
         "labels": sandbox.labels,
         "created_at": iso_timestamp(sandbox.created_at),
@@ -428,6 +429,7 @@ def get(
             table.add_row("Timeout (minutes)", str(sandbox_data["timeout_minutes"]))
             if sandbox_data.get("idle_timeout_minutes") is not None:
                 table.add_row("Idle Timeout (minutes)", str(sandbox_data["idle_timeout_minutes"]))
+                table.add_row("Idle Action", sandbox_data.get("idle_action") or "terminate")
             if sandbox_data.get("termination_reason"):
                 table.add_row("Termination Reason", sandbox_data["termination_reason"])
 
@@ -1513,6 +1515,16 @@ def create(
             "/read-file operation is active for this many minutes. Disabled by default."
         ),
     ),
+    idle_action: Optional[str] = typer.Option(
+        None,
+        "--idle-action",
+        click_type=click.Choice(["terminate", "pause"]),
+        help=(
+            "What the idle timeout does: terminate (default) or pause. A paused "
+            "sandbox resumes automatically on the next SDK exec or file operation. "
+            "Requires --idle-timeout-minutes."
+        ),
+    ),
     team_id: Optional[str] = typer.Option(
         None, help="Team ID (uses config team_id if not specified)"
     ),
@@ -1617,6 +1629,9 @@ def create(
             )
             raise typer.Exit(1)
 
+        if idle_action == "pause" and idle_timeout_minutes is None:
+            console.print("[red]--idle-action pause requires --idle-timeout-minutes.[/red]")
+            raise typer.Exit(1)
         if idle_timeout_minutes is not None:
             if idle_timeout_minutes < 1:
                 console.print("[red]--idle-timeout-minutes must be at least 1.[/red]")
@@ -1658,6 +1673,14 @@ def create(
                     "[yellow]Warning:[/yellow] installed prime-sandboxes SDK "
                     "does not support --idle-timeout-minutes; ignoring."
                 )
+        if idle_action is not None:
+            # Unlike the idle timeout, a dropped "pause" would terminate the sandbox.
+            if "idle_action" not in CreateSandboxRequest.model_fields:
+                console.print(
+                    "[red]Installed prime-sandboxes SDK does not support --idle-action.[/red]"
+                )
+                raise typer.Exit(1)
+            request_kwargs["idle_action"] = idle_action
 
         # Reject conflicting flags locally before any API request.
         if network_allow is not None and network_deny is not None:
@@ -1742,6 +1765,7 @@ def create(
         # accepted it; otherwise we'd display a value the backend never sees.
         if idle_timeout_minutes is not None and "idle_timeout_minutes" in request_kwargs:
             console.print(f"Idle Timeout: {idle_timeout_minutes} minutes")
+            console.print(f"Idle Action: {idle_action or 'terminate'}")
         # SandboxClient.create auto-populates the request's team from
         # config (env > file) when the flag is absent; mirror it here.
         resolved_team_id = team_id or base_client.config.team_id

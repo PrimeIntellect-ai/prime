@@ -361,3 +361,29 @@ def test_reboot_lookup_failure_hides_backend_detail(monkeypatch: pytest.MonkeyPa
     assert "upstream" not in out
     assert "kubernetes" not in out
     assert server.reboot_requests == []
+
+
+def test_reboot_lookup_failure_does_not_send_a_display_name_as_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _install(monkeypatch)
+    server.status = httpx.Response(503, json={"detail": "Failed to retrieve factory status"})
+
+    result = _invoke(["research-h100", NODE, "--confirm", NODE])
+
+    assert result.exit_code == 5
+    assert "Could not look up cluster 'research-h100'" in _out(result)
+    assert server.reboot_requests == []
+
+
+def test_reboot_not_found_without_team_explains_name_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _install(monkeypatch, team_id=None)
+
+    result = _invoke(["research-h100", NODE, "--confirm", NODE])
+
+    assert result.exit_code == 3
+    assert "No team is selected" in _out(result)
+    assert "prime switch" in _out(result)
+    assert server.status_requests == []

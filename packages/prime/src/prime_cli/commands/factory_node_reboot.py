@@ -16,7 +16,7 @@ from ..client import APIClient, APIError
 from ..core import Config
 from ..core.client import APITimeoutError, ServerError, UnauthorizedError
 from ..utils import get_console, json_output_help, output_data_as_json
-from .factory_clusters import CLUSTER_ID, ID_LIKE
+from .factory_clusters import CLUSTER_ID
 
 console = get_console()
 
@@ -62,7 +62,9 @@ def _fail(json_mode: bool, code: str, message: str) -> NoReturn:
     raise typer.Exit(ERROR_EXIT_CODES[code])
 
 
-def _request_error(error: NodeRebootRequestError, cluster: str, node: str) -> tuple[str, str]:
+def _request_error(
+    error: NodeRebootRequestError, cluster: str, node: str, has_team: bool = True
+) -> tuple[str, str]:
     """``(code, message)`` for a refused request.
 
     Only the API's own ``detail`` sentence is shown, and never for 5xx, where
@@ -74,6 +76,14 @@ def _request_error(error: NodeRebootRequestError, cluster: str, node: str) -> tu
     if status == 403:
         return "forbidden", detail or "Only team admins can reboot nodes."
     if status == 404:
+        if not has_team:
+            # Without a team the selector went to the server as an id: display
+            # names and indexes only exist in the team-scoped `prime factory status`.
+            return "not_found", (
+                f"Cluster '{cluster}' or its node '{node}' was not found. No team is "
+                "selected, so a display name or index can't be resolved — run "
+                "`prime switch` to select a team, or pass --team <team_id>."
+            )
         return "not_found", (
             f"Cluster '{cluster}' or its node '{node}' was not found, or you are not a "
             "member of the cluster's team. Run `prime factory nodes` to see your nodes."
@@ -91,7 +101,7 @@ def _resolve_cluster_id(selector: str, team: Optional[str], json_mode: bool) -> 
     """Map a display name or 1-based index from `prime factory status` to a cluster id.
 
     Anything that doesn't match (or no team context) is passed through as an id.
-    A failed lookup passes through only a selector that could be an id; otherwise
+    A failed lookup passes through only a cuid-shaped selector; otherwise
     it fails with fixed wording, never the status endpoint's own text.
     """
     team_id = team or Config().team_id
@@ -102,7 +112,7 @@ def _resolve_cluster_id(selector: str, team: Optional[str], json_mode: bool) -> 
     except UnauthorizedError as e:
         _fail(json_mode, "unauthorized", str(e))
     except APIError as e:
-        if ID_LIKE.fullmatch(selector) and not selector.isdigit():
+        if CLUSTER_ID.fullmatch(selector):
             return selector
         if isinstance(e, (ServerError, APITimeoutError)):
             _fail(
@@ -239,7 +249,7 @@ def node_reboot(
                 "The request timed out; the reboot may still have been requested. Check "
                 "`prime factory nodes` before retrying (a repeat request reports it as pending).",
             )
-        _fail(json_mode, *_request_error(e, cluster, node))
+        _fail(json_mode, *_request_error(e, cluster, node, bool(team or Config().team_id)))
     except APIError as e:
         _fail(json_mode, "server_error", str(e))
 

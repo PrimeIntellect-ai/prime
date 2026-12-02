@@ -3,15 +3,19 @@
 Contract: ``POST /api/v1/model-factory/clusters/{cluster_id}/nodes/{node_name}/reboot``
 with body ``{"confirmNodeName": <node_name>}``; a 200 carries
 ``{"nodeName", "requestedAt"}``. github.com/PrimeIntellect-ai/platform PR #8988.
+Auth: an owner-issued API key with the ``factory:write`` scope, whose user is an
+ADMIN of the cluster's team; rate limited to 10 requests per minute.
 
 The server only marks the node; the cluster's own maintenance flow drains it
 from Slurm and Kubernetes, reboots it and re-validates it. Status codes:
 
+- 401: no or invalid key, a system-issued key, or no ``factory:write`` scope
 - 400: the confirmation is missing or differs from the node name, or the node
   cannot be rebooted (a control-plane node)
-- 403: the caller is a member of the cluster's team but not a team admin
+- 403: the caller is a member of the cluster's team but not a team admin, or banned
 - 404: unknown cluster or node, or not a member of the cluster's team
 - 409: a reboot is already pending for this node
+- 429: rate limited
 - 503: the cluster could not be reached
 """
 

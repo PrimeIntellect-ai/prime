@@ -14,7 +14,10 @@ The flow respects maintenance windows. It can take up to about 15 minutes for th
 
 **Requirements:**
 - Team admin of the team the cluster is dedicated to
+- An owner-issued API key with the `factory:write` scope (system-issued keys, such as a hosted run's own key, are refused)
 - The exact node name, typed again to confirm
+
+Requests are rate limited to 10 per minute.
 
 **API Contract:** Based on [platform PR #8988](https://github.com/PrimeIntellect-ai/platform/pull/8988)
 
@@ -71,10 +74,10 @@ $ prime factory reboot research-h100 gpu-node-07 --confirm gpu-node-07 --json
 | Exit code | JSON `error.code` | Meaning |
 |---|---|---|
 | 0 | — | Reboot requested; it is now pending |
-| 1 | `server_error`, `cancelled` | Other error, or the prompt was cancelled |
+| 1 | `server_error`, `cancelled`, `rate_limited` | Other error, the prompt was cancelled, or more than 10 requests in a minute |
 | 2 | `invalid_argument`, `ambiguous_cluster`, `confirmation_mismatch`, `bad_request` | Invalid usage, the confirmation did not match, or the node cannot be rebooted (control-plane nodes) |
 | 3 | `not_found` | Cluster or node not found, or you are not a member of the cluster's team |
-| 4 | `unauthorized`, `forbidden` | The API key is not authorized, or you are not a team admin |
+| 4 | `unauthorized`, `forbidden` | The API key is invalid, system-issued or lacks `factory:write`, or you are not a team admin |
 | 5 | `cluster_unreachable` | The cluster, or the cluster lookup by name or index, could not be reached; try again in a few minutes |
 | 6 | `already_pending` | A reboot is already pending for this node |
 
@@ -89,6 +92,13 @@ POST /api/v1/model-factory/clusters/{cluster_id}/nodes/{node_name}/reboot
 {"confirmNodeName": "<node_name>"}
 
 200 {"nodeName": "<node_name>", "requestedAt": "<ISO 8601 UTC>"}
+400 confirmation missing or mismatched, or a control-plane node
+401 no or invalid key, a system-issued key, or no factory:write scope
+403 a member of the cluster's team without the ADMIN role (or a banned user)
+404 unknown cluster or node, or outside the cluster's team
+409 a reboot is already pending
+429 rate limited
+503 the cluster could not be reached; nothing changed
 ```
 
 ## See Also

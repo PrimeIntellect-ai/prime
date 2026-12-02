@@ -25,8 +25,9 @@ REBOOT_JSON_HELP = json_output_help(
     "requestedAt: when the reboot was requested (ISO 8601 UTC); the reboot is pending",
     "Errors go to stderr as {error: {code, message}}; code: invalid_argument,",
     "  ambiguous_cluster, confirmation_mismatch, cancelled, bad_request, not_found,",
-    "  unauthorized, forbidden, already_pending, cluster_unreachable, server_error",
-    "Exit codes (all output modes): 0 requested, 1 other error or cancelled,",
+    "  unauthorized, forbidden, already_pending, cluster_unreachable, rate_limited,",
+    "  server_error",
+    "Exit codes (all output modes): 0 requested, 1 other error, cancelled or rate limited,",
     "  2 invalid usage or confirmation mismatch, 3 cluster/node not found or no access,",
     "  4 unauthorized or not a team admin, 5 cluster unreachable, 6 reboot already pending",
 )
@@ -42,6 +43,7 @@ ERROR_EXIT_CODES = {
     "forbidden": 4,
     "cluster_unreachable": 5,
     "already_pending": 6,
+    "rate_limited": 1,
     "server_error": 1,
 }
 
@@ -92,6 +94,8 @@ def _request_error(
         return "already_pending", detail or "A reboot is already pending for this node."
     if status is not None and status >= 500:
         return "cluster_unreachable", UNREACHABLE_MESSAGE
+    if status == 429:
+        return "rate_limited", "Too many reboot requests. Wait a minute and try again."
     if status is not None:
         return "server_error", f"The reboot could not be requested (HTTP {status})."
     return "server_error", "The reboot could not be requested. Try again in a few minutes."
@@ -240,7 +244,11 @@ def node_reboot(
                 raise
             response = client.request_reboot(resolved, node, node)
     except UnauthorizedError as e:
-        _fail(json_mode, "unauthorized", str(e))
+        _fail(
+            json_mode,
+            "unauthorized",
+            f"{e} Node reboots need an owner-issued API key with the factory:write scope.",
+        )
     except NodeRebootRequestError as e:
         if isinstance(e.__cause__, APITimeoutError):
             _fail(

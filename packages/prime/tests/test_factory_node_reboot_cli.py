@@ -387,3 +387,21 @@ def test_reboot_not_found_without_team_explains_name_resolution(
     assert "No team is selected" in _out(result)
     assert "prime switch" in _out(result)
     assert server.status_requests == []
+
+
+def test_reboot_unauthorized_names_the_write_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, httpx.Response(401, json={"detail": "Insufficient scope"}))
+
+    result = _invoke([CLUSTER_ID, NODE, "--confirm", NODE])
+
+    assert result.exit_code == 4
+    assert "factory:write" in _out(result)
+
+
+def test_reboot_rate_limited(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, httpx.Response(429, json={"detail": "Rate limit exceeded"}))
+
+    result = _invoke([CLUSTER_ID, NODE, "--confirm", NODE])
+
+    assert result.exit_code == 1
+    assert "Too many reboot requests" in _out(result)

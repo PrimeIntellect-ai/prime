@@ -193,6 +193,15 @@ def test_idle_timeout_is_supported():
     assert request.idle_timeout_minutes == 10
 
 
+def test_idle_action_pause_requires_idle_timeout():
+    with pytest.raises(ValidationError, match="requires idle_timeout_minutes"):
+        CreateSandboxRequest(name="s", docker_image="python:3.11-slim", idle_action="pause")
+    request = CreateSandboxRequest(
+        name="s", docker_image="python:3.11-slim", idle_timeout_minutes=10, idle_action="pause"
+    )
+    assert request.model_dump(exclude_none=True)["idle_action"] == "pause"
+
+
 def test_sandbox_status_enum():
     """Test SandboxStatus enum values"""
     assert SandboxStatus.PENDING == "PENDING"

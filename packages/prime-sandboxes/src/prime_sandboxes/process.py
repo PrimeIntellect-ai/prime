@@ -441,7 +441,9 @@ class AsyncSandboxProcess:
                     f"Process output replay unavailable: {error.message}"
                 )
             elif isinstance(error, ConnectError):
+                cause = error
                 error = APIError(f"process stream RPC failed ({error.code.value}): {error.message}")
+                error.__cause__ = cause
             # Replay can fail before the first PID is delivered. The session
             # may still be running remotely, so aclose must signal it by UUID.
             if isinstance(error, ProcessOutputLostError):

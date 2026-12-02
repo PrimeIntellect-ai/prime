@@ -504,6 +504,8 @@ class Sandbox(BaseModel):
     status: str
     timeout_minutes: int = Field(..., alias="timeoutMinutes")
     idle_timeout_minutes: Optional[int] = Field(None, alias="idleTimeoutMinutes")
+    # "terminate" or "pause"; absent from older servers, which always terminate.
+    idle_action: Optional[str] = Field(None, alias="idleAction")
     termination_reason: Optional[str] = Field(None, alias="terminationReason")
     environment_vars: Optional[Dict[str, Any]] = Field(None, alias="environmentVars")
     secrets: Optional[Dict[str, Any]] = Field(None, alias="secrets")
@@ -780,6 +782,9 @@ class CreateSandboxRequest(BaseModel):
     network_rules: Optional[Dict[str, HeaderRule]] = None
     timeout_minutes: int = 60
     idle_timeout_minutes: Optional[int] = None
+    # What the idle timeout does: None or "terminate" ends the sandbox; "pause"
+    # pauses it, and gateway calls on the SDK resume it on demand.
+    idle_action: Optional[Literal["terminate", "pause"]] = None
     environment_vars: Optional[Dict[str, str]] = None
     secrets: Optional[Dict[str, str]] = None
     labels: List[str] = Field(default_factory=list)
@@ -827,6 +832,8 @@ class CreateSandboxRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_idle_timeout(self) -> "CreateSandboxRequest":
+        if self.idle_action == "pause" and self.idle_timeout_minutes is None:
+            raise ValueError('idle_action="pause" requires idle_timeout_minutes')
         if self.idle_timeout_minutes is None:
             return self
         if self.idle_timeout_minutes < 1:

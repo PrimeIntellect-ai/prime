@@ -2042,6 +2042,32 @@ def _is_gateway_sandbox_terminated(response: httpx.Response) -> bool:
     return isinstance(body, dict) and body.get("error") == "sandbox_terminated"
 
 
+# How long a call refused mid idle-pause waits for the pause to complete.
+_IDLE_PAUSE_SETTLE_SECONDS = 120
+
+
+def _is_sandbox_paused_error(error: BaseException) -> bool:
+    """Whether the gateway refused a data-plane call because the sandbox is paused.
+
+    HTTP routes answer 409 with error "sandbox_paused". Connect clients keep only
+    the code and message of that body, so RPCs are matched on both."""
+    for exc in _exception_chain(error):
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 409:
+            try:
+                body = exc.response.json()
+            except Exception:
+                continue
+            if isinstance(body, dict) and body.get("error") == "sandbox_paused":
+                return True
+        if (
+            isinstance(exc, ConnectError)
+            and exc.code == Code.FAILED_PRECONDITION
+            and "sandbox is paused" in (exc.message or "")
+        ):
+            return True
+    return False
+
+
 def _raise_sandbox_gone(
     sandbox_id: str,
     ctx: dict,
@@ -2679,6 +2705,8 @@ class SandboxClient:
 
         Returns True and sleeps if should retry, raises appropriate error otherwise.
         """
+        if self._resume_if_idle_paused(sandbox_id, error):
+            return True
         ctx = self._get_sandbox_error_context(sandbox_id)
         if ctx["status"] == "RUNNING":
             if attempt < MAX_409_RETRIES - 1:
@@ -2708,6 +2736,33 @@ class SandboxClient:
         if reauthed:
             return False
         self._auth_cache.invalidate(sandbox_id)
+        return True
+
+    def _resume_if_idle_paused(self, sandbox_id: str, error: BaseException) -> bool:
+        """Resume a sandbox its idle timeout paused, so the refused call can be retried.
+
+        True once the sandbox is RUNNING again. False when ``error`` is not the
+        gateway's sandbox_paused refusal or the sandbox's idle_action is not
+        "pause"; the caller then surfaces the error as before."""
+        if not _is_sandbox_paused_error(error):
+            return False
+        sandbox = self.get(sandbox_id)
+        if sandbox.idle_action != "pause" or sandbox.status not in ("PAUSED", "RUNNING"):
+            return False
+        # The gateway refuses calls as soon as the pause starts, while the
+        # sandbox still reads RUNNING until the pause completes.
+        deadline = time.monotonic() + _IDLE_PAUSE_SETTLE_SECONDS
+        while sandbox.status == "RUNNING" and time.monotonic() < deadline:
+            time.sleep(2)
+            sandbox = self.get(sandbox_id)
+        if sandbox.status == "PAUSED":
+            try:
+                self.resume(sandbox_id)
+            except APIError as resume_error:
+                # 409: a concurrent caller's resume already moved it out of PAUSED.
+                if not str(resume_error).startswith("HTTP 409"):
+                    raise
+            self.wait_for_resume(sandbox_id)
         return True
 
     def clear_auth_cache(self) -> None:
@@ -3668,6 +3723,7 @@ class SandboxClient:
     ) -> List[LocalhostForward]:
         """GET (payload None) or POST sandboxd's local-forwards through the gateway."""
         reauthed = False
+        resumed = False
         while True:
             auth = self._auth_cache.get_or_refresh(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
@@ -3687,6 +3743,9 @@ class SandboxClient:
                     )
                 if e.response.status_code == 401 and self._should_retry_401(sandbox_id, reauthed):
                     reauthed = True
+                    continue
+                if not resumed and self._resume_if_idle_paused(sandbox_id, e):
+                    resumed = True
                     continue
                 _raise_local_forwards_error(sandbox_id, e)
             except httpx.RequestError as e:
@@ -3773,6 +3832,7 @@ class SandboxClient:
         )
 
         reauthed = False
+        resumed = False
         while True:
             auth = self._auth_cache.get_or_refresh(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
@@ -3823,6 +3883,9 @@ class SandboxClient:
                     and self._should_retry_401(sandbox_id, reauthed)
                 ):
                     reauthed = True
+                    continue
+                if not resumed and self._resume_if_idle_paused(sandbox_id, e):
+                    resumed = True
                     continue
 
                 if e.code == Code.DEADLINE_EXCEEDED:
@@ -4929,6 +4992,8 @@ class AsyncSandboxClient:
 
         Returns True and sleeps if should retry, raises appropriate error otherwise.
         """
+        if await self._resume_if_idle_paused(sandbox_id, error):
+            return True
         ctx = await self._get_sandbox_error_context(sandbox_id)
         if ctx["status"] == "RUNNING":
             if attempt < MAX_409_RETRIES - 1:
@@ -4958,6 +5023,33 @@ class AsyncSandboxClient:
         if reauthed:
             return False
         await self._auth_cache.invalidate(sandbox_id)
+        return True
+
+    async def _resume_if_idle_paused(self, sandbox_id: str, error: BaseException) -> bool:
+        """Resume a sandbox its idle timeout paused, so the refused call can be retried.
+
+        True once the sandbox is RUNNING again. False when ``error`` is not the
+        gateway's sandbox_paused refusal or the sandbox's idle_action is not
+        "pause"; the caller then surfaces the error as before."""
+        if not _is_sandbox_paused_error(error):
+            return False
+        sandbox = await self.get(sandbox_id)
+        if sandbox.idle_action != "pause" or sandbox.status not in ("PAUSED", "RUNNING"):
+            return False
+        # The gateway refuses calls as soon as the pause starts, while the
+        # sandbox still reads RUNNING until the pause completes.
+        deadline = time.monotonic() + _IDLE_PAUSE_SETTLE_SECONDS
+        while sandbox.status == "RUNNING" and time.monotonic() < deadline:
+            await asyncio.sleep(2)
+            sandbox = await self.get(sandbox_id)
+        if sandbox.status == "PAUSED":
+            try:
+                await self.resume(sandbox_id)
+            except APIError as resume_error:
+                # 409: a concurrent caller's resume already moved it out of PAUSED.
+                if not str(resume_error).startswith("HTTP 409"):
+                    raise
+            await self.wait_for_resume(sandbox_id)
         return True
 
     async def clear_auth_cache(self) -> None:
@@ -5935,6 +6027,7 @@ class AsyncSandboxClient:
     ) -> List[LocalhostForward]:
         """GET (payload None) or POST sandboxd's local-forwards through the gateway."""
         reauthed = False
+        resumed = False
         while True:
             auth = await self._auth_cache.get_or_refresh(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
@@ -5958,6 +6051,9 @@ class AsyncSandboxClient:
                     sandbox_id, reauthed
                 ):
                     reauthed = True
+                    continue
+                if not resumed and await self._resume_if_idle_paused(sandbox_id, e):
+                    resumed = True
                     continue
                 _raise_local_forwards_error(sandbox_id, e)
             except httpx.RequestError as e:
@@ -6075,6 +6171,12 @@ class AsyncSandboxClient:
             after_sequence=0,
             user=user,
         )
+        try:
+            return await self._live_process(sandbox_id, session_uuid, timeout_ms, start=request)
+        except APIError as error:
+            if not await self._resume_if_idle_paused(sandbox_id, error):
+                raise
+        # Same session_uuid: Start is create-or-attach, so the retry cannot spawn twice.
         return await self._live_process(sandbox_id, session_uuid, timeout_ms, start=request)
 
     async def attach_process(
@@ -6099,6 +6201,11 @@ class AsyncSandboxClient:
             if timeout is None
             else min(timeout * 1000, _LIVE_PROCESS_NO_TIMEOUT_MS)
         )
+        try:
+            return await self._live_process(sandbox_id, session_uuid, timeout_ms)
+        except APIError as error:
+            if not await self._resume_if_idle_paused(sandbox_id, error):
+                raise
         return await self._live_process(sandbox_id, session_uuid, timeout_ms)
 
     async def _live_process(
@@ -6192,6 +6299,7 @@ class AsyncSandboxClient:
                 method = COMMAND_SESSION_START_RPC_METHOD
                 reattach_request = start
             reauthed = False
+            resumed = False
             while True:
                 auth = await self._auth_cache.get_or_refresh(sandbox_id)
                 base_url = f"{auth['gateway_url'].rstrip('/')}/{auth['user_ns']}/{auth['job_id']}"
@@ -6216,6 +6324,9 @@ class AsyncSandboxClient:
                         sandbox_id, reauthed
                     ):
                         reauthed = True
+                        continue
+                    if not resumed and await self._resume_if_idle_paused(sandbox_id, error):
+                        resumed = True
                         continue
                     raise
                 finally:
@@ -6254,6 +6365,7 @@ class AsyncSandboxClient:
         key without repeating it.
         """
         reauthed = False
+        resumed = False
         failures = 0
         # Not a tenacity policy like _gateway_retry: the one-shot 401 reauth
         # must retry without consuming a transient attempt, which a decorator's
@@ -6289,6 +6401,9 @@ class AsyncSandboxClient:
                     ):
                         reauthed = True
                         continue
+                    if not resumed and await self._resume_if_idle_paused(sandbox_id, error):
+                        resumed = True
+                        continue
                     failures += 1
                     if failures < _PROCESS_CONTROL_RPC_ATTEMPTS and is_transient_control_fault(
                         error
@@ -6323,6 +6438,7 @@ class AsyncSandboxClient:
         )
 
         reauthed = False
+        resumed = False
         while True:
             auth = await self._auth_cache.get_or_refresh(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
@@ -6374,6 +6490,9 @@ class AsyncSandboxClient:
                     and await self._should_retry_401(sandbox_id, reauthed)
                 ):
                     reauthed = True
+                    continue
+                if not resumed and await self._resume_if_idle_paused(sandbox_id, e):
+                    resumed = True
                     continue
 
                 if e.code == Code.DEADLINE_EXCEEDED:

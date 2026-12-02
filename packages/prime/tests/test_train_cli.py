@@ -2253,4 +2253,5 @@ def test_train_validate_rejects_non_bool_on_demand(tmp_path: Path) -> None:
     result = runner.invoke(app, ["train", "validate", str(cfg)], env=TEST_ENV)
 
     assert result.exit_code == 1, result.output
-    assert "must be true or false" in result.output
+    # The message wraps at the temp path, whose length varies by machine.
+    assert "must be true or false" in " ".join(result.output.split())

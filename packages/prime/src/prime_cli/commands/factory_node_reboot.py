@@ -1,12 +1,12 @@
 """`prime factory reboot` — request a graceful reboot of one cluster node."""
 
 import json
-from typing import NoReturn, Optional
+from typing import NoReturn, Optional, Tuple
 
 import typer
 from rich.markup import escape
 
-from ..api.factory import FactoryClient
+from ..api.factory import FactoryClient, FactoryCluster
 from ..api.factory_node_reboot import (
     FactoryNodeRebootClient,
     NodeRebootRequestError,
@@ -25,11 +25,12 @@ REBOOT_JSON_HELP = json_output_help(
     "requestedAt: when the reboot was requested (ISO 8601 UTC); the reboot is pending",
     "Errors go to stderr as {error: {code, message}}; code: invalid_argument,",
     "  ambiguous_cluster, confirmation_mismatch, cancelled, bad_request, not_found,",
-    "  unauthorized, forbidden, already_pending, cluster_unreachable, rate_limited,",
-    "  server_error",
+    "  unauthorized, forbidden, already_pending, not_supported, cluster_unreachable,",
+    "  rate_limited, server_error",
     "Exit codes (all output modes): 0 requested, 1 other error, cancelled or rate limited,",
     "  2 invalid usage or confirmation mismatch, 3 cluster/node not found or no access,",
-    "  4 unauthorized or not a team admin, 5 cluster unreachable, 6 reboot already pending",
+    "  4 unauthorized or not a team admin, 5 cluster unreachable, 6 reboot already pending,",
+    "  7 node reboot not available on this cluster",
 )
 
 ERROR_EXIT_CODES = {
@@ -43,6 +44,7 @@ ERROR_EXIT_CODES = {
     "forbidden": 4,
     "cluster_unreachable": 5,
     "already_pending": 6,
+    "not_supported": 7,
     "rate_limited": 1,
     "server_error": 1,
 }
@@ -53,6 +55,10 @@ GRACEFUL_NOTE = (
     "It can take up to about 15 minutes for the reboot to start."
 )
 UNREACHABLE_MESSAGE = "The cluster could not be reached. Try again in a few minutes."
+
+
+def _not_supported_message(cluster: str) -> str:
+    return f"Node reboot is not available on cluster '{cluster}'. Nothing was requested."
 
 
 def _fail(json_mode: bool, code: str, message: str) -> NoReturn:
@@ -73,7 +79,10 @@ def _request_error(
     the CLI's fixed wording stands in for whatever the server or cluster said.
     """
     status, detail = error.status_code, error.api_message
-    if status == 400 or status == 422:
+    if status == 422:
+        # The route's one 422: the cluster does not advertise node reboot.
+        return "not_supported", _not_supported_message(cluster)
+    if status == 400:
         return "bad_request", detail or "This node can't be rebooted from here."
     if status == 403:
         return "forbidden", detail or "Only team admins can reboot nodes."
@@ -101,8 +110,12 @@ def _request_error(
     return "server_error", "The reboot could not be requested. Try again in a few minutes."
 
 
-def _resolve_cluster_id(selector: str, team: Optional[str], json_mode: bool) -> str:
+def _resolve_cluster_id(
+    selector: str, team: Optional[str], json_mode: bool
+) -> Tuple[str, Optional[FactoryCluster]]:
     """Map a display name or 1-based index from `prime factory status` to a cluster id.
+
+    Returns the id and, when the selector matched one, its status entry.
 
     Anything that doesn't match (or no team context) is passed through as an id.
     A failed lookup passes through only a cuid-shaped selector; otherwise
@@ -110,14 +123,14 @@ def _resolve_cluster_id(selector: str, team: Optional[str], json_mode: bool) -> 
     """
     team_id = team or Config().team_id
     if not team_id:
-        return selector
+        return selector, None
     try:
         clusters = FactoryClient(APIClient()).get_status(team_id).clusters
     except UnauthorizedError as e:
         _fail(json_mode, "unauthorized", str(e))
     except APIError as e:
         if CLUSTER_ID.fullmatch(selector):
-            return selector
+            return selector, None
         if isinstance(e, (ServerError, APITimeoutError)):
             _fail(
                 json_mode,
@@ -130,8 +143,9 @@ def _resolve_cluster_id(selector: str, team: Optional[str], json_mode: bool) -> 
             "server_error",
             f"Could not resolve cluster '{selector}' by name or index. Pass the cluster id.",
         )
-    if any(c.id == selector for c in clusters):
-        return selector
+    by_id = [c for c in clusters if c.id == selector]
+    if by_id:
+        return selector, by_id[0]
     matches = [c for c in clusters if c.display_name == selector]
     if not matches and selector.isascii() and selector.isdigit():
         if 1 <= int(selector) <= len(clusters):
@@ -144,14 +158,14 @@ def _resolve_cluster_id(selector: str, team: Optional[str], json_mode: bool) -> 
             "Use its 1-based index from `prime factory status` or its id instead.",
         )
     if not matches:
-        return selector
+        return selector, None
     if matches[0].id is None:
         _fail(
             json_mode,
             "invalid_argument",
             "This server does not report cluster ids yet; pass the cluster id instead of its name.",
         )
-    return matches[0].id
+    return matches[0].id, matches[0]
 
 
 def node_reboot(
@@ -205,7 +219,13 @@ def node_reboot(
 
     # A cluster id needs no `prime factory status` lookup (1.5s warm, 13s cold).
     guessed = bool(CLUSTER_ID.fullmatch(cluster))
-    cluster_id = cluster if guessed else _resolve_cluster_id(cluster, team, json_mode)
+    status_entry: Optional[FactoryCluster] = None
+    if guessed:
+        cluster_id = cluster
+    else:
+        cluster_id, status_entry = _resolve_cluster_id(cluster, team, json_mode)
+    if status_entry is not None and status_entry.reboot_supported is False:
+        _fail(json_mode, "not_supported", _not_supported_message(cluster))
     target = cluster if cluster == cluster_id else f"{cluster} ({cluster_id})"
 
     err_console.print(
@@ -239,7 +259,9 @@ def node_reboot(
             # the server, so it is safe to resolve it as a name and send again.
             if not guessed or e.status_code != 404:
                 raise
-            resolved = _resolve_cluster_id(cluster, team, json_mode)
+            resolved, retry_entry = _resolve_cluster_id(cluster, team, json_mode)
+            if retry_entry is not None and retry_entry.reboot_supported is False:
+                _fail(json_mode, "not_supported", _not_supported_message(cluster))
             if resolved == cluster_id:
                 raise
             response = client.request_reboot(resolved, node, node)

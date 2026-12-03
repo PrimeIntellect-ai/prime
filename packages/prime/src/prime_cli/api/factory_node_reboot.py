@@ -15,6 +15,8 @@ from Slurm and Kubernetes, reboots it and re-validates it. Status codes:
 - 403: the caller is a member of the cluster's team but not a team admin, or banned
 - 404: unknown cluster or node, or not a member of the cluster's team
 - 409: a reboot is already pending for this node
+- 422: node reboot is not available on this cluster (``reboot_supported`` is
+  false on its ``GET /api/v1/factory/status`` entry)
 - 429: rate limited
 - 503: the cluster could not be reached
 """

@@ -27,14 +27,18 @@ STATUS_PATH = "/api/v1/factory/status"
 REQUESTED_AT = "2026-12-02T09:50:00Z"
 
 
-def _status(display_name: str = "research-h100") -> Dict[str, Any]:
-    return {
-        "schema_version": 1,
-        "as_of": "2026-12-02T09:45:00Z",
-        "clusters": [
-            {"id": CLUSTER_ID, "display_name": display_name, "allocations": [], "sources": []}
-        ],
+def _status(
+    display_name: str = "research-h100", reboot_supported: Optional[bool] = None
+) -> Dict[str, Any]:
+    cluster: Dict[str, Any] = {
+        "id": CLUSTER_ID,
+        "display_name": display_name,
+        "allocations": [],
+        "sources": [],
     }
+    if reboot_supported is not None:
+        cluster["reboot_supported"] = reboot_supported
+    return {"schema_version": 1, "as_of": "2026-12-02T09:45:00Z", "clusters": [cluster]}
 
 
 class _StubConfig:
@@ -405,3 +409,64 @@ def test_reboot_rate_limited(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert result.exit_code == 1
     assert "Too many reboot requests" in _out(result)
+
+
+UNSUPPORTED_DETAIL = "Node reboot is not available on this cluster."
+
+
+def test_reboot_fails_fast_when_status_says_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _install(monkeypatch)
+    server.status = httpx.Response(200, json=_status(reboot_supported=False))
+
+    result = _invoke(["research-h100", NODE])
+
+    assert result.exit_code == 7
+    out = _out(result)
+    assert "Node reboot is not available on cluster 'research-h100'" in out
+    assert "Nothing was requested" in out
+    assert "Type the node name" not in out
+    assert server.reboot_requests == []
+
+
+def test_reboot_unsupported_json_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _install(monkeypatch)
+    server.status = httpx.Response(200, json=_status(reboot_supported=False))
+
+    result = _invoke(["1", NODE, "--confirm", NODE, "--json"])
+
+    assert result.exit_code == 7
+    assert result.stdout == ""
+    error = json.loads(result.stderr.strip().splitlines()[-1])
+    assert error["error"]["code"] == "not_supported"
+    assert server.reboot_requests == []
+
+
+def test_reboot_proceeds_when_status_says_supported(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _install(monkeypatch)
+    server.status = httpx.Response(200, json=_status(reboot_supported=True))
+
+    result = _invoke(["research-h100", NODE], input=f"{NODE}\n")
+
+    assert result.exit_code == 0, result.output
+    assert len(server.reboot_requests) == 1
+
+
+def test_reboot_route_422_is_not_supported(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _install(monkeypatch, httpx.Response(422, json={"detail": UNSUPPORTED_DETAIL}))
+
+    result = _invoke([CLUSTER_ID, NODE, "--confirm", NODE])
+
+    assert result.exit_code == 7
+    assert f"Node reboot is not available on cluster '{CLUSTER_ID}'" in _out(result)
+    assert server.status_requests == []
+    assert len(server.reboot_requests) == 1
+
+
+def test_reboot_route_422_json_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, httpx.Response(422, json={"detail": UNSUPPORTED_DETAIL}))
+
+    result = _invoke([CLUSTER_ID, NODE, "--confirm", NODE, "--json"])
+
+    assert result.exit_code == 7
+    error = json.loads(result.stderr.strip().splitlines()[-1])
+    assert error["error"]["code"] == "not_supported"

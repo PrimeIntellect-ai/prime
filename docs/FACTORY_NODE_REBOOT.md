@@ -13,6 +13,7 @@ The reboot is graceful. The CLI only records the request. The cluster's own main
 The flow respects maintenance windows. It can take up to about 15 minutes for the reboot to start. Nothing is power-cycled or forced.
 
 **Requirements:**
+- A cluster that supports node reboot (`reboot_supported` is `true` on its `prime factory status --json` entry)
 - Team admin of the team the cluster is dedicated to
 - An owner-issued API key with the `factory:write` scope (system-issued keys, such as a hosted run's own key, are refused)
 - The exact node name, typed again to confirm
@@ -80,8 +81,11 @@ $ prime factory reboot research-h100 gpu-node-07 --confirm gpu-node-07 --json
 | 4 | `unauthorized`, `forbidden` | The API key is invalid, system-issued or lacks `factory:write`, or you are not a team admin |
 | 5 | `cluster_unreachable` | The cluster, or the cluster lookup by name or index, could not be reached; try again in a few minutes |
 | 6 | `already_pending` | A reboot is already pending for this node |
+| 7 | `not_supported` | Node reboot is not available on this cluster |
 
 A mismatched `--confirm` or typed name is refused before any request is sent. The server checks the confirmation again.
+
+When the cluster is given by display name or index, the CLI already reads `prime factory status`, so a cluster reporting `reboot_supported: false` is refused before the confirmation prompt. A cluster id skips that lookup; the server then answers 422 and the CLI shows the same error.
 
 Only the API's own short message is shown for a refused request. Server and cluster errors (5xx) always show the fixed "The cluster could not be reached" message, never backend or Kubernetes details.
 
@@ -97,6 +101,7 @@ POST /api/v1/model-factory/clusters/{cluster_id}/nodes/{node_name}/reboot
 403 a member of the cluster's team without the ADMIN role (or a banned user)
 404 unknown cluster or node, or outside the cluster's team
 409 a reboot is already pending
+422 node reboot is not available on this cluster (reboot_supported is false)
 429 rate limited
 503 the cluster could not be reached; nothing changed
 ```

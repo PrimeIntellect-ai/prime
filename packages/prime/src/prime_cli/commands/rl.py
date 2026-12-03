@@ -31,8 +31,6 @@ from ..client import (
     APIClient,
     APIError,
     APITimeoutError,
-    MethodNotAllowedError,
-    NotFoundError,
     PaymentRequiredError,
     ServerError,
     UnauthorizedError,
@@ -739,20 +737,6 @@ def _schema_input(config: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in config.items() if k != "name"}
 
 
-def _compiles_online_eval(
-    mode: Optional[str], config: Dict[str, Any], preparation: Dict[str, Any]
-) -> bool:
-    """Whether Platform deploys this config's online evals from the locally
-    compiled artifact. A supervised run's [eval], [inference] and
-    [weight_broadcast] need a Platform that runs them from components; older
-    ones validate those blocks themselves on submission."""
-    from ..utils.training_compiler import SFT_ONLINE_EVAL_KEYS
-
-    if mode in (None, "rl") or not SFT_ONLINE_EVAL_KEYS & config.keys():
-        return True
-    return preparation.get("supervised_online_eval_supported") is True
-
-
 def _dispatch_dedicated_run(
     *,
     raw_cfg: Dict[str, Any],
@@ -782,7 +766,6 @@ def _dispatch_dedicated_run(
     reserves the GPU type; unset, the backend derives the placement."""
     from ..utils.training_compiler import (
         CompilationError,
-        SchemaEnvironmentUnavailable,
         compile_locally,
     )
 
@@ -918,43 +901,24 @@ def _dispatch_dedicated_run(
                 selection["imageTag"] = resolved_image_tag
             if resolved_source_ref:
                 selection["sourceRef"] = resolved_source_ref
-            preparation = None
-            unavailable: Optional[Exception] = None
-            try:
-                preparation = client.prepare_local_validation(selection)
-            # A Platform without /prepare answers 405: the path matches
-            # DELETE /training/runs/{run_id}.
-            except (NotFoundError, MethodNotAllowedError):
-                pass
-            except (ServerError, APITimeoutError) as exc:
-                unavailable = exc
-            if (
-                preparation is not None
-                and preparation.get("submission_supported") is True
-                and _compiles_online_eval(mode, config_payload, preparation)
-            ):
-                if preparation.get("mode") != selection["mode"]:
-                    raise CompilationError("Preparation returned a different training mode.")
-                try:
-                    payload["normalizedConfig"] = compile_locally(
-                        _schema_input(config_payload), preparation
-                    )
-                except SchemaEnvironmentUnavailable as exc:
-                    unavailable = exc
+            # Platform takes a run only as the config the CLI compiled with the run's prime-rl.
+            preparation = client.prepare_local_validation(selection)
+            if preparation.get("submission_supported") is not True:
+                raise CompilationError(
+                    "Platform can't take this run's compiled config: it resolves no prime-rl "
+                    "image for it. Pass --image-tag."
+                )
+            if preparation.get("mode") != selection["mode"]:
+                raise CompilationError("Preparation returned a different training mode.")
+            payload["normalizedConfig"] = compile_locally(
+                _schema_input(config_payload), preparation
+            )
     except (APIError, CompilationError) as exc:
         console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
         raise typer.Exit(1) from exc
 
     if output != "json":
-        if "normalizedConfig" in payload:
-            console.print("[green]✓ Run config validation succeeded[/green]")
-        else:
-            console.print(
-                "[yellow]Local validation is unavailable for this run; "
-                "Platform validates it on submission.[/yellow]"
-            )
-            if unavailable is not None:
-                console.print(f"[dim]{rich_escape(str(unavailable))}[/dim]")
+        console.print("[green]✓ Run config validation succeeded[/green]")
 
     # Surface the image + source pins before the confirmation so a typo'd
     # ref is caught at the prompt, not by a failed dispatch. Skipped for
@@ -1485,13 +1449,6 @@ def validate_training_config(
             console.print(
                 "Environment plugins and deployment policy remain deferred; no run submitted."
             )
-            if not _compiles_online_eval(mode, config, preparation):
-                console.print(
-                    rich_escape(
-                        "Online eval ([eval], [inference], [weight_broadcast]) is validated by "
-                        "Platform when you submit."
-                    )
-                )
             if artifact_out:
                 console.print(f"Artifact written to {artifact_out}.")
     except (APIError, CompilationError, OSError, ValueError, TypeError) as exc:

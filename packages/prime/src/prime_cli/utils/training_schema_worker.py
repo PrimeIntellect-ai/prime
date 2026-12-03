@@ -277,12 +277,10 @@ def normalize(request):
     # Schema launchers normally provide SLURM settings.
     if (data.get("deployment") or {}).get("type") == "multi_node" and "slurm" not in data:
         data["slurm"] = {}
-    # Platforms that run supervised online evals take them as components;
-    # older ones validate the deferred blocks themselves.
-    components_supported = mode != "rl" and request.get("online_eval_components")
-    if components_supported and isinstance(data.get("eval"), dict):
+    # Supervised online evals compile to their own components.
+    if mode != "rl" and isinstance(data.get("eval"), dict):
         config, components = supervised_online_eval(model, data)
-    elif components_supported:
+    elif mode != "rl":
         stray = [key for key in ("inference", "weight_broadcast") if data.get(key) is not None]
         if stray:
             raise ValueError(
@@ -292,11 +290,6 @@ def normalize(request):
             )
         config = model.model_validate(data)
         components = {"trainer": config.model_dump(mode="json")}
-    elif mode != "rl":
-        deferred = {key: data.pop(key) for key in request["sft_online_eval_keys"] if key in data}
-        config = model.model_validate(data)
-        check_deferred_settings(model, data, deferred, mode)
-        components = {"trainer": config.model_dump(mode="json") | deferred}
     else:
         deferred = defer_environments(data.get("orchestrator") or {})
         config = model.model_validate(data)

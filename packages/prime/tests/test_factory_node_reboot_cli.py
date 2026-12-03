@@ -470,3 +470,31 @@ def test_reboot_route_422_json_error(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result.exit_code == 7
     error = json.loads(result.stderr.strip().splitlines()[-1])
     assert error["error"]["code"] == "not_supported"
+
+
+def test_reboot_id_404_on_unsupported_cluster_stays_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _install(monkeypatch, httpx.Response(404, json={"detail": "Node not found"}))
+    server.status = httpx.Response(200, json=_status(reboot_supported=False))
+
+    result = _invoke([CLUSTER_ID, NODE, "--confirm", NODE])
+
+    assert result.exit_code == 3
+    assert "not available" not in _out(result)
+    assert len(server.reboot_requests) == 1
+
+
+def test_reboot_id_shaped_display_name_unsupported_after_404(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _install(monkeypatch)
+    server.status = httpx.Response(
+        200, json=_status(display_name="researchclusterhundred", reboot_supported=False)
+    )
+
+    result = _invoke(["researchclusterhundred", NODE, "--confirm", NODE])
+
+    assert result.exit_code == 7
+    assert "Node reboot is not available on cluster 'researchclusterhundred'" in _out(result)
+    assert len(server.reboot_requests) == 1

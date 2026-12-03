@@ -260,10 +260,10 @@ def node_reboot(
             if not guessed or e.status_code != 404:
                 raise
             resolved, retry_entry = _resolve_cluster_id(cluster, team, json_mode)
-            if retry_entry is not None and retry_entry.reboot_supported is False:
-                _fail(json_mode, "not_supported", _not_supported_message(cluster))
             if resolved == cluster_id:
                 raise
+            if retry_entry is not None and retry_entry.reboot_supported is False:
+                _fail(json_mode, "not_supported", _not_supported_message(cluster))
             response = client.request_reboot(resolved, node, node)
     except UnauthorizedError as e:
         _fail(

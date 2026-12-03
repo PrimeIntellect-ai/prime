@@ -90,6 +90,143 @@ def test_normalization_preserves_selected_schema_fields_without_fft(fake_schema,
     assert len(calls) == (1 if shared_serializer else 0)
 
 
+@pytest.mark.parametrize("serializer", ["prime_rl.utils.config", "prime_rl.configs.base"])
+def test_rl_components_come_from_prime_rls_builders(fake_schema, monkeypatch, serializer):
+    """prime-rl v0.12 builds strict component configs (trainer, orchestrator, engine, router)
+    from the entrypoint; the worker maps engine -> inference and forwards router."""
+    from types import ModuleType
+
+    from prime_cli.utils import training_schema_worker as worker
+
+    entrypoints = ModuleType("prime_rl.configs.entrypoints.rl")
+    entrypoints.RLConfig = sys.modules["prime_rl.configs.rl"].RLConfig
+    monkeypatch.setitem(sys.modules, "prime_rl.configs.entrypoints", ModuleType("entrypoints"))
+    monkeypatch.setitem(sys.modules, "prime_rl.configs.entrypoints.rl", entrypoints)
+    monkeypatch.setitem(sys.modules, "prime_rl.configs.rl", None)
+    if serializer == "prime_rl.configs.base":
+        fake_schema = ModuleType(serializer)
+        monkeypatch.setitem(sys.modules, serializer, fake_schema)
+        monkeypatch.setattr(sys.modules["prime_rl.configs"], "base", fake_schema, raising=False)
+    fake_schema.dump_components = lambda config: {
+        "trainer": {"output_dir": "/data/outputs/run"},
+        "orchestrator": {"output_dir": "/data/outputs/run"},
+        "engine": {"server": {"port": 8100}, "vllm": {"model": "m", "data_parallel_size": 4}},
+        "router": {"port": 8000, "router": {"type": "vllm-router"}},
+    }
+
+    artifact = worker.normalize({"config": {}, "mode": "rl", "schema_commit": "a" * 40})
+
+    assert artifact["components"] == {
+        "trainer": {"output_dir": "/data/outputs/run"},
+        "orchestrator": {"output_dir": "/data/outputs/run"},
+        "inference": {"server": {"port": 8100}, "vllm": {"model": "m", "data_parallel_size": 4}},
+        "router": {"port": 8000, "router": {"type": "vllm-router"}},
+    }
+
+
+def test_legacy_inference_uses_resolved_inference_when_present(fake_schema):
+    from prime_cli.utils import training_schema_worker as worker
+    from pydantic import BaseModel
+
+    class ResolvedInference(BaseModel):
+        vllm: dict = {"data_parallel_size": 4, "enable_lora": True}
+        router: dict | None = {"type": "vllm-router"}
+
+    base = sys.modules["prime_rl.configs.rl"].RLConfig
+
+    class RLWithResolver(base):
+        def resolved_inference(self):
+            return ResolvedInference()
+
+    sys.modules["prime_rl.configs.rl"].RLConfig = RLWithResolver
+    artifact = worker.normalize({"config": {}, "mode": "rl", "schema_commit": "a" * 40})
+    assert artifact["components"]["inference"] == {
+        "vllm": {"data_parallel_size": 4, "enable_lora": True},
+        "router": None,
+    }
+
+
+def test_supervised_online_evals_build_components_without_their_sources(fake_schema):
+    """prime-rl builds the components while it validates. The hosted check removes the eval
+    sources, so it skips that build, fills weight_broadcast via weight_broadcast_config(),
+    and pulls engine + router from the builders."""
+    from prime_cli.utils import training_schema_worker as worker
+    from pydantic import BaseModel, ConfigDict, model_validator
+
+    base = _supervised_eval_schema(False)
+    eval_section = base.model_fields["eval"].annotation.__args__[0]
+    shared_monitors = base.model_fields["monitors"].annotation
+
+    class Trainer(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        model: dict
+        max_steps: int
+        log: dict
+        monitors: dict
+        eval: dict | None
+        weight_broadcast: dict | None
+        deployment: dict
+
+    class OnlineEval(eval_section):
+        model: str | None = None
+        monitors: shared_monitors | None = None
+        resume: dict | None = None
+        ckpt_output_dir: str | None = None
+
+    class Engine(BaseModel):
+        vllm: dict = {"model": "m", "data_parallel_size": 4}
+        server: dict = {"port": 8100, "require_admin_token": True}
+
+    class Router(BaseModel):
+        port: int = 8000
+        router: dict = {"type": "vllm-router"}
+
+    class SFT(base):
+        resume: dict | None = None
+        run_dir: str = "outputs/run"
+
+        def weight_broadcast_config(self, nccl_host="localhost"):
+            return {"type": "nccl", "host": nccl_host, "inference_world_size": 8}
+
+        def trainer_config(self) -> Trainer:
+            raise AssertionError("the hosted check builds no components")
+
+        def online_eval_config(self) -> OnlineEval | None:
+            raise AssertionError("the hosted check builds no components")
+
+        def engine_configs(self):
+            return {"engine": Engine()}
+
+        def router_config(self):
+            return Router()
+
+        def components(self):
+            raise AssertionError("the hosted check builds no components")
+
+        @model_validator(mode="after")
+        def validate_components(self):
+            self.components()
+            return self
+
+    fake_schema.dump_components = lambda config: {}
+    sys.modules["prime_rl.configs.sft"].SFTConfig = SFT
+    request = {"mode": "sft", "schema_commit": "a" * 40, "online_eval_components": True}
+    config = {"eval": {"source": [{"env": {"id": "a"}}]}, "inference": {"vllm": {}}}
+
+    components = worker.normalize({**request, "config": config})["components"]
+
+    assert components["trainer"].keys() == Trainer.model_fields.keys()
+    assert components["trainer"]["weight_broadcast"]["inference_world_size"] == 8
+    assert components["orchestrator"]["weight_broadcast"]["inference_world_size"] == 8
+    assert components["orchestrator"]["ckpt_output_dir"] == "outputs/run"
+    assert components["orchestrator"]["monitors"]["prime"] == {"name": "run", "upload": True}
+    assert components["inference"] == {
+        "vllm": {"model": "m", "data_parallel_size": 4},
+        "server": {"port": 8100, "require_admin_token": True},
+    }
+    assert components["router"] == {"port": 8000, "router": {"type": "vllm-router"}}
+
+
 @pytest.mark.parametrize(
     ("config", "message"),
     [
@@ -1296,7 +1433,7 @@ def test_worker_imports_only_what_the_schema_interpreter_provides():
         node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level
     ]
     assert relative == []
-    assert imported - sys.stdlib_module_names == {"prime_rl", "pydantic"}
+    assert imported - sys.stdlib_module_names <= {"prime_rl", "pydantic"}
 
 
 def test_deferred_eval_settings_are_checked_without_their_sources(fake_schema):

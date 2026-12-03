@@ -68,6 +68,9 @@ class FactoryCluster(BaseModel):
     status: Optional[str] = None
     unassigned_gpus: Optional[int] = None
     unknown_gpus: Optional[int] = None
+    # Whether `prime factory reboot` is available on this cluster. Older
+    # servers omit it: None is unknown, not unsupported.
+    reboot_supported: Optional[bool] = None
     # Both contract fields are required: a 200 response without them is a
     # malformed payload, not an empty allocation summary. The backend renamed
     # the envelope key from `pools` to `allocations` (user vocabulary); accept

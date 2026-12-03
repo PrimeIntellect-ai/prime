@@ -266,6 +266,20 @@ def eval_monitors(config, evaluation):
     }
 
 
+def component_serialization():
+    """The prime-rl module that dumps component configs: configs.base, or utils.config before it."""
+    for module in ("prime_rl.configs.base", "prime_rl.utils.config"):
+        try:
+            serialization = importlib.import_module(module)
+        except ModuleNotFoundError as error:
+            if not module.startswith(error.name or "-"):
+                raise
+            continue
+        if hasattr(serialization, "dump_components"):
+            return serialization
+    return serialization
+
+
 def trainer_component(config, serialization):
     """The trainer's config: built by prime-rl when it builds components, else the whole config."""
     if hasattr(serialization, "dump_components"):
@@ -308,7 +322,7 @@ def normalize(request):
             "[k8s] is not supported for hosted runs: Platform manages deployment settings. "
             "Remove the [k8s] table."
         )
-    from prime_rl.utils import config as serialization
+    serialization = component_serialization()
 
     mode = request["mode"]
     model = config_class(mode)

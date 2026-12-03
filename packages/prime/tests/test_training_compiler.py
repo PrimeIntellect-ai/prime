@@ -90,7 +90,8 @@ def test_normalization_preserves_selected_schema_fields_without_fft(fake_schema,
     assert len(calls) == (1 if shared_serializer else 0)
 
 
-def test_rl_components_come_from_prime_rls_builders(fake_schema, monkeypatch):
+@pytest.mark.parametrize("serializer", ["prime_rl.utils.config", "prime_rl.configs.base"])
+def test_rl_components_come_from_prime_rls_builders(fake_schema, monkeypatch, serializer):
     """prime-rl builds every process config from the entrypoint; contract 4 keeps the trainer,
     the orchestrator and the inference config the platform serves."""
     from types import ModuleType
@@ -102,6 +103,10 @@ def test_rl_components_come_from_prime_rls_builders(fake_schema, monkeypatch):
     monkeypatch.setitem(sys.modules, "prime_rl.configs.entrypoints", ModuleType("entrypoints"))
     monkeypatch.setitem(sys.modules, "prime_rl.configs.entrypoints.rl", entrypoints)
     monkeypatch.setitem(sys.modules, "prime_rl.configs.rl", None)
+    if serializer == "prime_rl.configs.base":
+        fake_schema = ModuleType(serializer)
+        monkeypatch.setitem(sys.modules, serializer, fake_schema)
+        monkeypatch.setattr(sys.modules["prime_rl.configs"], "base", fake_schema, raising=False)
     fake_schema.dump_components = lambda config: {
         "trainer": {"output_dir": "/data/outputs/run"},
         "orchestrator": {"output_dir": "/data/outputs/run"},
@@ -1373,7 +1378,7 @@ def test_worker_imports_only_what_the_schema_interpreter_provides():
         node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.level
     ]
     assert relative == []
-    assert imported - sys.stdlib_module_names == {"prime_rl", "pydantic"}
+    assert imported - sys.stdlib_module_names <= {"prime_rl", "pydantic"}
 
 
 def test_deferred_eval_settings_are_checked_without_their_sources(fake_schema):

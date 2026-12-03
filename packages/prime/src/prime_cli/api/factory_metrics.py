@@ -107,12 +107,25 @@ class IbPortMetrics(_Model):
     series: Dict[str, List[MetricPoint]] = {}
 
 
+class XidError(_Model):
+    """One XID a GPU raised in the window; ``active`` when its gauge holds it now."""
+
+    gpu: int
+    code: int
+    meaning: Optional[str] = None
+    first_seen: AwareUTCDatetime = None
+    last_seen: AwareUTCDatetime = None
+    active: bool = False
+
+
 class NodeMetrics(_Model):
     """One node's current values and series.
 
     ``gpus`` is filled only when the request names this node (``?node=``).
     ``coverage`` maps a summed metric to how many sources reported into the
     sum; ``current_age_seconds`` is as on ``GpuMetrics``. Both are optional.
+    ``xid_errors`` (newest first) and ``health`` (``ok``/``gpu_error``, or
+    ``None`` without an XID gauge) are absent on older servers.
     """
 
     name: str
@@ -125,6 +138,8 @@ class NodeMetrics(_Model):
     series: Dict[str, List[MetricPoint]] = {}
     gpus: List[GpuMetrics] = []
     ib_ports: List[IbPortMetrics] = []
+    xid_errors: List[XidError] = []
+    health: Optional[str] = None
 
 
 class ClusterNodeMetrics(_Model):

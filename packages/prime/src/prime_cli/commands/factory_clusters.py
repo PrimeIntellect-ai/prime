@@ -29,7 +29,7 @@ from ..api.factory_metrics import (
 from ..client import APIClient, APIError, ServerError
 from ..core import Config
 from ..core.client import NotFoundError, UnauthorizedError
-from ..utils import get_console, is_plain_mode, json_output_help, output_data_as_json
+from ..utils import get_console, human_age, is_plain_mode, json_output_help, output_data_as_json
 
 # `cluster_metrics` is registered on the factory app itself (factory.py), not
 # on a sub-app of its own: it sits alongside `status`, `nodes` and `workloads`
@@ -40,7 +40,9 @@ METRICS_JSON_HELP = json_output_help(
     ". = {schema_version, cluster_id, cluster_display_name, window, step_seconds,",
     "     as_of, available, unavailable_reason, unavailable_code, nodes[]}",
     ".nodes[] = {name, gpu_type, gpu_count, state, current, current_age_seconds,",
-    "            coverage, series, gpus[], ib_ports[]}",
+    "            coverage, series, gpus[], ib_ports[], xid_errors[], health}",
+    ".health = ok | gpu_error | null (no XID gauge); tables show gpu_error as `GPU error`",
+    ".xid_errors[] = {gpu, code, meaning, first_seen, last_seen, active}, newest first",
     ".gpus[] = {index, current, current_age_seconds, series} — filled only with --node",
     ".ib_ports[] = {device, port, state, physical_state, rate_bytes_per_second,",
     "               symbol_errors, link_downed, receive_errors, current, series}",
@@ -251,6 +253,48 @@ def _state(state: str) -> str:
     return f"[{style}]{label}[/{style}]" if style else label
 
 
+def _node_state(node: NodeMetrics) -> str:
+    """The node's state, with a GPU error in place of "ready" (or after any other state)."""
+    if node.health != "gpu_error":
+        return _state(node.state)
+    error = "GPU error" if is_plain_mode() else "[bold red]GPU error[/bold red]"
+    return error if node.state == "ready" else f"{_state(node.state)}, {error}"
+
+
+def _xid_count(node: NodeMetrics) -> str:
+    """`2 (1 active)`; a dim 0 when the node reports XIDs and has none."""
+    if not node.xid_errors:
+        return MISSING if node.health is None else "[dim]0[/dim]"
+    active = sum(1 for x in node.xid_errors if x.active)
+    text = str(len(node.xid_errors))
+    if active:
+        text += f" [bold red]({active} active)[/bold red]"
+    return text
+
+
+def _xid_table(nodes: Sequence[NodeMetrics], show_node: bool) -> Table:
+    table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
+    if show_node:
+        table.add_column("NODE", style="bold", no_wrap=True)
+    table.add_column("GPU", justify="right")
+    table.add_column("XID", justify="right")
+    table.add_column("MEANING")
+    table.add_column("LAST SEEN", justify="right", no_wrap=True)
+    table.add_column("STATUS", no_wrap=True)
+    for node in nodes:
+        for xid in node.xid_errors:
+            row = [escape(node.name)] if show_node else []
+            row += [
+                str(xid.gpu),
+                str(xid.code),
+                escape(xid.meaning) if xid.meaning else MISSING,
+                f"{human_age(xid.last_seen)} ago" if xid.last_seen else MISSING,
+                "[bold red]active[/bold red]" if xid.active else "[dim]recent[/dim]",
+            ]
+            table.add_row(*row)
+    return table
+
+
 def _used_of_total(used: Optional[float], total: Optional[float], bar: bool = True) -> str:
     """Used/total with a level bar; used alone when the total is unknown."""
     percent = _pct(used, total)
@@ -418,13 +462,20 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
     has_ib = any(n.ib_ports for n in metrics.nodes)
     if has_ib:
         table.add_column("IB UP", justify="right", no_wrap=True)
+    # Older servers send neither field; the column only appears once one does.
+    has_xids = any(n.xid_errors or n.health is not None for n in metrics.nodes)
+    if has_xids:
+        table.add_column("XIDS", justify="right", no_wrap=True)
     latest = [_Latest(n, metrics.step_seconds) for n in metrics.nodes]
     # Narrow terminals leave these to the --node view.
     room = _wide() or is_plain_mode()
     has_nvlink = room and any(c.values.gpu_nvlink_bytes_per_second is not None for c in latest)
+    has_sm_clock = room and any(c.values.gpu_sm_clock_mhz is not None for c in latest)
     has_tcp = room and any(c.values.tcp_retransmits_per_second is not None for c in latest)
     if has_nvlink:
         table.add_column("NVLINK", justify="right", no_wrap=True)
+    if has_sm_clock:
+        table.add_column("SM CLOCK", justify="right", no_wrap=True)
     if has_tcp:
         table.add_column("TCP RETX", justify="right", no_wrap=True)
     if show_trend:
@@ -434,7 +485,7 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
         gpu_mem = _pct(v.gpu_memory_used_bytes, v.gpu_memory_total_bytes)
         row = [
             escape(node.name),
-            _state(node.state),
+            _node_state(node),
             _bar(v.gpu_util_percent) + cur.note("gpu_util_percent"),
             (
                 _used_of_total(v.gpu_memory_used_bytes, v.gpu_memory_total_bytes, bar=False)
@@ -454,10 +505,14 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
         ]
         if has_ib:
             row.append(_ib_health(node.ib_ports))
+        if has_xids:
+            row.append(_xid_count(node))
         if has_nvlink:
             row.append(
                 _rate(v.gpu_nvlink_bytes_per_second) + cur.note("gpu_nvlink_bytes_per_second")
             )
+        if has_sm_clock:
+            row.append(_num(v.gpu_sm_clock_mhz, " MHz") + cur.note("gpu_sm_clock_mhz"))
         if has_tcp:
             row.append(
                 _per_second(v.tcp_retransmits_per_second) + cur.note("tcp_retransmits_per_second")
@@ -477,8 +532,10 @@ def _node_summary(node: NodeMetrics, step: int, trends: bool) -> Table:
         table.add_column(no_wrap=True)
     latest = _Latest(node, step)
     cur = latest.values
-    rows = [
-        ("STATE", _state(node.state), None, False),
+    rows = [("STATE", _node_state(node), None, False)]
+    if node.xid_errors or node.health is not None:
+        rows.append(("XIDS", _xid_count(node), None, False))
+    rows += [
         ("CPU", _bar(cur.cpu_util_percent), "cpu_util_percent", True),
         (
             "MEMORY",
@@ -504,6 +561,8 @@ def _node_summary(node: NodeMetrics, step: int, trends: bool) -> Table:
                 False,
             )
         )
+    if cur.gpu_sm_clock_mhz is not None:
+        rows.append(("SM CLOCK", _num(cur.gpu_sm_clock_mhz, " MHz"), "gpu_sm_clock_mhz", False))
     rows += [
         ("NET IN", _rate(cur.network_rx_bytes_per_second), "network_rx_bytes_per_second", False),
         ("NET OUT", _rate(cur.network_tx_bytes_per_second), "network_tx_bytes_per_second", False),
@@ -689,6 +748,8 @@ def render_metrics(
         out.append(_nodes_table(metrics, trends))
         if any(n.state == "cordoned" for n in metrics.nodes):
             out.append(_inspection_legend())
+        if any(n.xid_errors for n in metrics.nodes):
+            out += [Text(), _xid_table(metrics.nodes, show_node=True)]
         return out
     if node is None:
         missing = escape(node_name)
@@ -709,6 +770,8 @@ def render_metrics(
     if node.ib_ports:
         out.append(Text())
         out.append(_ib_ports_table(node))
+    if node.xid_errors:
+        out += [Text(), _xid_table([node], show_node=False)]
     return out
 
 

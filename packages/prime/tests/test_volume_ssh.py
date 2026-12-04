@@ -930,8 +930,9 @@ def test_proxy_relays_when_any_dual_pin_matches(tls_echo_gateway):
     out_r, out_w = os.pipe()
     os.write(in_w, b"hello")
     os.close(in_w)
+    pins = f"{other},{fingerprint}"
     done = threading.Thread(
-        target=relay, args=(gateway, f"{other},{fingerprint}", "vol-ssh-0123", in_r, out_w), daemon=True
+        target=relay, args=(gateway, pins, "vol-ssh-0123", in_r, out_w), daemon=True
     )
     done.start()
     assert select.select([out_r], [], [], 10)[0]

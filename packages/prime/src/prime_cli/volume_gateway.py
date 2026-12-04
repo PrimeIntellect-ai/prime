@@ -36,11 +36,7 @@ def _connect(host: str, port: int, sni: str, cert_sha256: str) -> ssl.SSLSocket:
             raise
     except (OSError, ssl.SSLError) as exc:
         raise GatewayError(f"cannot connect to the gateway {host}:{port}: {exc}") from exc
-    pins = [
-        p.strip().replace(":", "").lower()
-        for p in cert_sha256.split(",")
-        if p.strip()
-    ]
+    pins = [p.strip().replace(":", "").lower() for p in cert_sha256.split(",") if p.strip()]
     actual = hashlib.sha256(tls.getpeercert(binary_form=True) or b"").hexdigest()
     if not pins or not any(hmac.compare_digest(actual, p) for p in pins):
         tls.close()

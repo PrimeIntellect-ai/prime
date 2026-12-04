@@ -250,11 +250,7 @@ def _gateway_of(session, direct: bool, ui=console):
     if direct or gateway is None:
         return None
     raw_pins = getattr(gateway, "cert_sha256_pins", None) or [gateway.cert_sha256]
-    pins = [
-        p.lower()
-        for p in raw_pins
-        if isinstance(p, str) and _SHA256_HEX.fullmatch(p)
-    ]
+    pins = [p.lower() for p in raw_pins if isinstance(p, str) and _SHA256_HEX.fullmatch(p)]
     if not (
         _GATEWAY_HOST.fullmatch(gateway.host)
         and 0 < gateway.port < 65536

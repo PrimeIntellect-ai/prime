@@ -679,3 +679,66 @@ def test_nodes_old_server_has_no_partitions_column(monkeypatch: pytest.MonkeyPat
     assert result.exit_code == 0, result.output
     assert "PARTITIONS" not in output
     assert "tainted (" not in output
+
+
+def test_nodes_shows_a_pending_reboot_alongside_the_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _nodes_payload(
+        nodes=[
+            _node("gpu-01", power_cycle_requested_at="2026-12-03T20:39:03Z"),
+            # Drained for the reboot it is waiting on: both facts show.
+            _node("gpu-02", state="cordoned", power_cycle_requested_at="pending"),
+            _node(
+                "gpu-03",
+                state="tainted",
+                taint_reason={
+                    "taints": ["primeintellect.ai/validation=pending"],
+                    "validation": "pending",
+                },
+                power_cycle_requested_at="2026-12-03T20:39:03Z",
+            ),
+            _node("gpu-04"),
+        ]
+    )
+    _install(monkeypatch, payload)
+
+    result = runner.invoke(app, ["factory", "nodes"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert "ready (reboot pending)" in output
+    assert "under inspection (reboot pending)" in output
+    assert "tainted (validation=pending, reboot pending)" in output
+    # A node with no request says nothing extra.
+    assert output.count("reboot pending") == 3
+
+
+def test_nodes_without_a_pending_reboot_field_renders_plainly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A server that predates the field sends no key at all.
+    payload = _nodes_payload(nodes=[_node("gpu-01")])
+    _install(monkeypatch, payload)
+
+    result = runner.invoke(app, ["factory", "nodes"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert "reboot pending" not in output
+
+
+def test_nodes_json_passes_the_pending_reboot_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _nodes_payload(
+        nodes=[_node("gpu-01", power_cycle_requested_at="2026-12-03T20:39:03Z")]
+    )
+    _install(monkeypatch, payload)
+
+    result = runner.invoke(app, ["factory", "nodes", "--json"], env=TEST_ENV)
+
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    (node,) = data["clusters"][0]["nodes"]
+    assert node["power_cycle_requested_at"] == "2026-12-03T20:39:03Z"

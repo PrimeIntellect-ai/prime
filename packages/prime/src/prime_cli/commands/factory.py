@@ -57,9 +57,11 @@ FACTORY_NODES_JSON_HELP = json_output_help(
     ". = {schema_version, as_of, clusters[], sources[]}",
     ".clusters[] = {display_name, status, nodes[]}",
     ".nodes[] = {name, state, gpu_type, gpus_total, gpus_used, assigned_to,",
-    "            slurm_bucket, partitions, taint_reason}",
+    "            slurm_bucket, partitions, taint_reason, power_cycle_requested_at}",
     ".partitions = [<name>] — [] means in no partition (state no_partition)",
     ".taint_reason = {taints, validation, validation_failure, validation_failure_at}",
+    ".power_cycle_requested_at = when a reboot was requested (ISO 8601 UTC), or",
+    "                            'pending'; null when no reboot is pending",
     ".sources[] = {kind, status, observed_at} — one capacity entry per cluster,",
     "                                     in the same order as clusters[]",
     "--team: use a different team than the selected account context",
@@ -1503,9 +1505,14 @@ def _node_state_cell(node: FactoryNode) -> str:
         cell = f"[{style}]{rich_escape(display)}[/{style}]"
     else:
         cell = rich_escape(display)
-    reason = _taint_reason_label(node) if state == "tainted" else None
-    if reason:
-        cell += f" [dim]({rich_escape(reason)})[/dim]"
+    notes = [_taint_reason_label(node)] if state == "tainted" else []
+    # A pending reboot is not a state: the node keeps taking work until the
+    # drain starts, so it rides along with whatever state it is in.
+    if node.power_cycle_requested_at:
+        notes.append("reboot pending")
+    notes = [note for note in notes if note]
+    if notes:
+        cell += f" [dim]({rich_escape(', '.join(notes))})[/dim]"
     return cell
 
 

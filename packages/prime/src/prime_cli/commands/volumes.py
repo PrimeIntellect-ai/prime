@@ -249,14 +249,21 @@ def _gateway_of(session, direct: bool, ui=console):
     gateway = getattr(session, "gateway", None)
     if direct or gateway is None:
         return None
+    raw_pins = getattr(gateway, "cert_sha256_pins", None) or [gateway.cert_sha256]
+    pins = [
+        p.lower()
+        for p in raw_pins
+        if isinstance(p, str) and _SHA256_HEX.fullmatch(p)
+    ]
     if not (
         _GATEWAY_HOST.fullmatch(gateway.host)
         and 0 < gateway.port < 65536
-        and _SHA256_HEX.fullmatch(gateway.cert_sha256)
+        and len(pins) == len(raw_pins)
+        and pins
     ):
         ui.print("[yellow]Ignoring an invalid gateway from the server.[/yellow]")
         return None
-    return f"{gateway.host}:{gateway.port}", gateway.cert_sha256.lower()
+    return f"{gateway.host}:{gateway.port}", ",".join(dict.fromkeys(pins))
 
 
 def _proxy_command(gateway: tuple[str, str], sni: str) -> str:

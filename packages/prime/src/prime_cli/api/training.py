@@ -233,6 +233,7 @@ class VolumeSessionGateway(BaseModel):
     host: str
     port: int
     cert_sha256: str = Field(alias="certSha256")
+    cert_sha256_pins: Optional[list[str]] = Field(None, alias="certSha256Pins")
 
     model_config = ConfigDict(populate_by_name=True)
 

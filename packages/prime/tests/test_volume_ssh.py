@@ -923,6 +923,26 @@ def test_proxy_relays_when_the_fingerprint_matches(tls_echo_gateway):
         os.close(fd)
 
 
+def test_proxy_relays_when_any_dual_pin_matches(tls_echo_gateway):
+    gateway, fingerprint, seen = tls_echo_gateway
+    other = "0" * 64 if fingerprint != "0" * 64 else "1" * 64
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    os.write(in_w, b"hello")
+    os.close(in_w)
+    done = threading.Thread(
+        target=relay, args=(gateway, f"{other},{fingerprint}", "vol-ssh-0123", in_r, out_w), daemon=True
+    )
+    done.start()
+    assert select.select([out_r], [], [], 10)[0]
+    assert os.read(out_r, 64) == b"hello"
+    done.join(10)
+    assert not done.is_alive()
+    assert seen == ["vol-ssh-0123"]
+    for fd in (in_r, out_r, out_w):
+        os.close(fd)
+
+
 def test_proxy_refuses_a_different_certificate(tls_echo_gateway):
     gateway, fingerprint, _ = tls_echo_gateway
     wrong = "0" * 64

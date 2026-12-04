@@ -151,3 +151,69 @@ def test_json_stays_clean_when_a_username_is_chosen_first(hub: FakeHub, pipeline
     assert json.loads(document)["reference"] == "bob/math-loop@1.0.0"
     assert "Enter your desired username" in result.stderr
     assert "Username set to bob" in result.stderr
+
+
+def _wheel_with_files(dist: Path, distribution: str, version: str, files: dict[str, bytes]) -> Path:
+    import zipfile
+
+    wheel = write_wheel(dist, distribution, version, ["verifiers>=0.2.0"])
+    with zipfile.ZipFile(wheel, "a") as archive:
+        for rel, content in files.items():
+            archive.writestr(rel, content)
+    return wheel
+
+
+def test_push_warns_when_wheel_has_hidden_file_missing_from_source(
+    hub: FakeHub, pipeline, monkeypatch
+):
+    init_bytes = (pipeline / "math_loop" / "__init__.py").read_bytes()
+    (pipeline / "math_loop" / ".dockerignore").write_text("*.pyc\n")
+
+    def build(package_dir: Path) -> Path:
+        return _wheel_with_files(
+            package_dir / "dist",
+            "math-loop",
+            "1.0.0",
+            {
+                "math_loop/__init__.py": init_bytes,
+                "math_loop/.dockerignore": b"*.pyc\n",
+            },
+        )
+
+    monkeypatch.setattr(pipelines_command, "build_wheel", build)
+    result = _push("--path", str(pipeline))
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 0, output
+    assert "Warning:" in output
+    assert ".dockerignore" in output
+    assert 'exclude = ["**/.*"]' in output
+    assert "Pushed alice/math-loop@1.0.0" in output
+
+    # JSON output stays strictly valid JSON without warning noise.
+    hub.releases.clear()
+    json_result = _push("--path", str(pipeline), "--output", "json")
+    assert json_result.exit_code == 0, json_result.output
+    assert json.loads(json_result.stdout)["reference"] == "alice/math-loop@1.0.0"
+
+
+def test_push_warns_on_extra_source_files_beside_wheel_modules(hub: FakeHub, pipeline, monkeypatch):
+    init_bytes = (pipeline / "math_loop" / "__init__.py").read_bytes()
+    (pipeline / "math_loop" / "extra.py").write_text("x = 1\n")
+
+    def build(package_dir: Path) -> Path:
+        return _wheel_with_files(
+            package_dir / "dist",
+            "math-loop",
+            "1.0.0",
+            {"math_loop/__init__.py": init_bytes},
+        )
+
+    monkeypatch.setattr(pipelines_command, "build_wheel", build)
+    result = _push("--path", str(pipeline))
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 0, output
+    assert "Warning:" in output
+    assert "math_loop/extra.py" in output
+    assert "Pushed alice/math-loop@1.0.0" in output

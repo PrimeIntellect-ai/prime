@@ -42,6 +42,7 @@ from ..utils.package_push import (
     requires_dist_of,
     resolve_owner,
     wheel_distribution,
+    wheel_source_mismatches,
     write_source,
 )
 from ..utils.prompt import confirm_or_skip
@@ -347,6 +348,9 @@ def push(
         owner_slug = resolve_owner(api, owner=owner, team=team, configured_team=api.config.team_id)
         with tempfile.TemporaryDirectory(prefix="prime-pipelines-push-") as out_dir:
             source = write_source(package_dir, Path(out_dir), distribution, str(version))
+            if not as_json:
+                for warning in wheel_source_mismatches(wheel, source):
+                    console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
             published = publish_release(
                 HubClient(api),
                 owner=owner_slug,

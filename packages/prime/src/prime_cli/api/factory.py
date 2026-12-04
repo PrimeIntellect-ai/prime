@@ -188,6 +188,9 @@ class FactoryNode(BaseModel):
     Slurm states are readable; ``None`` for non-Slurm nodes, no-partition
     nodes, or when missing. ``partitions`` is ``[]`` for a Slurm node in no
     partition and ``None`` when not Slurm-claimed or not read.
+    ``power_cycle_requested_at`` is the pending reboot request's ISO-8601
+    timestamp, ``"pending"`` when the request carries no usable time, and
+    ``None`` when no reboot is pending or the server does not report one.
     """
 
     name: str
@@ -199,6 +202,7 @@ class FactoryNode(BaseModel):
     slurm_bucket: Optional[str] = None
     partitions: Optional[List[str]] = None
     taint_reason: Optional[FactoryTaintReason] = None
+    power_cycle_requested_at: Optional[str] = None
 
 
 class FactoryNodesCluster(BaseModel):

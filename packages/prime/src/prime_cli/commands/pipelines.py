@@ -42,9 +42,9 @@ from ..utils.package_push import (
     requires_dist_of,
     resolve_owner,
     wheel_distribution,
+    wheel_source_mismatches,
     write_source,
 )
-from ..utils.pipeline_preflight import check_hosted_ui_preflight, check_wheel_source_parity
 from ..utils.prompt import confirm_or_skip
 from .config import validate_team_id
 
@@ -344,18 +344,13 @@ def push(
         # The verifiers components it exports too, if any; the platform checks the pipeline.
         components: List[dict[str, Any]] = detect_components(package_dir, distribution).components
         components.append({"kind": "pipeline"})
+        api = APIClient()
+        owner_slug = resolve_owner(api, owner=owner, team=team, configured_team=api.config.team_id)
         with tempfile.TemporaryDirectory(prefix="prime-pipelines-push-") as out_dir:
             source = write_source(package_dir, Path(out_dir), distribution, str(version))
-            parity_errors = check_wheel_source_parity(wheel, source)
-            if parity_errors:
-                raise PushError("\n".join(parity_errors))
             if not as_json:
-                for warning in check_hosted_ui_preflight(package_dir):
-                    console.print(f"[yellow]Preflight warning:[/yellow] {escape(warning)}")
-            api = APIClient()
-            owner_slug = resolve_owner(
-                api, owner=owner, team=team, configured_team=api.config.team_id
-            )
+                for warning in wheel_source_mismatches(wheel, source):
+                    console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
             published = publish_release(
                 HubClient(api),
                 owner=owner_slug,

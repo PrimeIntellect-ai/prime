@@ -4,13 +4,15 @@ naming it the way the Hub does."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import zipfile
 from email.parser import Parser as EmailParser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional
 
 import typer
@@ -203,3 +205,100 @@ def write_source(package_dir: Path, out_dir: Path, distribution: str, version: s
     """The source archive, named as an sdist so the Hub accepts it."""
     filename = f"{canonicalize_name(distribution).replace('-', '_')}-{version}.tar.gz"
     return write_source_archive(package_dir, out_dir / filename)
+
+
+def _archive_files(archive_path: Path) -> Dict[str, str]:
+    files: Dict[str, str] = {}
+    with tarfile.open(archive_path, "r:gz") as tar:
+        for member in tar.getmembers():
+            if not member.isfile():
+                continue
+            parts = PurePosixPath(member.name).parts
+            extracted = tar.extractfile(member) if parts else None
+            if extracted is not None:
+                files["/".join(parts)] = hashlib.sha256(extracted.read()).hexdigest()
+    tops = {p.partition("/")[0] for p in files}
+    if len(tops) == 1 and all("/" in p for p in files):
+        (top,) = tops
+        if f"{top}/pyproject.toml" in files:
+            prefix = f"{top}/"
+            files = {p.removeprefix(prefix): d for p, d in files.items()}
+    return files
+
+
+def _sample(paths: List[str]) -> str:
+    head = ", ".join(paths[:5])
+    return f"{head} (+{len(paths) - 5} more)" if len(paths) > 5 else head
+
+
+def wheel_source_mismatches(wheel_path: Path, source_path: Path) -> List[str]:
+    """Ways the built wheel and source archive diverge for hosted editable code."""
+    modules: Dict[str, str] = {}
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            parts = PurePosixPath(info.filename).parts
+            if not parts or parts[0].endswith((".dist-info", ".data")) or "__pycache__" in parts:
+                continue
+            modules["/".join(parts)] = hashlib.sha256(zf.read(info)).hexdigest()
+    if not modules:
+        return []
+
+    files = _archive_files(source_path)
+    roots = ("", "src")
+    matched = next(
+        (
+            root
+            for root in roots
+            if all(files.get((f"{root}/" if root else "") + p) == d for p, d in modules.items())
+        ),
+        None,
+    )
+    if matched is None:
+        best = min(
+            roots,
+            key=lambda r: sum(
+                1 for p, d in modules.items() if files.get((f"{r}/" if r else "") + p) != d
+            ),
+        )
+        prefix = f"{best}/" if best else ""
+        missing = sorted(p for p in modules if (prefix + p) not in files)
+        changed = sorted(
+            p for p, d in modules.items() if (prefix + p) in files and files[prefix + p] != d
+        )
+        warnings: List[str] = []
+        if missing:
+            has_hidden = any(
+                part.startswith(".") for path in missing for part in PurePosixPath(path).parts
+            )
+            hint = (
+                ' (hidden files are omitted from source archives; add `exclude = ["**/.*"]` '
+                "under `[tool.hatch.build.targets.wheel]`)"
+                if has_hidden
+                else ""
+            )
+            warnings.append(
+                f"Wheel includes files missing from the source archive: {_sample(missing)}{hint}. "
+                "Hosted runs will disable editable code."
+            )
+        if changed:
+            warnings.append(
+                f"Wheel file contents differ from the source archive: {_sample(changed)}. "
+                "Hosted runs will disable editable code."
+            )
+        return warnings
+
+    prefix = f"{matched}/" if matched else ""
+    ours = {path.partition("/")[0].partition(".")[0] for path in modules}
+    extra = sorted(
+        path
+        for path in (p.removeprefix(prefix) for p in files if p.startswith(prefix))
+        if path not in modules and path.partition("/")[0].partition(".")[0] in ours
+    )
+    if extra:
+        return [
+            f"Source archive includes extra files beside the wheel modules: {_sample(extra)}. "
+            "Hosted runs will disable editable code."
+        ]
+    return []

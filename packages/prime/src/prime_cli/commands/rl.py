@@ -2122,7 +2122,9 @@ def list_gpus(
     # endpoint; without them the GPU types are still worth listing.
     discovery: Optional[AvailableFFTModelsResponse]
     try:
-        discovery = client.get_available_fft(team_id=config.team_id, include_owned_types=True)
+        discovery = client.get_available_fft(
+            team_id=config.team_id, include_owned_types=True, missing_ok=False
+        )
     except APIError as e:
         discovery = None
         get_console(stderr=True).print(

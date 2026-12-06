@@ -597,7 +597,11 @@ class HostedTrainingClient:
         return AvailableGpuTypesResponse.model_validate(response)
 
     def get_available_fft(
-        self, team_id: str | None = None, *, include_owned_types: bool = False
+        self,
+        team_id: str | None = None,
+        *,
+        include_owned_types: bool = False,
+        missing_ok: bool = True,
     ) -> AvailableFFTModelsResponse:
         """GET /v1/training/available-fft-models, whole response.
 
@@ -609,7 +613,9 @@ class HostedTrainingClient:
 
         404 is swallowed to an empty response (whose beta-enrollment flag
         is unknown, not denied) so the CLI still renders on older
-        backends that haven't shipped the endpoint. Every other
+        backends that haven't shipped the endpoint; `missing_ok=False`
+        raises it instead, for callers that must tell "no endpoint" apart
+        from "nothing listed". Every other
         error (auth failure, forbidden, server errors) propagates — the
         caller decides whether to surface or hide it based on whether the
         LoRA section already ran.
@@ -631,6 +637,8 @@ class HostedTrainingClient:
         try:
             response = self.client.get("/training/available-fft-models", params=params)
         except NotFoundError:
+            if not missing_ok:
+                raise
             return AvailableFFTModelsResponse()
         try:
             return AvailableFFTModelsResponse.model_validate(response)

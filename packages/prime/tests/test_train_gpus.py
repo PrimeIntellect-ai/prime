@@ -241,8 +241,8 @@ def test_gpu_types_error_exits_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_discovery_failure_still_lists_gpu_types(
     monkeypatch: pytest.MonkeyPatch, error: APIError
 ) -> None:
-    """Without rates the GPU types are still worth listing; a server error
-    is reported, a missing endpoint is not an error."""
+    """Without rates the GPU types are still worth listing, with a warning
+    that says why the on-demand rows have no rate."""
     result = _invoke(
         monkeypatch,
         {"gpuTypes": ["H100_80GB", "H200_141GB"], "onDemandGpuTypes": ["H100_80GB"]},
@@ -255,7 +255,7 @@ def test_discovery_failure_still_lists_gpu_types(
     assert "On-demand" in on_demand
     assert "$" not in on_demand
     assert "Reserved" in _row(plain, "H200_141GB")
-    assert ("could not load on-demand rates" in plain) is not isinstance(error, NotFoundError)
+    assert "could not load on-demand rates" in plain
     assert "Dedicated Clusters" not in plain
 
 
@@ -695,13 +695,22 @@ def test_json_keeps_an_empty_cluster_list(monkeypatch: pytest.MonkeyPatch) -> No
     assert json.loads(result.output)["clusters"] == []
 
 
-def test_json_without_discovery_keeps_the_original_shape(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When rates can't be loaded the JSON is exactly what it used to be;
-    the warning goes to stderr so stdout stays parseable."""
+@pytest.mark.parametrize(
+    "error",
+    [APIError("HTTP 500: server failure"), NotFoundError("HTTP 404: not found")],
+    ids=["server-error", "not-deployed"],
+)
+def test_json_without_discovery_keeps_the_original_shape(
+    monkeypatch: pytest.MonkeyPatch, error: APIError
+) -> None:
+    """When rates can't be loaded — including a backend without the
+    discovery endpoint — the JSON is exactly what it used to be, never an
+    empty rate list that reads as "loaded, none listed". The warning goes
+    to stderr so stdout stays parseable."""
     result = _invoke(
         monkeypatch,
         {"gpuTypes": ["H200_141GB"], "onDemandGpuTypes": []},
-        APIError("HTTP 500: server failure"),
+        error,
         "-o",
         "json",
     )

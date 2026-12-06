@@ -1,7 +1,6 @@
-"""Tests for `prime rl models` — focused on price column rendering."""
+"""Tests for `prime train models`: the model listing and its JSON output."""
 
 import json
-import re
 from typing import Any
 
 import pytest
@@ -663,265 +662,102 @@ def test_models_json_retains_on_demand_rows(monkeypatch: pytest.MonkeyPatch, mod
     ]
 
 
-# --- on-demand table rendering ---------------------------------------------
+# --- models only: no GPU or cluster tables ---------------------------------
+
+_OWNED_PAYLOAD = {
+    **_fft_models_payload(),
+    "onDemand": [
+        _on_demand_entry("B200_180GB", 5.0),
+        {**_on_demand_entry("H200_141GB", 3.0), "ownedType": True},
+        {**_on_demand_entry("GB200_186GB", 6.0, available_now=False), "atCapacity": True},
+    ],
+    "clusters": [
+        {"clusterId": "cluster-a", "clusterName": "athens", "gpuType": "H200_141GB"},
+        {
+            "clusterId": "od-h200",
+            "clusterName": "pool-h200",
+            "gpuType": "H200_141GB",
+            "onDemand": True,
+            "ownedType": True,
+        },
+    ],
+}
 
 
-def test_on_demand_only_discovery_renders_no_empty_banner(
+def test_models_table_lists_models_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rates, availability and clusters belong to `prime train gpus`."""
+    monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(_OWNED_PAYLOAD))
+
+    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
+
+    assert result.exit_code == 0, result.output
+    plain = strip_ansi(result.output)
+    assert "meta-llama/Llama-3.1-8B-Instruct" in plain
+    for absent in (
+        "On-Demand",
+        "$5.00",
+        "Clusters",
+        "cluster-a",
+        "od-h200",
+        "--cluster-id",
+        "--on-demand",
+        "Request dedicated capacity",
+        "prime train gpus",
+    ):
+        assert absent not in plain, absent
+
+
+def test_models_with_only_on_demand_capacity_says_nothing_is_cached(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No warm model cache, but purchasable on-demand capacity: the
-    misleading 'No models available' banner must not
-    precede the on-demand table."""
-    fft_payload = {"models": [], "onDemand": [_on_demand_entry()]}
-    monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(fft_payload))
+    """No warm model cache, but on-demand capacity exists: no 'No models
+    available' banner, and no on-demand table either."""
+    payload = {"models": [], "onDemand": [_on_demand_entry()]}
+    monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(payload))
 
     result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
 
     assert result.exit_code == 0, result.output
     plain = strip_ansi(result.output)
     assert "No models available for Hosted Training." not in plain
-    assert "On-Demand Capacity" in plain
-    assert "H100_80GB" in plain
+    assert "No models are pre-cached for Hosted Training right now." in plain
+    assert "On-demand runs download an uncached model when they start." in plain
+    assert "H100_80GB" not in plain
 
 
-def test_on_demand_table_renders_capacity_not_start_promise(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The column is a coarse capacity hint (Available/Busy) with a queue
-    caveat — never a `Starts: now` scheduling promise the endpoint cannot
-    make: discovery only sees pool headroom, not the run's GPU count or
-    topology."""
-    entries = [
-        _on_demand_entry("H100_80GB", 2.0, available_now=True),
-        _on_demand_entry("H200_141GB", 3.0, available_now=False),
-    ]
+def test_models_table_escapes_model_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {"models": [{"name": "org/[bold]m[/bold]", "clusters": []}]}
+    monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(payload))
+
+    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
+
+    assert result.exit_code == 0, result.output
+    assert "org/[bold]m[/bold]" in strip_ansi(result.output)
+
+
+def test_models_requests_owned_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The JSON keeps the owned-type rates it always carried."""
+    seen: list[dict[str, Any]] = []
     monkeypatch.setattr(
-        "prime_cli.core.APIClient.get", _discovery_mock({"models": [], "onDemand": entries})
+        "prime_cli.core.APIClient.get", _recording_discovery_mock({"models": []}, seen)
     )
 
     result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
 
     assert result.exit_code == 0, result.output
-    plain = strip_ansi(result.output)
-    assert "Capacity" in plain
-    assert "Available" in plain
-    assert "Busy" in plain
-    # The old immediate-start promise is gone.
-    assert "Starts" not in plain
-    assert "queued" not in plain
-    normalized = " ".join(plain.split())
-    assert "Runs may queue depending on GPU count and topology." in normalized
-    # Rate formatting.
-    assert "$2.00" in plain
-    assert "$3.00" in plain
+    assert seen and seen[0].get("includeOwnedTypes") == "true"
 
 
-def test_on_demand_table_caption_rates_lock_at_dispatch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The rate is fixed at dispatch and billing starts at pod readiness —
-    two different events. A queued run dispatched at $2 keeps $2 even if
-    the live rate moves to $3 before its pods are ready (the backend
-    reuses the persisted rate on queue promotion), so the caption must
-    not say 'fixed when the run starts'."""
-    monkeypatch.setattr(
-        "prime_cli.core.APIClient.get",
-        _discovery_mock({"models": [], "onDemand": [_on_demand_entry()]}),
-    )
+def _recording_discovery_mock(payload: dict[str, Any], seen: list[dict[str, Any]]):
+    def mock_get(self: Any, endpoint: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert endpoint == "/training/available-fft-models"
+        seen.append(dict(params or {}))
+        return payload
 
-    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
-
-    assert result.exit_code == 0, result.output
-    plain = strip_ansi(result.output)
-    normalized = " ".join(plain.split())
-    expected = (
-        "Rates are fixed at dispatch and billed per GPU-hour from pod ready, prorated per second."
-    )
-    assert expected in normalized
-    assert "fixed when the run starts" not in normalized
+    return mock_get
 
 
-def test_on_demand_footer_lines_are_not_wrapped_to_table_width(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Footer notes print under the table at console width, not as a caption
-    that Rich wraps to the (much narrower) table width, and share one dim,
-    non-italic style with the dedicated-capacity hint."""
-    entries = [
-        _on_demand_entry("H100_80GB", 2.0),
-        {**_on_demand_entry("B200_180GB", 5.0, available_now=False), "atCapacity": True},
-    ]
-    monkeypatch.setattr(
-        "prime_cli.core.APIClient.get", _discovery_mock({"models": [], "onDemand": entries})
-    )
-
-    _force_color_console(monkeypatch)
-
-    result = CliRunner().invoke(app, ["train", "models"])
-
-    assert result.exit_code == 0, result.output
-    raw_lines = _OSC8.sub("", result.output).splitlines()
-    lines = [strip_ansi(ln).rstrip() for ln in raw_lines]
-    for note in (
-        "Rates are fixed at dispatch and billed per GPU-hour from pod ready, prorated per second.",
-        "Runs may queue depending on GPU count and topology.",
-        _CAPACITY_HINT,
-    ):
-        raw = raw_lines[lines.index(note)]
-        # Dim; never italic, which was the caption style.
-        assert raw.startswith("\x1b[2m"), repr(raw)
-        assert not _ITALIC.search(raw), repr(raw)
-
-
-def test_capacity_hint_links_request_compute_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The link text itself is an underlined OSC 8 hyperlink to the configured
-    frontend's Request Compute page; no raw URL or support email is printed."""
-    entries = [{**_on_demand_entry("B200_180GB", 5.0, available_now=False), "atCapacity": True}]
-    monkeypatch.setattr(
-        "prime_cli.core.APIClient.get", _discovery_mock({"models": [], "onDemand": entries})
-    )
-    _force_color_console(monkeypatch)
-
-    result = CliRunner().invoke(app, ["train", "models"])
-
-    assert result.exit_code == 0, result.output
-    assert _osc8_targets(result.output) == [_QUOTES_URL]
-    assert "\x1b[2;4mRequest dedicated capacity" in result.output
-    visible = strip_ansi(_OSC8.sub("", result.output))
-    assert _QUOTES_URL not in visible
-    assert "support@" not in result.output
-
-
-@pytest.mark.parametrize("is_beta", [False, True], ids=["stable", "beta"])
-def test_on_demand_beta_badge_follows_is_beta(
-    monkeypatch: pytest.MonkeyPatch, is_beta: bool
-) -> None:
-    """The (beta) badge is server-driven so it retires without a CLI
-    release."""
-    monkeypatch.setattr(
-        "prime_cli.core.APIClient.get",
-        _discovery_mock({"models": [], "onDemand": [_on_demand_entry(is_beta=is_beta)]}),
-    )
-
-    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
-
-    assert result.exit_code == 0, result.output
-    plain = strip_ansi(result.output)
-    if is_beta:
-        assert "On-Demand Capacity (beta)" in plain
-    else:
-        assert "On-Demand Capacity" in plain
-        assert "(beta)" not in plain
-
-
-def test_on_demand_table_escapes_promo_markup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A promo label containing Rich markup characters renders literally —
-    a backend-supplied string must never style or inject console
-    markup."""
-    label = "[bold magenta]launch deal[/bold magenta]"
-    monkeypatch.setattr(
-        "prime_cli.core.APIClient.get",
-        _discovery_mock({"models": [], "onDemand": [_on_demand_entry(discount_label=label)]}),
-    )
-
-    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "400"})
-
-    assert result.exit_code == 0, result.output
-    plain = strip_ansi(result.output)
-    assert " ".join(plain.split()).count(" ".join(label.split())) == 1
-
-
-# --- at-capacity GPU types (priced, no inventory) --------------------------
-
-# The URL follows the configured frontend (PRIME_FRONTEND_URL, set above),
-# so staging and dev point at their own Request Compute page.
-_QUOTES_URL = "https://frontend.test/dashboard/quotes"
-_CAPACITY_HINT = "Need a GPU type that's at capacity? Request dedicated capacity"
-_OSC8 = re.compile(r"\x1b\]8;[^;]*;([^\x1b]*)\x1b\\")
-_ITALIC = re.compile(r"\x1b\[(?:[0-9;]*;)?3(?:;[0-9;]*)?m")
-
-
-def _osc8_targets(output: str) -> list[str]:
-    return [target for target in _OSC8.findall(output) if target]
-
-
-def _force_color_console(monkeypatch: pytest.MonkeyPatch) -> None:
-    """rl.py builds its console at import, before CliRunner's env applies."""
-    from prime_cli.utils import get_console
-
-    monkeypatch.delenv("NO_COLOR", raising=False)
-    monkeypatch.setenv("TERM", "xterm-256color")
-    monkeypatch.setattr(
-        "prime_cli.commands.rl.console",
-        get_console(force_terminal=True, color_system="standard", width=120),
-    )
-
-
-def _capacity_line(plain: str, gpu_type: str) -> str:
-    return next(ln for ln in plain.splitlines() if gpu_type in ln)
-
-
-@pytest.mark.parametrize("key", ["atCapacity", "at_capacity"])
-def test_at_capacity_parses_both_casings(key: str) -> None:
-    from prime_cli.api.training import OnDemandGpuTypeAvailability
-
-    entry = OnDemandGpuTypeAvailability.model_validate({**_on_demand_entry(), key: True})
-    assert entry.at_capacity is True
-
-
-@pytest.mark.parametrize("payload", [{}, {"atCapacity": None}], ids=["absent", "null"])
-def test_missing_at_capacity_means_available(payload: dict[str, Any]) -> None:
-    from prime_cli.api.training import OnDemandGpuTypeAvailability
-
-    entry = OnDemandGpuTypeAvailability.model_validate({**_on_demand_entry(), **payload})
-    assert entry.at_capacity is False
-
-
-def test_at_capacity_entries_render_last_with_one_hint(monkeypatch: pytest.MonkeyPatch) -> None:
-    entries = [
-        {**_on_demand_entry("B200_180GB", 5.0, available_now=False), "atCapacity": True},
-        _on_demand_entry("H100_80GB", 2.0, available_now=True),
-        {**_on_demand_entry("GB200_186GB", 6.0, available_now=False), "atCapacity": True},
-        _on_demand_entry("H200_141GB", 3.0, available_now=False),
-    ]
-    monkeypatch.setattr(
-        "prime_cli.core.APIClient.get", _discovery_mock({"models": [], "onDemand": entries})
-    )
-
-    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
-
-    assert result.exit_code == 0, result.output
-    plain = strip_ansi(result.output)
-    order = [
-        gpu
-        for ln in plain.splitlines()
-        for gpu in ("B200_180GB", "H100_80GB", "GB200_186GB", "H200_141GB")
-        if gpu in ln
-    ]
-    # Sellable types first in backend order, then at-capacity in backend order.
-    assert order == ["H100_80GB", "H200_141GB", "B200_180GB", "GB200_186GB"]
-    assert "At capacity" in _capacity_line(plain, "B200_180GB")
-    assert "At capacity" in _capacity_line(plain, "GB200_186GB")
-    assert "Available" in _capacity_line(plain, "H100_80GB")
-    assert "Busy" in _capacity_line(plain, "H200_141GB")
-    # Priced types keep their rate even with no inventory.
-    assert "$5.00" in _capacity_line(plain, "B200_180GB")
-    assert " ".join(plain.split()).count(_CAPACITY_HINT) == 1
-    assert "support@" not in plain
-
-
-def test_no_capacity_hint_without_at_capacity_entries(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "prime_cli.core.APIClient.get",
-        _discovery_mock({"models": [], "onDemand": [_on_demand_entry()]}),
-    )
-
-    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
-
-    assert result.exit_code == 0, result.output
-    plain = strip_ansi(result.output)
-    assert "At capacity" not in plain
-    assert "Request dedicated capacity" not in plain
+# --- models JSON stays backward compatible ---------------------------------
 
 
 def test_models_json_carries_at_capacity_sorted_last(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -943,91 +779,22 @@ def test_models_json_carries_at_capacity_sorted_last(monkeypatch: pytest.MonkeyP
     ]
 
 
-@pytest.mark.parametrize(
-    ("flags", "label", "absent"),
-    [
-        ({"availableNow": False, "atCapacity": True}, "At capacity", ("Available", "Busy")),
-        ({"availableNow": False, "atCapacity": False}, "Busy", ("Available", "At capacity")),
-        ({"availableNow": True, "atCapacity": False}, "Available", ("Busy", "At capacity")),
-    ],
-    ids=["at-capacity", "busy", "available"],
-)
-def test_platform_capacity_states_render_one_label(
-    monkeypatch: pytest.MonkeyPatch, flags: dict[str, bool], label: str, absent: tuple[str, ...]
-) -> None:
-    """The platform contract: atCapacity always pairs with availableNow
-    false, and only atCapacity reads as "At capacity"; a busy pool keeps
-    the queue label."""
-    entry = {"gpuType": "B300_262GB", "pricePerGpuHour": 9.0, "isBeta": False, **flags}
-    monkeypatch.setattr(
-        "prime_cli.core.APIClient.get",
-        _discovery_mock({"models": [], "onDemand": [entry]}),
-    )
-
-    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
-
-    assert result.exit_code == 0, result.output
-    plain = strip_ansi(result.output)
-    row = _capacity_line(plain, "B300_262GB")
-    assert label in row
-    assert not any(other in row for other in absent)
-    normalized = " ".join(plain.split())
-    assert "Runs may queue depending on GPU count and topology." in normalized
-    assert (_CAPACITY_HINT in normalized) is (label == "At capacity")
-
-
-_PINNABLE_CLUSTERS = [
-    {"clusterId": "od-1", "clusterName": "shared", "gpuType": "B200_180GB", "onDemand": True},
-    {"clusterId": "cluster-a", "clusterName": "athens", "gpuType": "H200_141GB", "onDemand": False},
-]
-
-
-def test_models_lists_pinnable_clusters_reserved_first(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = {**_fft_models_payload(), "clusters": _PINNABLE_CLUSTERS}
-    monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(payload))
-
-    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
-
-    assert result.exit_code == 0, result.output
-    plain = strip_ansi(result.output)
-    assert "Clusters" in plain
-    rows = [ln for ln in plain.splitlines() if "cluster-a" in ln or "od-1" in ln]
-    assert len(rows) == 2
-    assert all(s in rows[0] for s in ("cluster-a", "athens", "H200_141GB", "Reserved"))
-    assert all(s in rows[1] for s in ("od-1", "shared", "B200_180GB", "On-demand"))
-    assert "--cluster-id <id>" in plain
-
-
-def test_models_clusters_render_without_cached_models(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = {"models": [], "clusters": _PINNABLE_CLUSTERS[:1]}
-    monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(payload))
-
-    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
-
-    assert result.exit_code == 0, result.output
-    plain = strip_ansi(result.output)
-    assert "No models available for Hosted Training." in plain
-    assert "od-1" in plain
-
-
-@pytest.mark.parametrize("payload", [{"models": []}, {"models": [], "clusters": None}])
-def test_models_without_clusters_field_keeps_old_output(
-    monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]
-) -> None:
-    """Older backends omit `clusters`: no section in the table, no key in JSON."""
-    monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(payload))
-
-    table = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
-    as_json = CliRunner().invoke(app, ["train", "models", "-o", "json"])
-
-    assert table.exit_code == 0, table.output
-    assert "Clusters" not in strip_ansi(table.output)
-    assert as_json.exit_code == 0, as_json.output
-    assert json.loads(as_json.output) == {"available_fft_models": []}
-
-
-def test_models_json_carries_clusters(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = {"models": [], "clusters": _PINNABLE_CLUSTERS}
+def test_models_json_lists_only_dedicated_clusters(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On-demand pool clusters (older backends) and ID-less entries are
+    never offered for pinning; owned_type is dropped with them."""
+    payload = {
+        "models": [],
+        "clusters": [
+            {
+                "clusterId": "od-1",
+                "clusterName": "shared",
+                "gpuType": "B200_180GB",
+                "onDemand": True,
+            },
+            {"clusterId": "", "clusterName": "", "gpuType": "H100_80GB"},
+            {"clusterId": "cluster-a", "clusterName": "athens", "gpuType": "H200_141GB"},
+        ],
+    }
     monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(payload))
 
     result = CliRunner().invoke(app, ["train", "models", "-o", "json"])
@@ -1035,18 +802,25 @@ def test_models_json_carries_clusters(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["clusters"] == [
         {
-            "cluster_id": "od-1",
-            "cluster_name": "shared",
-            "gpu_type": "B200_180GB",
-            "on_demand": True,
-        },
-        {
             "cluster_id": "cluster-a",
             "cluster_name": "athens",
             "gpu_type": "H200_141GB",
             "on_demand": False,
-        },
+        }
     ]
+
+
+@pytest.mark.parametrize("payload", [{"models": []}, {"models": [], "clusters": None}])
+def test_models_json_without_clusters_field_keeps_old_output(
+    monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]
+) -> None:
+    """Older backends omit `clusters`: no key in JSON."""
+    monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(payload))
+
+    result = CliRunner().invoke(app, ["train", "models", "-o", "json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"available_fft_models": []}
 
 
 def test_models_json_keeps_an_empty_cluster_list(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1061,87 +835,34 @@ def test_models_json_keeps_an_empty_cluster_list(monkeypatch: pytest.MonkeyPatch
     assert json.loads(result.output)["clusters"] == []
 
 
-# --- owned-type on-demand capacity (ENG-8952) --------------------------------
+def test_models_json_carries_owned_type_only_when_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(_OWNED_PAYLOAD))
 
-
-def _recording_discovery_mock(payload: dict[str, Any], seen: list[dict[str, Any]]):
-    def mock_get(self: Any, endpoint: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        assert endpoint == "/training/available-fft-models"
-        seen.append(dict(params or {}))
-        return payload
-
-    return mock_get
-
-
-_OWNED_PAYLOAD = {
-    "models": [],
-    "onDemand": [
-        {"gpuType": "B200_180GB", "pricePerGpuHour": 5.0, "availableNow": True},
-        {"gpuType": "H200_141GB", "pricePerGpuHour": 3.0, "availableNow": True, "ownedType": True},
-    ],
-    "clusters": [
-        {"clusterId": "cluster-a", "clusterName": "athens", "gpuType": "H200_141GB"},
-        {
-            "clusterId": "od-h200",
-            "clusterName": "pool-h200",
-            "gpuType": "H200_141GB",
-            "onDemand": True,
-            "ownedType": True,
-        },
-        {
-            "clusterId": "od-b200",
-            "clusterName": "pool-b200",
-            "gpuType": "B200_180GB",
-            "onDemand": True,
-        },
-    ],
-}
-
-_OWNED_NOTE = "Rows marked (--on-demand) are GPU types your team also reserves"
-
-
-def test_models_requests_owned_types(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        "prime_cli.core.APIClient.get", _recording_discovery_mock({"models": []}, seen)
-    )
-
-    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
+    result = CliRunner().invoke(app, ["train", "models", "-o", "json"])
 
     assert result.exit_code == 0, result.output
-    assert seen and seen[0].get("includeOwnedTypes") == "true"
+    body = json.loads(result.output)
+    assert [o.get("owned_type") for o in body["on_demand"]] == [None, True, None]
+    assert all("owned_type" not in c for c in body["clusters"])
 
 
-def test_models_marks_owned_type_rows(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        "prime_cli.core.APIClient.get", _recording_discovery_mock(_OWNED_PAYLOAD, seen)
-    )
-
-    result = CliRunner().invoke(app, ["train", "models"], env={"COLUMNS": "200"})
-
-    assert result.exit_code == 0, result.output
-    lines = strip_ansi(result.output).splitlines()
-
-    def row(needle: str) -> str:
-        (match,) = [ln for ln in lines if needle in ln]
-        return match
-
-    assert "On-demand (--on-demand)" in row("od-h200")
-    assert "(--on-demand)" not in row("od-b200")
-    assert "On-demand" in row("od-b200")
-    assert "Reserved" in row("cluster-a")
-    assert "(--on-demand)" in row("$3.00")
-    assert "(--on-demand)" not in row("$5.00")
-    # One footer for both tables.
-    assert sum(_OWNED_NOTE in ln for ln in lines) == 1
+# --- anonymous shared-pool entries (ENG-9378) --------------------------------
 
 
-def test_models_without_owned_type_looks_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_models_parse_anonymous_pool_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pool cache entries carry empty or null cluster IDs and names plus
+    `onDemand`; the table shows their GPU type, the JSON flags them."""
     payload = {
-        "models": [],
-        "onDemand": [{"gpuType": "B200_180GB", "pricePerGpuHour": 5.0, "availableNow": True}],
-        "clusters": _PINNABLE_CLUSTERS,
+        "models": [
+            {
+                "name": "qwen/qwen3-8b",
+                "clusters": [
+                    {"clusterId": "", "clusterName": "", "gpuType": "H100_80GB", "onDemand": True},
+                    {"clusterId": None, "gpuType": "B200_180GB", "onDemand": True},
+                    {"clusterId": "cluster-a", "clusterName": "athens", "gpuType": "H200_141GB"},
+                ],
+            }
+        ]
     }
     monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(payload))
 
@@ -1149,27 +870,28 @@ def test_models_without_owned_type_looks_as_before(monkeypatch: pytest.MonkeyPat
     as_json = CliRunner().invoke(app, ["train", "models", "-o", "json"])
 
     assert table.exit_code == 0, table.output
-    plain = strip_ansi(table.output)
-    assert "(--on-demand)" not in plain
-    assert _OWNED_NOTE not in plain
+    assert "B200_180GB, H100_80GB, H200_141GB" in strip_ansi(table.output)
     assert as_json.exit_code == 0, as_json.output
-    body = json.loads(as_json.output)
-    assert all("owned_type" not in entry for entry in body["on_demand"] + body["clusters"])
+    assert json.loads(as_json.output)["available_fft_models"][0]["clusters"] == [
+        {"cluster_id": "", "cluster_name": "", "gpu_type": "H100_80GB", "on_demand": True},
+        {"cluster_id": "", "cluster_name": "", "gpu_type": "B200_180GB", "on_demand": True},
+        {"cluster_id": "cluster-a", "cluster_name": "athens", "gpu_type": "H200_141GB"},
+    ]
 
 
-def test_models_json_carries_owned_type_only_when_set(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        "prime_cli.core.APIClient.get", _recording_discovery_mock(_OWNED_PAYLOAD, seen)
-    )
+@pytest.mark.parametrize(
+    ("entry", "pinnable"),
+    [
+        ({"clusterId": "cluster-a", "clusterName": "athens", "gpuType": "H200_141GB"}, True),
+        ({"clusterId": "cluster-a", "gpuType": "H200_141GB"}, True),
+        ({"clusterId": "cluster-a", "clusterName": None, "gpuType": None}, True),
+        ({"clusterId": "", "clusterName": "athens"}, False),
+        ({"clusterId": None, "clusterName": "athens"}, False),
+        ({"clusterName": "athens"}, False),
+        ({"clusterId": "od-1", "onDemand": True}, False),
+    ],
+)
+def test_pinnable_cluster_tolerates_missing_fields(entry: dict[str, Any], pinnable: bool) -> None:
+    from prime_cli.api.training import PinnableCluster
 
-    result = CliRunner().invoke(app, ["train", "models", "-o", "json"])
-
-    assert result.exit_code == 0, result.output
-    body = json.loads(result.output)
-    assert [o.get("owned_type") for o in body["on_demand"]] == [None, True]
-    assert {c["cluster_id"]: c.get("owned_type") for c in body["clusters"]} == {
-        "cluster-a": None,
-        "od-h200": True,
-        "od-b200": None,
-    }
+    assert PinnableCluster.model_validate(entry).is_pinnable is pinnable

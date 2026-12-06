@@ -104,13 +104,28 @@ class FFTModelClusterInfo(BaseModel):
     implementation detail the user shouldn't reason about — the
     dispatch picker already gates on PRESENT-cache clusters, so any
     entry surfaced here is warm.
+
+    `on_demand` marks an anonymous shared-pool entry: one per GPU type,
+    with empty `cluster_id` and `cluster_name`, because the backend does
+    not expose pool cluster identity.
     """
 
-    cluster_id: str = Field(..., alias="clusterId")
-    cluster_name: str = Field(..., alias="clusterName")
+    cluster_id: str = Field("", alias="clusterId")
+    cluster_name: str = Field("", alias="clusterName")
     gpu_type: str | None = Field(None, alias="gpuType")
+    on_demand: bool = Field(False, alias="onDemand")
 
     model_config = ConfigDict(populate_by_name=True)
+
+    @field_validator("cluster_id", "cluster_name", mode="before")
+    @classmethod
+    def _null_is_empty(cls, value: Any) -> Any:
+        return "" if value is None else value
+
+    @field_validator("on_demand", mode="before")
+    @classmethod
+    def _null_is_false(cls, value: Any) -> Any:
+        return False if value is None else value
 
 
 class AvailableFFTModel(BaseModel):
@@ -156,7 +171,11 @@ class OnDemandGpuTypeAvailability(BaseModel):
     available_now: bool = Field(False, alias="availableNow")
     # Server-driven so the label retires without a CLI release.
     is_beta: bool = Field(False, alias="isBeta")
-    at_capacity: bool = Field(False, validation_alias=AliasChoices("atCapacity", "at_capacity"))
+    at_capacity: bool = Field(
+        False,
+        validation_alias=AliasChoices("atCapacity", "at_capacity"),
+        serialization_alias="atCapacity",
+    )
     owned_type: bool = Field(False, alias="ownedType")
 
     model_config = ConfigDict(populate_by_name=True)
@@ -170,24 +189,35 @@ class OnDemandGpuTypeAvailability(BaseModel):
 class PinnableCluster(BaseModel):
     """A cluster a run can be pinned to with `clusterId` on create.
 
-    `on_demand` marks shared on-demand capacity (billed per GPU-hour)
-    rather than one of the caller's reserved clusters. `owned_type` marks
-    an on-demand cluster of a GPU type the caller also reserves, reachable
-    only with `placement="on_demand"`.
+    Only the caller team's own dedicated clusters can be pinned. Older
+    backends also listed shared on-demand pool clusters, marked
+    `on_demand` (and `owned_type` for a GPU type the caller also
+    reserves); both flags are deprecated and such entries are never
+    shown or offered for pinning (see `is_pinnable`).
     """
 
-    cluster_id: str = Field(..., alias="clusterId")
-    cluster_name: str = Field(..., alias="clusterName")
+    cluster_id: str = Field("", alias="clusterId")
+    cluster_name: str = Field("", alias="clusterName")
     gpu_type: str | None = Field(None, alias="gpuType")
     on_demand: bool = Field(False, alias="onDemand")
     owned_type: bool = Field(False, alias="ownedType")
 
     model_config = ConfigDict(populate_by_name=True)
 
+    @field_validator("cluster_id", "cluster_name", mode="before")
+    @classmethod
+    def _null_is_empty(cls, value: Any) -> Any:
+        return "" if value is None else value
+
     @field_validator("on_demand", "owned_type", mode="before")
     @classmethod
     def _null_is_false(cls, value: Any) -> Any:
         return False if value is None else value
+
+    @property
+    def is_pinnable(self) -> bool:
+        """A dedicated cluster with an ID `--cluster-id` can name."""
+        return not self.on_demand and bool(self.cluster_id.strip())
 
 
 class AvailableFFTModelsResponse(BaseModel):
@@ -195,8 +225,9 @@ class AvailableFFTModelsResponse(BaseModel):
 
     models: list[AvailableFFTModel] = Field(default_factory=list)
     on_demand: list[OnDemandGpuTypeAvailability] = Field(default_factory=list, alias="onDemand")
-    # Every cluster `clusterId` on create accepts for the caller. None, not
-    # empty, when the backend predates cluster pinning and omits the field.
+    # The clusters `clusterId` on create accepts for the caller: its team's
+    # own dedicated clusters. None, not empty, when the backend predates
+    # cluster pinning and omits the field.
     clusters: list[PinnableCluster] | None = None
     # Three states. Explicit False: the account is not enrolled in the
     # on-demand beta, so an empty `on_demand` list is an access denial —

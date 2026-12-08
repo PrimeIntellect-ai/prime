@@ -958,7 +958,79 @@ def test_train_resume_from_rejects_an_empty_id(monkeypatch, tmp_path: Path, resu
     )
 
     assert result.exit_code == 1, result.output
-    assert "--resume-from needs the ID of a PAUSED run" in result.output
+    assert "--resume-from needs a run ID." in result.output
+    assert captured == []
+
+
+def test_train_resume_from_with_resume_step_sends_both_fields(monkeypatch, tmp_path: Path) -> None:
+    captured = _capture_fft_dispatch(monkeypatch)
+    cfg = tmp_path / "rl.toml"
+    cfg.write_text(_FFT_BODY)
+
+    result = runner.invoke(
+        app,
+        ["train", str(cfg), "--resume-from", " run-1 ", "--resume-step", "40", "-y"],
+        env=TEST_ENV,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured[0]["resumeFrom"] == "run-1"
+    assert captured[0]["resumeStep"] == 40
+    assert "initFrom" not in captured[0]
+
+
+def test_train_resume_step_requires_resume_from(monkeypatch, tmp_path: Path) -> None:
+    captured = _capture_fft_dispatch(monkeypatch)
+    cfg = tmp_path / "rl.toml"
+    cfg.write_text(_FFT_BODY)
+
+    result = runner.invoke(app, ["train", str(cfg), "--resume-step", "40", "-y"], env=TEST_ENV)
+
+    assert result.exit_code == 1, result.output
+    assert "--resume-step requires --resume-from." in result.output
+    assert captured == []
+
+
+def test_train_init_from_and_init_step_sends_init_from_object(monkeypatch, tmp_path: Path) -> None:
+    captured = _capture_fft_dispatch(monkeypatch)
+    cfg = tmp_path / "rl.toml"
+    cfg.write_text(_FFT_BODY)
+
+    result = runner.invoke(
+        app,
+        ["train", str(cfg), "--init-from", " sft-run-1 ", "--init-step", "100", "-y"],
+        env=TEST_ENV,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured[0]["initFrom"] == {"runId": "sft-run-1", "step": 100}
+    assert "resumeFrom" not in captured[0]
+    assert "resumeStep" not in captured[0]
+
+
+@pytest.mark.parametrize(
+    "flags,expected",
+    [
+        (["--init-from", "sft-1"], "--init-from and --init-step must be passed together."),
+        (["--init-step", "10"], "--init-from and --init-step must be passed together."),
+        (["--init-from", "  ", "--init-step", "10"], "--init-from needs a run ID."),
+        (
+            ["--resume-from", "r1", "--init-from", "sft-1", "--init-step", "10"],
+            "--init-from and --resume-from are mutually exclusive.",
+        ),
+    ],
+)
+def test_train_init_from_validation(
+    monkeypatch, tmp_path: Path, flags: list[str], expected: str
+) -> None:
+    captured = _capture_fft_dispatch(monkeypatch)
+    cfg = tmp_path / "rl.toml"
+    cfg.write_text(_FFT_BODY)
+
+    result = runner.invoke(app, ["train", str(cfg), *flags, "-y"], env=TEST_ENV)
+
+    assert result.exit_code == 1, result.output
+    assert expected in result.output
     assert captured == []
 
 

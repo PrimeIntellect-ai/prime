@@ -729,6 +729,9 @@ def build_payload_from_toml(
     mode: Optional[str] = None,
     source_ref: Optional[str] = None,
     resume_from: Optional[str] = None,
+    resume_step: Optional[int] = None,
+    init_from_run_id: Optional[str] = None,
+    init_from_step: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build the /v1/training/runs payload from a prime-rl-style TOML dict.
 
@@ -767,8 +770,13 @@ def build_payload_from_toml(
       - source_ref: a prime-rl git ref (branch / tag / sha) the pods
         overlay onto the image at startup, for testing unmerged code
         without an image build. The platform pins the resolved commit.
-      - resume_from: a PAUSED run to continue from. The platform attaches
-        that run's volume when none is given.
+      - resume_from: a run to continue from. Without resume_step the run
+        must be PAUSED and resumes from its latest checkpoint; with
+        resume_step it resumes from that READY checkpoint step.
+      - resume_step: optional checkpoint step of resume_from.
+      - init_from_run_id / init_from_step: a run and READY checkpoint step
+        whose weights initialize a fresh run at step 0 (mutually exclusive
+        with resume_from).
 
     Without `cluster_id`, cluster targeting is backend-side.
     """
@@ -797,4 +805,8 @@ def build_payload_from_toml(
         payload["sourceRef"] = source_ref
     if resume_from is not None:
         payload["resumeFrom"] = resume_from
+    if resume_step is not None:
+        payload["resumeStep"] = resume_step
+    if init_from_run_id is not None and init_from_step is not None:
+        payload["initFrom"] = {"runId": init_from_run_id, "step": init_from_step}
     return payload

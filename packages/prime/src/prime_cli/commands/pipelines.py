@@ -2322,10 +2322,11 @@ def diff_code(
         else:
             console.print("No code differences found.")
         return
-    if not payload["diff"].strip():
+    diff_text = payload.get("diff")
+    if not isinstance(diff_text, str) or not diff_text.strip():
         console.print("No code differences found.")
         return
-    console.print(escape(payload["diff"]))
+    console.print(escape(diff_text))
 
 
 @app.command("pull", epilog=PULL_JSON_HELP)

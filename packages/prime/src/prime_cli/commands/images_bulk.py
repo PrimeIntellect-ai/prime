@@ -762,13 +762,40 @@ def load_harbor_specs(
 _QUOTA_DETAIL_MARKERS = ("image limit exceeded", "image storage limit exceeded")
 
 
+_BULK_SIGNED_URL_RE = re.compile(r"https?://[^\s'\")]+")
+
+
+def _sanitize_bulk_upload_error(exc: BaseException) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        reason = exc.response.reason_phrase or ""
+        header = f"Upload failed: HTTP {status} {reason}".strip()
+        body = (exc.response.text or "").strip()
+        if body:
+            body = _BULK_SIGNED_URL_RE.sub("<redacted-url>", body)[:300]
+            return f"{header}: {body}"
+        return header
+    if isinstance(exc, httpx.HTTPError):
+        return _BULK_SIGNED_URL_RE.sub(
+            "<redacted-url>", f"Upload failed: {exc.__class__.__name__}: {exc}"
+        )
+    return str(exc)
+
+
 def _is_http_429(error: APIError) -> bool:
+    status_code = getattr(error, "status_code", None)
+    if status_code is not None:
+        return status_code == 429
     return "HTTP 429" in str(error)
 
 
 def _is_quota_429(error: APIError) -> bool:
+    if not _is_http_429(error):
+        return False
+    if getattr(error, "retryable", None) is False:
+        return True
     message = str(error).lower()
-    return _is_http_429(error) and any(marker in message for marker in _QUOTA_DETAIL_MARKERS)
+    return any(marker in message for marker in _QUOTA_DETAIL_MARKERS)
 
 
 def _request_with_rate_limit_retry(
@@ -959,7 +986,13 @@ def run_bulk_jobs(
                         raise
                     except (APIError, httpx.HTTPError, OSError) as e:
                         consecutive_deferrals = 0
-                        record(BuildOutcome(spec=spec, status="SUBMIT_FAILED", error=str(e)))
+                        record(
+                            BuildOutcome(
+                                spec=spec,
+                                status="SUBMIT_FAILED",
+                                error=_sanitize_bulk_upload_error(e),
+                            )
+                        )
                     else:
                         consecutive_deferrals = 0
                         in_flight[build_id] = _InFlightBuild(

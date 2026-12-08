@@ -19,6 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 from ..client import APIClient, APIError
+from ..core import is_http_status
 from ..utils import (
     PlainTyper,
     get_console,
@@ -2135,7 +2136,7 @@ def delete_version(
                 f"[green]✓ Version {content_hash} deleted successfully from {env_id}[/green]"
             )
         except APIError as e:
-            if "404" in str(e):
+            if is_http_status(e, 404):
                 console.print(
                     f"[red]Version with content hash '{content_hash}' "
                     f"not found in environment '{env_id}'[/red]"

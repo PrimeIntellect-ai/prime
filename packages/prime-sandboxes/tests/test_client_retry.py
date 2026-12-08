@@ -1276,7 +1276,7 @@ class TestGatewaySandboxTerminated:
         monkeypatch.setattr(SandboxClient, "_gateway_read_file_get", staticmethod(terminated))
         client = SandboxClient.__new__(SandboxClient)
         client._auth_cache = DummySandboxAuthCache()
-        client._get_sandbox_error_context = lambda _sandbox_id: {  # type: ignore[method-assign]
+        client._get_sandbox_error_context = lambda _sandbox_id, **_kw: {  # type: ignore[method-assign]
             "status": None,
             "error_type": None,
             "error_message": None,
@@ -1304,7 +1304,7 @@ class TestGatewaySandboxTerminated:
         client._auth_cache = AsyncGatewayAuthCache()  # type: ignore[assignment]
         client._gateway_client = httpx.AsyncClient(transport=httpx.MockTransport(terminated))
 
-        async def error_context(_sandbox_id: str) -> dict:
+        async def error_context(_sandbox_id: str, **_kw: object) -> dict:
             return {"status": None, "error_type": None, "error_message": None}
 
         client._get_sandbox_error_context = error_context  # type: ignore[method-assign]

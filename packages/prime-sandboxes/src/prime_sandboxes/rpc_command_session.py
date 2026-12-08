@@ -9,6 +9,7 @@ from google.protobuf.message import Message
 
 from ._connectrpc import PYQWEST_BODY_READ_ERROR_MARKERS
 from ._proto.command_session import command_session_pb2
+from .exceptions import ProcessOutputLostError
 
 
 class _CommandSpecLike(Protocol):
@@ -231,6 +232,64 @@ def is_transient_control_fault(error: ConnectError) -> bool:
     )
 
 
+class ReplayCursor:
+    """Output-replay bookkeeping for one command session across re-attaches.
+
+    ``accept`` validates each streamed event before its bytes are exposed: a
+    changed pid, a sequence gap, or an end event that disagrees with the
+    received sequence raises ProcessOutputLostError instead of yielding
+    incomplete output. It returns False for a replayed duplicate to skip.
+    """
+
+    def __init__(self) -> None:
+        self.sequence = 0
+        self.replay: bool | None = None
+        self.interrupted = False
+        self.pid: int | None = None
+
+    def accept(self, response: Message) -> bool:
+        event = cast(_CommandSessionStartResponseLike, response).event
+        kind = event.WhichOneof("event")
+        if kind == "start":
+            pid = int(event.start.pid)
+            if self.pid is not None and self.pid != pid:
+                raise ProcessOutputLostError("Process identity changed while reconnecting")
+            self.pid = pid
+            supported = event.start.output_replay
+            if (self.interrupted or self.replay is True) and not supported:
+                raise ProcessOutputLostError(
+                    "Process stream interrupted, but sandboxd does not support output replay; "
+                    "complete output cannot be guaranteed"
+                )
+            self.replay = supported
+        elif kind == "data" and self.replay:
+            sequence = event.data.sequence
+            if sequence == 0 or sequence > self.sequence + 1:
+                raise ProcessOutputLostError(
+                    f"Process output gap: expected sequence {self.sequence + 1}, "
+                    f"received {sequence}"
+                )
+            if sequence <= self.sequence:
+                return False
+            self.sequence = sequence
+        elif kind == "end" and self.replay:
+            if event.end.output_sequence != self.sequence:
+                raise ProcessOutputLostError(
+                    f"Process exited with missing output: received sequence "
+                    f"{self.sequence}, final sequence {event.end.output_sequence}"
+                )
+        return True
+
+    def interrupt(self, error: BaseException | None) -> None:
+        """Record a dropped stream; without replay, output already lost is unrecoverable."""
+        self.interrupted = True
+        if self.replay is False:
+            raise ProcessOutputLostError(
+                "Process stream interrupted, but sandboxd does not support output replay; "
+                "complete output cannot be guaranteed"
+            ) from error
+
+
 def build_command_session_start_request(
     *,
     command: str,
@@ -325,28 +384,4 @@ def parse_command_session_start_event(
             return "stdout", bytes(event.data.pty)
     if event_kind == "end":
         return "end", int(event.end.exit_code)
-    return None
-
-
-def collect_command_session_start_event(
-    response: Message,
-    stdout_parts: bytearray,
-    stderr_parts: bytearray,
-) -> Optional[int]:
-    event = parse_command_session_start_event(response)
-    if event is None:
-        return None
-    kind, value = event
-    if kind == "stdout":
-        assert isinstance(value, bytes)
-        if value:
-            stdout_parts.extend(value)
-    elif kind == "stderr":
-        assert isinstance(value, bytes)
-        if value:
-            stderr_parts.extend(value)
-    elif kind == "end":
-        assert isinstance(value, int)
-        return value
-
     return None

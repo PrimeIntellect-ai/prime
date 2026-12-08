@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import functools
 import json
+import logging
 import math
 import os
 import re
@@ -32,6 +33,7 @@ from typing import (
     Optional,
     Tuple,
     TypeVar,
+    cast,
 )
 
 import aiofiles
@@ -68,6 +70,7 @@ from .exceptions import (
     BatchStatusUnsupportedError,
     CommandTimeoutError,
     DownloadTimeoutError,
+    ProcessOutputLostError,
     SandboxDiskFullError,
     SandboxFileNotFoundError,
     SandboxFileTooLargeError,
@@ -116,14 +119,17 @@ from .rpc_command_session import (
     COMMAND_SESSION_SEND_INPUT_RPC_METHOD,
     COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
     COMMAND_SESSION_START_RPC_METHOD,
+    ReplayCursor,
     build_command_session_connect_request,
     build_command_session_send_input_request,
     build_command_session_send_signal_request,
     build_command_session_start_request,
-    collect_command_session_start_event,
     is_transient_control_fault,
+    parse_command_session_start_event,
 )
 from .volumes import AsyncVolumes, Volumes
+
+logger = logging.getLogger(__name__)
 
 # Connection-level errors: request never reached the server, so retry is safe
 # for any HTTP method (including non-idempotent POSTs).
@@ -420,6 +426,118 @@ def _ca_bundle() -> bytes:
 def _canonical_uuid_key() -> str:
     """Mint one idempotency key; sandboxd rejects non-canonical UUID spellings."""
     return str(uuid.uuid4())
+
+
+# execute_command re-attaches a dropped stream at most this many times per call.
+_EXEC_MAX_REATTACHES = 8
+_EXEC_REATTACH_BACKOFF_SECONDS = 0.5
+_EXEC_REATTACH_MAX_DELAY_SECONDS = 30
+# Link faults a dropped command stream re-attaches after. Any other code is a
+# definitive answer (auth, quota, invalid request) and is raised as before.
+_EXEC_REATTACH_CODES = frozenset({Code.INTERNAL, Code.UNAVAILABLE, Code.UNKNOWN})
+
+
+class _ExecSession:
+    """One execute_command run as an idempotent command session.
+
+    Start carries a session_uuid, so re-sending it before the StartEvent
+    attaches to the process instead of spawning a second one. After the
+    StartEvent a dropped stream re-attaches with Connect from the last output
+    sequence; sandboxd replays retained output and the exit status.
+    """
+
+    def __init__(
+        self,
+        command: str,
+        working_dir: Optional[str],
+        env: Optional[Dict[str, str]],
+        user: Optional[str],
+        timeout: int,
+    ) -> None:
+        self.uuid = _canonical_uuid_key()
+        self.start = build_command_session_start_request(
+            command=command,
+            working_dir=working_dir,
+            env=env,
+            user=user,
+            session_uuid=self.uuid,
+            after_sequence=0,
+        )
+        self.deadline = time.monotonic() + timeout
+        self.cursor = ReplayCursor()
+        self.stdout = bytearray()
+        self.stderr = bytearray()
+        self.started = False
+        self.reattaches = 0
+
+    def next_call(self) -> Tuple[Message, MethodInfo[Any, Any], int]:
+        """The next attempt's request, method, and remaining deadline in ms."""
+        remaining_ms = int((self.deadline - time.monotonic()) * 1000)
+        if self.started:
+            request = build_command_session_connect_request(
+                session_uuid=self.uuid, after_sequence=self.cursor.sequence
+            )
+            return request, COMMAND_SESSION_CONNECT_RPC_METHOD, remaining_ms
+        return self.start, COMMAND_SESSION_START_RPC_METHOD, remaining_ms
+
+    def feed(self, response: Message) -> Optional[CommandResponse]:
+        """Consume one stream event; returns the result once the process exits."""
+        if not self.cursor.accept(response):
+            return None
+        event = parse_command_session_start_event(response)
+        if event is None:
+            return None
+        kind, value = event
+        if kind == "start":
+            self.started = True
+        elif kind == "stdout":
+            self.stdout.extend(cast(bytes, value))
+        elif kind == "stderr":
+            self.stderr.extend(cast(bytes, value))
+        elif kind == "end":
+            return CommandResponse(
+                stdout=self.stdout.decode("utf-8", errors="replace"),
+                stderr=self.stderr.decode("utf-8", errors="replace"),
+                exit_code=cast(int, value),
+            )
+        return None
+
+    def reauth(self, error: ConnectError) -> None:
+        """A 401 drops the stream too: after the StartEvent it is an interruption."""
+        if self.started:
+            self.cursor.interrupt(error)
+
+    def reattach_delay(self, error: Optional[BaseException]) -> float:
+        """Record a dropped stream (None: ended without an exit event) and return
+        the backoff before re-attaching, or raise when it cannot be recovered."""
+        if isinstance(error, ConnectError) and error.code in (Code.OUT_OF_RANGE, Code.DATA_LOSS):
+            raise ProcessOutputLostError(
+                f"Command output replay unavailable: {error.message}"
+            ) from error
+        # pyqwest transport faults surface as ConnectError, so other exceptions are bugs.
+        link_fault = error is None or (
+            isinstance(error, ConnectError) and error.code in _EXEC_REATTACH_CODES
+        )
+        if not link_fault or self.reattaches >= _EXEC_MAX_REATTACHES:
+            if error is None:
+                raise APIError("Command stream ended without exit code")
+            if isinstance(error, ConnectError):
+                raise APIError(
+                    f"Connect RPC failed ({error.code.value}): {error.message}"
+                ) from error
+            raise APIError(f"Request failed: {error.__class__.__name__}: {error}") from error
+        self.cursor.interrupt(error)
+        self.reattaches += 1
+        logger.warning(
+            "command stream dropped (%s); re-attaching %d/%d",
+            error or "ended without an exit event",
+            self.reattaches,
+            _EXEC_MAX_REATTACHES,
+        )
+        return min(
+            _EXEC_REATTACH_BACKOFF_SECONDS * 2 ** (self.reattaches - 1),
+            _EXEC_REATTACH_MAX_DELAY_SECONDS,
+        )
 
 
 def _live_process_transport() -> HTTPTransport:
@@ -2691,12 +2809,16 @@ class SandboxClient:
         # Sandbox is not running
         _raise_not_running_error(sandbox_id, ctx, command=command, cause=error)
 
-    def _should_retry_upload_error(self, error: httpx.HTTPStatusError, attempt: int) -> bool:
-        """Check if a transient error (408/5xx) on an idempotent upload should be retried."""
-        status = error.response.status_code
-        if status != 408 and status not in RETRYABLE_5XX_STATUSES:
-            return False
-        if _is_gateway_sandbox_not_found(error.response):
+    def _should_retry_upload_error(self, error: httpx.HTTPError, attempt: int) -> bool:
+        """Check if a transient 408/5xx, or a connection dropped mid-response, on an
+        idempotent upload should be retried."""
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            if status != 408 and status not in RETRYABLE_5XX_STATUSES:
+                return False
+            if _is_gateway_sandbox_not_found(error.response):
+                return False
+        elif not isinstance(error, httpx.ReadError):
             return False
         if attempt < MAX_409_RETRIES - 1:
             time.sleep(RETRY_409_BASE_DELAY * (2**attempt))
@@ -3768,20 +3890,18 @@ class SandboxClient:
         user: Optional[str] = None,
     ) -> CommandResponse:
         effective_timeout = timeout if timeout is not None else 300
-        request = build_command_session_start_request(
-            command=command, working_dir=working_dir, env=env, user=user
-        )
+        session = _ExecSession(command, working_dir, env, user, effective_timeout)
 
         reauthed = False
         while True:
+            request, method, timeout_ms = session.next_call()
+            if timeout_ms <= 0:
+                raise CommandTimeoutError(sandbox_id, command, effective_timeout)
             auth = self._auth_cache.get_or_refresh(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
             headers = {"Authorization": f"Bearer {auth['token']}"}
-            stdout_parts = bytearray()
-            stderr_parts = bytearray()
-            exit_code: Optional[int] = None
-            stream_started = False
+            error: Optional[BaseException] = None
 
             command_lease = contextlib.ExitStack()
             rpc_client = ConnectClientSync(
@@ -3793,36 +3913,19 @@ class SandboxClient:
             try:
                 stream = rpc_client.execute_server_stream(
                     request=request,
-                    method=COMMAND_SESSION_START_RPC_METHOD,
+                    method=method,
                     headers=headers,
-                    timeout_ms=effective_timeout * 1000,
+                    timeout_ms=timeout_ms,
                 )
                 for event in stream:
-                    stream_started = True
-                    event_exit_code = collect_command_session_start_event(
-                        event,
-                        stdout_parts,
-                        stderr_parts,
-                    )
-                    if event_exit_code is not None:
-                        exit_code = event_exit_code
-
-                if exit_code is None:
-                    raise APIError("Command stream ended without exit code")
-
-                return CommandResponse(
-                    stdout=stdout_parts.decode("utf-8", errors="replace"),
-                    stderr=stderr_parts.decode("utf-8", errors="replace"),
-                    exit_code=exit_code,
-                )
+                    result = session.feed(event)
+                    if result is not None:
+                        return result
             except ConnectError as e:
-                # Only re-auth before any stream event.
-                if (
-                    e.code == Code.UNAUTHENTICATED
-                    and not stream_started
-                    and self._should_retry_401(sandbox_id, reauthed)
-                ):
+                # Start is idempotent by session_uuid, so re-auth is safe at any point.
+                if e.code == Code.UNAUTHENTICATED and self._should_retry_401(sandbox_id, reauthed):
                     reauthed = True
+                    session.reauth(e)
                     continue
 
                 if e.code == Code.DEADLINE_EXCEEDED:
@@ -3839,14 +3942,16 @@ class SandboxClient:
                         command=command,
                     )
 
-                raise APIError(f"Connect RPC failed ({e.code.value}): {e.message}") from e
+                error = e
             except APIError:
                 raise
             except Exception as e:
-                raise APIError(f"Request failed: {e.__class__.__name__}: {e}") from e
+                error = e
             finally:
                 rpc_client.close()
                 command_lease.close()
+
+            time.sleep(session.reattach_delay(error))
 
     def start_background_job(
         self,
@@ -4510,6 +4615,13 @@ class SandboxClient:
                 return FileUploadResponse.model_validate(response.json())
             except httpx.TimeoutException as e:
                 raise UploadTimeoutError(sandbox_id, file_path, effective_timeout) from e
+            except httpx.ReadError as e:
+                # The connection dropped mid-response. An upload overwrites the whole
+                # file, so resending it is safe.
+                if self._should_retry_upload_error(e, attempt):
+                    attempt += 1
+                    continue
+                raise APIError(f"Upload failed: {e.__class__.__name__}: {e}") from e
             except httpx.HTTPStatusError as e:
                 if e.response.status_code == 507:
                     raise SandboxDiskFullError(
@@ -4583,6 +4695,13 @@ class SandboxClient:
                 return FileUploadResponse.model_validate(response.json())
             except httpx.TimeoutException:
                 raise UploadTimeoutError(sandbox_id, file_path, effective_timeout)
+            except httpx.ReadError as e:
+                # The connection dropped mid-response. An upload overwrites the whole
+                # file, so resending it is safe.
+                if self._should_retry_upload_error(e, attempt):
+                    attempt += 1
+                    continue
+                raise APIError(f"Upload failed: {e.__class__.__name__}: {e}") from e
             except httpx.HTTPStatusError as e:
                 if e.response.status_code == 507:
                     raise SandboxDiskFullError(
@@ -4941,12 +5060,16 @@ class AsyncSandboxClient:
         # Sandbox is not running
         _raise_not_running_error(sandbox_id, ctx, command=command, cause=error)
 
-    async def _should_retry_upload_error(self, error: httpx.HTTPStatusError, attempt: int) -> bool:
-        """Check if a transient 408/5xx on an idempotent upload should be retried (async)."""
-        status = error.response.status_code
-        if status != 408 and status not in RETRYABLE_5XX_STATUSES:
-            return False
-        if _is_gateway_sandbox_not_found(error.response):
+    async def _should_retry_upload_error(self, error: httpx.HTTPError, attempt: int) -> bool:
+        """Check if a transient 408/5xx, or a connection dropped mid-response, on an
+        idempotent upload should be retried (async)."""
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            if status != 408 and status not in RETRYABLE_5XX_STATUSES:
+                return False
+            if _is_gateway_sandbox_not_found(error.response):
+                return False
+        elif not isinstance(error, httpx.ReadError):
             return False
         if attempt < MAX_409_RETRIES - 1:
             await asyncio.sleep(RETRY_409_BASE_DELAY * (2**attempt))
@@ -6318,20 +6441,18 @@ class AsyncSandboxClient:
         user: Optional[str] = None,
     ) -> CommandResponse:
         effective_timeout = timeout if timeout is not None else 300
-        request = build_command_session_start_request(
-            command=command, working_dir=working_dir, env=env, user=user
-        )
+        session = _ExecSession(command, working_dir, env, user, effective_timeout)
 
         reauthed = False
         while True:
+            request, method, timeout_ms = session.next_call()
+            if timeout_ms <= 0:
+                raise CommandTimeoutError(sandbox_id, command, effective_timeout)
             auth = await self._auth_cache.get_or_refresh(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
             headers = {"Authorization": f"Bearer {auth['token']}"}
-            stdout_parts = bytearray()
-            stderr_parts = bytearray()
-            exit_code: Optional[int] = None
-            stream_started = False
+            error: Optional[BaseException] = None
 
             command_lease = contextlib.ExitStack()
             rpc_client = ConnectClient(
@@ -6343,37 +6464,22 @@ class AsyncSandboxClient:
             try:
                 stream = rpc_client.execute_server_stream(
                     request=request,
-                    method=COMMAND_SESSION_START_RPC_METHOD,
+                    method=method,
                     headers=headers,
-                    timeout_ms=effective_timeout * 1000,
+                    timeout_ms=timeout_ms,
                 )
                 async for event in stream:
-                    stream_started = True
-                    event_exit_code = collect_command_session_start_event(
-                        event,
-                        stdout_parts,
-                        stderr_parts,
-                    )
-                    if event_exit_code is not None:
-                        exit_code = event_exit_code
-
-                if exit_code is None:
-                    raise APIError("Command stream ended without exit code")
-
-                return CommandResponse(
-                    stdout=stdout_parts.decode("utf-8", errors="replace"),
-                    stderr=stderr_parts.decode("utf-8", errors="replace"),
-                    exit_code=exit_code,
-                )
+                    result = session.feed(event)
+                    if result is not None:
+                        return result
             except ConnectError as e:
                 raise_if_cancelled(e)
-                # Only re-auth before any stream event.
-                if (
-                    e.code == Code.UNAUTHENTICATED
-                    and not stream_started
-                    and await self._should_retry_401(sandbox_id, reauthed)
+                # Start is idempotent by session_uuid, so re-auth is safe at any point.
+                if e.code == Code.UNAUTHENTICATED and await self._should_retry_401(
+                    sandbox_id, reauthed
                 ):
                     reauthed = True
+                    session.reauth(e)
                     continue
 
                 if e.code == Code.DEADLINE_EXCEEDED:
@@ -6390,14 +6496,16 @@ class AsyncSandboxClient:
                         command=command,
                     )
 
-                raise APIError(f"Connect RPC failed ({e.code.value}): {e.message}") from e
+                error = e
             except APIError:
                 raise
             except Exception as e:
-                raise APIError(f"Request failed: {e.__class__.__name__}: {e}") from e
+                error = e
             finally:
                 await rpc_client.close()
                 command_lease.close()
+
+            await asyncio.sleep(session.reattach_delay(error))
 
     async def start_background_job(
         self,
@@ -7089,6 +7197,13 @@ class AsyncSandboxClient:
                 return FileUploadResponse.model_validate(response.json())
             except httpx.TimeoutException as e:
                 raise UploadTimeoutError(sandbox_id, file_path, effective_timeout) from e
+            except httpx.ReadError as e:
+                # The connection dropped mid-response. An upload overwrites the whole
+                # file, so resending it is safe.
+                if await self._should_retry_upload_error(e, attempt):
+                    attempt += 1
+                    continue
+                raise APIError(f"Upload failed: {e.__class__.__name__}: {e}") from e
             except httpx.HTTPStatusError as e:
                 if e.response.status_code == 507:
                     raise SandboxDiskFullError(
@@ -7163,6 +7278,13 @@ class AsyncSandboxClient:
                 return FileUploadResponse.model_validate(response.json())
             except httpx.TimeoutException:
                 raise UploadTimeoutError(sandbox_id, file_path, effective_timeout)
+            except httpx.ReadError as e:
+                # The connection dropped mid-response. An upload overwrites the whole
+                # file, so resending it is safe.
+                if await self._should_retry_upload_error(e, attempt):
+                    attempt += 1
+                    continue
+                raise APIError(f"Upload failed: {e.__class__.__name__}: {e}") from e
             except httpx.HTTPStatusError as e:
                 if e.response.status_code == 507:
                     raise SandboxDiskFullError(

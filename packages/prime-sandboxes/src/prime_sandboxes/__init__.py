@@ -107,7 +107,7 @@ from .models import (
 from .process import AsyncSandboxProcess
 from .sandbox import AsyncSandboxClient, SandboxClient
 
-__version__ = "0.5.21"
+__version__ = "0.5.22"
 
 # Deprecated alias for backward compatibility
 TimeoutError = APITimeoutError

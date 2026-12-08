@@ -51,6 +51,7 @@ class SandboxErrorCode(str, Enum):
     IDLE_TIMEOUT = "IDLE_TIMEOUT"
     CREATE_FAILED = "CREATE_FAILED"
     INTERNAL = "INTERNAL"
+    PREEMPTED = "PREEMPTED"
 
 
 class TerminationReason(str, Enum):
@@ -837,6 +838,10 @@ class CreateSandboxRequest(BaseModel):
     disk_size_gb: Optional[float] = None
     gpu_count: int = 0
     gpu_type: Optional[str] = None
+    # Spot GPU capacity at a discounted GPU rate. An on-demand GPU sandbox that
+    # fits nowhere else may preempt it: SIGTERM, a grace period, then TERMINATED
+    # with error_type PREEMPTED. Requires gpu_count > 0. None omits the field.
+    spot: Optional[bool] = None
     network_allowlist: Optional[List[str]] = None
     network_denylist: Optional[List[str]] = None
     # Per-host HTTPS header substitution rules; a rule never grants egress.
@@ -878,6 +883,8 @@ class CreateSandboxRequest(BaseModel):
             raise ValueError("gpu_type is required when gpu_count is greater than 0")
         if self.gpu_count == 0 and self.gpu_type is not None:
             raise ValueError("gpu_type requires gpu_count greater than 0")
+        if self.spot and self.gpu_count == 0:
+            raise ValueError("spot requires gpu_count greater than 0")
         return self
 
     @model_validator(mode="after")

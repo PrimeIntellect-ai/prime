@@ -2334,3 +2334,30 @@ def test_checkpoint_delete_all_scopes_to_caller_unless_all_users(
     result = runner.invoke(app, ["sandbox", "checkpoint", "delete", "c1", "--label", "x", "--yes"])
     assert result.exit_code == 1 and "need --all" in strip_ansi(result.output)
     assert len(calls) == 2
+
+
+def test_sandbox_create_spot_sends_spot_and_requires_gpus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_cli(monkeypatch)
+    captured: dict[str, Any] = {}
+
+    def mock_create(self: Any, request: Any) -> Any:
+        captured["request"] = request
+        return SimpleNamespace(id="sbx-spot")
+
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.create", mock_create)
+    result = runner.invoke(
+        app,
+        ["sandbox", "create", "--gpu-count", "1", "--gpu-type", "RTX_PRO_6000", "--spot", "--yes"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "GPUs: RTX_PRO_6000 x1 (spot)" in strip_ansi(result.output)
+    assert captured["request"].spot is True
+
+    captured.clear()
+    rejected = runner.invoke(app, ["sandbox", "create", "--spot", "--yes"])
+    assert rejected.exit_code == 1
+    assert "--spot requires --gpu-count > 0" in strip_ansi(rejected.output)
+    assert captured == {}

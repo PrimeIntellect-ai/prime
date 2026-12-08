@@ -313,3 +313,17 @@ def test_update_images_response_parses_owner_union():
         }
     )
     assert isinstance(response.results[0].after.owner, PlatformImageOwner)
+
+
+def test_spot_requires_gpus_and_is_omitted_by_default() -> None:
+    """spot is sent only when set, and only for GPU sandboxes."""
+    on_demand = CreateSandboxRequest(name="a", docker_image="python:3.11-slim")
+    assert "spot" not in on_demand.model_dump(exclude_none=True)
+
+    spot = CreateSandboxRequest(
+        name="b", docker_image="python:3.11-slim", gpu_count=1, gpu_type="RTX_PRO_6000", spot=True
+    )
+    assert spot.model_dump(exclude_none=True)["spot"] is True
+
+    with pytest.raises(ValueError, match="spot requires gpu_count"):
+        CreateSandboxRequest(name="c", docker_image="python:3.11-slim", spot=True)

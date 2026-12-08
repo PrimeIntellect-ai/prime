@@ -76,6 +76,7 @@ def test_sandbox_error_code_and_termination_reason_match_contract() -> None:
         "IDLE_TIMEOUT",
         "CREATE_FAILED",
         "INTERNAL",
+        "PREEMPTED",
     }
     assert {c.value for c in SandboxErrorCode} == expected_codes
 

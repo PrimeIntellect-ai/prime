@@ -16,7 +16,7 @@ from rich.syntax import Syntax
 from rich.table import Table
 
 from ..client import APIClient, APIError
-from ..core import Config
+from ..core import Config, is_http_status
 from ..utils import (
     DefaultCommandGroup,
     PlainTyper,
@@ -622,11 +622,11 @@ def _parse_eval_status(eval_data: dict[str, Any]) -> tuple[str, EvalStatus | Non
 
 
 def _handle_log_poll_error(eval_id: str, exc: APIError, consecutive_errors: int) -> None:
-    if "404" in str(exc):
+    if is_http_status(exc, 404):
         console.print(f"\n[red]Evaluation {eval_id} not found.[/red]")
         raise typer.Exit(1) from exc
 
-    if "429" not in str(exc):
+    if not is_http_status(exc, 429):
         raise exc
 
     if consecutive_errors >= HOSTED_LOGS_RATE_LIMIT_THRESHOLD:

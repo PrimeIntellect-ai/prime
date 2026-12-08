@@ -59,6 +59,99 @@ class ServerError(APIError):
 _STATUS_ERRORS = {404: NotFoundError, 405: MethodNotAllowedError}
 
 
+def is_http_status(error: BaseException, code: int) -> bool:
+    """Status check by attribute; falls back to the message without its request_id suffix,
+    which is hex and can contain the digits of any status code."""
+    status = getattr(error, "status_code", None)
+    if status is not None:
+        return status == code
+    return str(code) in str(error).split("request_id:")[0]
+
+
+def _extract_cli_error_info(response: httpx.Response) -> tuple[str, Optional[str]]:
+    """Extract human-readable error message and request_id from an HTTP error response."""
+    request_id = response.headers.get("x-request-id") or None
+    content_type = (response.headers.get("content-type") or "").lower()
+    raw_text = response.text or ""
+    stripped = raw_text.lstrip()
+    if "text/html" in content_type or stripped[:20].lower().startswith(
+        ("<!doctype html", "<html", "<head", "<body")
+    ):
+        if response.status_code == 403:
+            return "Blocked at edge (HTTP 403)", request_id
+        if response.status_code == 429:
+            return "Rate limited at edge (HTTP 429)", request_id
+        return f"Edge error (HTTP {response.status_code})", request_id
+    try:
+        parsed = response.json()
+    except ValueError:
+        return raw_text.strip(), request_id
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            request_id = err.get("request_id") or err.get("requestId") or request_id
+            msg = err.get("message") or parsed.get("detail") or ""
+            return str(msg).strip(), request_id
+        if isinstance(err, str):
+            request_id = parsed.get("requestId") or parsed.get("request_id") or request_id
+            msg = parsed.get("message") or parsed.get("detail") or err
+            return str(msg).strip(), request_id
+        if "detail" in parsed and not isinstance(parsed["detail"], list):
+            request_id = parsed.get("request_id") or parsed.get("requestId") or request_id
+            return str(parsed["detail"]).strip(), request_id
+    return raw_text.strip(), request_id
+
+
+def _build_cli_http_error(
+    e: httpx.HTTPStatusError,
+    *,
+    api_key_source: str,
+    base_url: str,
+) -> APIError:
+    status_code = e.response.status_code
+    server_msg, request_id = _extract_cli_error_info(e.response)
+    # Cap like the SDK: a proxy page should not be printed in full.
+    server_msg = server_msg[:500]
+    req_suffix = f" (request_id: {request_id})" if request_id else ""
+
+    if status_code == 401:
+        hint = (
+            "Unset or update PRIME_API_KEY, or check your token permissions."
+            if api_key_source == "PRIME_API_KEY env var"
+            else "Check token permissions, generate a new key at "
+            "https://app.primeintellect.ai/dashboard/tokens, or run 'prime login'."
+        )
+        lead = server_msg or "API key unauthorized."
+        req_part = f", request_id: {request_id}" if request_id else ""
+        return UnauthorizedError(
+            f"{lead} (key source: {api_key_source}, base_url: {base_url}{req_part}). {hint}"
+        )
+    if status_code == 402:
+        lead = (
+            server_msg
+            or "Payment required. Please check your billing status at "
+            "https://app.primeintellect.ai/dashboard/billing"
+        )
+        return PaymentRequiredError(f"{lead}{req_suffix}")
+    if status_code == 422:
+        try:
+            error_response = e.response.json()
+            if isinstance(error_response, dict):
+                if "detail" in error_response and isinstance(error_response["detail"], list):
+                    return ValidationError(error_response["detail"])
+                err_obj = error_response.get("error")
+                details = err_obj.get("details") if isinstance(err_obj, dict) else None
+                if isinstance(details, dict) and isinstance(details.get("errors"), list):
+                    return APIError(f"HTTP 422: {server_msg}{req_suffix}")
+        except (ValueError, KeyError):
+            pass
+
+    error_cls = _STATUS_ERRORS.get(status_code, ServerError if status_code >= 500 else APIError)
+    # str(httpx.HTTPStatusError) names the request URL; never print it.
+    detail = server_msg or e.response.reason_phrase or "request failed"
+    return error_cls(f"HTTP {status_code}: {detail}{req_suffix}")
+
+
 class APITimeoutError(APIError):
     """Raised when API request times out"""
 
@@ -152,43 +245,19 @@ class APIClient:
             if response.status_code == 204 and not response.content:
                 return {}
 
-            result = response.json()
+            try:
+                result = response.json()
+            except ValueError as e:
+                raise APIError(
+                    f"Expected JSON response (HTTP {response.status_code}): "
+                    f"{(response.text or '').strip()[:200]}"
+                ) from e
             if not isinstance(result, dict):
                 raise APIError("API response was not a dictionary")
             return result
         except httpx.HTTPStatusError as e:
-            if e.response.status_code == 401:
-                raise UnauthorizedError(
-                    "API key unauthorized. "
-                    "Please check that your API key has the correct permissions, "
-                    "generate a new one at https://app.primeintellect.ai/dashboard/tokens "
-                    "or run 'prime login' to configure a new API key."
-                ) from e
-            if e.response.status_code == 402:
-                raise PaymentRequiredError(
-                    "Payment required. Please check your billing status at "
-                    "https://app.primeintellect.ai/dashboard/billing"
-                ) from e
-            if e.response.status_code == 422:
-                try:
-                    error_response = e.response.json()
-                    if "detail" in error_response and isinstance(error_response["detail"], list):
-                        raise ValidationError(error_response["detail"]) from e
-                except (ValueError, KeyError):
-                    pass
-
-            error_cls = _STATUS_ERRORS.get(
-                e.response.status_code, ServerError if e.response.status_code >= 500 else APIError
-            )
-            # For other HTTP errors, try to extract the error message from the response
-            try:
-                error_response = e.response.json()
-                if isinstance(error_response, dict) and "detail" in error_response:
-                    raise error_cls(f"HTTP {e.response.status_code}: {error_response['detail']}")
-            except (ValueError, KeyError):
-                pass
-
-            raise error_cls(f"HTTP {e.response.status_code}: {e.response.text or str(e)}") from e
+            key_source = getattr(self.config, "api_key_source", "none")
+            raise _build_cli_http_error(e, api_key_source=key_source, base_url=self.base_url) from e
         except httpx.TimeoutException as e:
             raise APITimeoutError(f"Request timed out: {e}") from e
         except httpx.RequestError as e:
@@ -306,43 +375,19 @@ class AsyncAPIClient:
             if response.status_code == 204 and not response.content:
                 return {}
 
-            result = response.json()
+            try:
+                result = response.json()
+            except ValueError as e:
+                raise APIError(
+                    f"Expected JSON response (HTTP {response.status_code}): "
+                    f"{(response.text or '').strip()[:200]}"
+                ) from e
             if not isinstance(result, dict):
                 raise APIError("API response was not a dictionary")
             return result
         except httpx.HTTPStatusError as e:
-            if e.response.status_code == 401:
-                raise UnauthorizedError(
-                    "API key unauthorized. "
-                    "Please check that your API key has the correct permissions, "
-                    "generate a new one at https://app.primeintellect.ai/dashboard/tokens "
-                    "or run 'prime login' to configure a new API key."
-                ) from e
-            if e.response.status_code == 402:
-                raise PaymentRequiredError(
-                    "Payment required. Please check your billing status at "
-                    "https://app.primeintellect.ai/dashboard/billing"
-                ) from e
-            if e.response.status_code == 422:
-                try:
-                    error_response = e.response.json()
-                    if "detail" in error_response and isinstance(error_response["detail"], list):
-                        raise ValidationError(error_response["detail"]) from e
-                except (ValueError, KeyError):
-                    pass
-
-            error_cls = _STATUS_ERRORS.get(
-                e.response.status_code, ServerError if e.response.status_code >= 500 else APIError
-            )
-            # For other HTTP errors, try to extract the error message from the response
-            try:
-                error_response = e.response.json()
-                if isinstance(error_response, dict) and "detail" in error_response:
-                    raise error_cls(f"HTTP {e.response.status_code}: {error_response['detail']}")
-            except (ValueError, KeyError):
-                pass
-
-            raise error_cls(f"HTTP {e.response.status_code}: {e.response.text or str(e)}") from e
+            key_source = getattr(self.config, "api_key_source", "none")
+            raise _build_cli_http_error(e, api_key_source=key_source, base_url=self.base_url) from e
         except httpx.TimeoutException as e:
             raise APITimeoutError(f"Request timed out: {e}") from e
         except httpx.RequestError as e:

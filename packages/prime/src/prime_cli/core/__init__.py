@@ -12,6 +12,7 @@ from .client import (
     UnauthorizedError,
     ValidationError,
     default_user_agent,
+    is_http_status,
 )
 from .config import Config
 
@@ -28,4 +29,5 @@ __all__ = [
     "UnauthorizedError",
     "ValidationError",
     "default_user_agent",
+    "is_http_status",
 ]

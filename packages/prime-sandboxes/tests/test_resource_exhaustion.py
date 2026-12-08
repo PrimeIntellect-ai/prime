@@ -21,7 +21,8 @@ from prime_sandboxes.sandbox import _build_terminated_message
 TERMINATION_CASES = [
     ("OOM_KILLED", SandboxOOMError, "The sandbox ran out of memory."),
     ("SANDBOX_UNRESPONSIVE", SandboxNotRunningError, "stopped responding and was terminated"),
-    ("NODE_FAILURE", SandboxNotRunningError, "host failed; this was not caused by the sandbox"),
+    ("PLATFORM_FAILURE", SandboxNotRunningError, "platform failure, not the sandbox"),
+    ("NODE_FAILURE", SandboxNotRunningError, "platform failure, not the sandbox"),
     (None, SandboxNotRunningError, "The sandbox was terminated."),
 ]
 
@@ -41,7 +42,7 @@ def test_build_terminated_message(error_type, exception_type, expected):
     elif error_type == "SANDBOX_UNRESPONSIVE":
         assert "memory" not in message
         assert "disk" not in message
-    elif error_type == "NODE_FAILURE":
+    elif error_type in ("PLATFORM_FAILURE", "NODE_FAILURE"):
         assert "Retry with a new sandbox." in message
 
 

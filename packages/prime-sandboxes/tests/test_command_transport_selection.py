@@ -359,7 +359,7 @@ def test_sync_connect_execution_maps_deadline_to_timeout(monkeypatch):
 
     client = SandboxClient(APIClient(api_key="test-key"))
     cast(Any, client)._auth_cache = _FakeCache()
-    cast(Any, client)._get_sandbox_error_context = lambda sandbox_id: {
+    cast(Any, client)._get_sandbox_error_context = lambda sandbox_id, **_kw: {
         "status": "RUNNING",
         "error_type": None,
         "error_message": None,

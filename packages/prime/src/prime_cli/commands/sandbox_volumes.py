@@ -275,9 +275,11 @@ def _import_volume(
     try:
         sandbox_client.volumes.create(name, team_id=team_id, size_gb=size_gb)
     except APIError as error:
-        # Prefix match on the SDK's exact format ("HTTP <status>: <body>"):
-        # a detail string that merely mentions "HTTP 409" is not a conflict.
-        if not str(error).startswith("HTTP 409:"):
+        status_code = getattr(error, "status_code", None)
+        if status_code is not None:
+            if status_code != 409:
+                raise
+        elif not str(error).startswith("HTTP 409:"):
             raise
         # 409 from create is C3's name-taken: the volume already exists in
         # this scope. The importer attaches at the volume's current durable

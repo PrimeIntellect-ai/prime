@@ -1,4 +1,5 @@
 import base64
+import os
 import time
 import webbrowser
 from typing import Optional
@@ -295,6 +296,12 @@ def login(
                             console.print("[yellow]Logged in, but failed to fetch user id[/yellow]")
 
                         console.print("[green]Successfully logged in![/green]")
+                        if os.getenv("PRIME_API_KEY"):
+                            console.print(
+                                "[yellow]Warning:[/yellow] PRIME_API_KEY is currently set in your "
+                                "environment and overrides the saved config file. "
+                                "Run 'unset PRIME_API_KEY' to use your newly logged-in key."
+                            )
                         if key_limits:
                             summary = ", ".join(f"{k}={v}" for k, v in key_limits.items())
                             console.print(f"[dim]API key limits: {summary}[/dim]")

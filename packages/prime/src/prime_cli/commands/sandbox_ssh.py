@@ -53,7 +53,25 @@ def ssh_transport(sandbox_client: SandboxClient, sandbox_id: str) -> Iterator[Sa
 
     sandbox = sandbox_client.get(sandbox_id)
     if sandbox.status != "RUNNING":
-        console.print(f"[red]Error:[/red] Sandbox is not running (status: {sandbox.status})")
+        from rich.markup import escape
+
+        from .sandbox import _format_error_type, _format_termination_reason
+
+        details: list[str] = [f"status: {sandbox.status}"]
+        error_type = getattr(sandbox, "error_type", None)
+        error_message = getattr(sandbox, "error_message", None)
+        termination_reason = getattr(sandbox, "termination_reason", None)
+        if error_type:
+            details.append(f"error: {_format_error_type(error_type)}")
+        elif termination_reason:
+            details.append(f"reason: {_format_termination_reason(str(termination_reason))}")
+        console.print(f"[red]Error:[/red] Sandbox is not running ({escape(', '.join(details))})")
+        if error_message:
+            console.print(f"[red]Details:[/red] {escape(str(error_message))}")
+        if sandbox.status == "PAUSED":
+            console.print(
+                f"[yellow]Hint:[/yellow] Resume it with: prime sandbox resume {escape(sandbox_id)}"
+            )
         raise typer.Exit(1)
 
     temp_dir = tempfile.mkdtemp(prefix="prime-ssh-")

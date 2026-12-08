@@ -88,7 +88,18 @@ class Config:
     def _load_config(self) -> None:
         """Load configuration from file"""
         if self.config_file.exists():
-            config_data = json.loads(self.config_file.read_text())
+            try:
+                config_data = json.loads(self.config_file.read_text())
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+                raise ValueError(
+                    f"Config file {self.config_file} is invalid or unreadable: {e}. "
+                    "Fix or remove it, or run 'prime login' to recreate it."
+                ) from e
+            if not isinstance(config_data, dict):
+                raise ValueError(
+                    f"Config file {self.config_file} is invalid: expected a JSON object. "
+                    "Fix or remove it, or run 'prime login' to recreate it."
+                )
             self.config = ConfigModel(**config_data).model_dump()
         else:
             self.config = {}
@@ -102,6 +113,15 @@ class Config:
     def api_key(self) -> str:
         """Get API key with precedence: env > file > empty."""
         return os.getenv("PRIME_API_KEY") or self.config.get("api_key", "")
+
+    @property
+    def api_key_source(self) -> str:
+        """Describe where the active API key came from."""
+        if os.getenv("PRIME_API_KEY"):
+            return "PRIME_API_KEY env var"
+        if self.config.get("api_key"):
+            return str(self.config_file)
+        return "none"
 
     def set_api_key(self, value: str) -> None:
         """Set API key in config file"""

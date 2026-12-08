@@ -356,13 +356,29 @@ def test_the_group_is_these_commands(api: Dict[str, Any]) -> None:
 
     assert [command.name for command in pipelines.registered_commands] == [
         "push",
+        "up",
         "run",
+        "fork",
         "list",
         "runs",
         "get",
+        "inspect",
+        "call",
         "reply",
+        "steer",
+        "apply",
+        "pools",
+        "set",
+        "relaunch",
+        "drain",
+        "restore",
         "launch",
+        "snapshot",
+        "diff",
+        "pull",
+        "publish",
         "outputs",
+        "traces",
         "stop",
         "delete",
     ]
@@ -744,7 +760,7 @@ def test_stop_with_drain_lets_running_work_finish(review: Dict[str, Any]) -> Non
     assert "get" not in review
 
 
-@pytest.mark.parametrize("gone", ["status", "cards", "drain", "refresh"])
+@pytest.mark.parametrize("gone", ["status", "cards", "refresh"])
 def test_the_commands_folded_away_are_gone(review: Dict[str, Any], gone) -> None:
     result = runner.invoke(app, ["pipelines", gone, "run1"], env=TEST_ENV)
     assert result.exit_code == 2 and review["posts"] == [] and "get" not in review

@@ -771,6 +771,9 @@ def _dispatch_dedicated_run(
     source_ref: Optional[str] = None,
     source_pr: Optional[int] = None,
     resume_from: Optional[str] = None,
+    resume_step: Optional[int] = None,
+    init_from: Optional[str] = None,
+    init_step: Optional[int] = None,
 ) -> None:
     """Hand off to /api/v1/training/runs (prime-rl on a registered
     PrimeCluster). Serves both dedicated run kinds: full-FT RL mega-TOMLs
@@ -902,6 +905,9 @@ def _dispatch_dedicated_run(
         mode=mode,
         source_ref=resolved_source_ref,
         resume_from=resume_from,
+        resume_step=resume_step,
+        init_from_run_id=init_from,
+        init_from_step=init_step,
     )
 
     api_client = APIClient()
@@ -1022,7 +1028,7 @@ def _dispatch_dedicated_run(
                 console.print("[dim]Pin-able clusters: `prime train models`[/dim]")
         else:
             _report_dispatch_error(e, client, resolved_gpu_type, team_id)
-        if resume_from:
+        if resume_from and resume_step is None:
             console.print(
                 f"[yellow]Tip:[/yellow] a run resumes once "
                 f"`prime train get {resume_from}` shows PAUSED"
@@ -1628,9 +1634,32 @@ def create_run(
         None,
         "--resume-from",
         help=(
-            "ID of a PAUSED run to continue from its checkpoint. The new run "
-            "uses the paused run's volume; --volume, if given, must name it."
+            "ID of a run to continue from its checkpoint (must be PAUSED unless "
+            "--resume-step is set)."
         ),
+    ),
+    resume_step: Optional[int] = typer.Option(
+        None,
+        "--resume-step",
+        min=0,
+        help=(
+            "Checkpoint step of --resume-from to resume from (defaults to the "
+            "paused run's latest checkpoint)."
+        ),
+    ),
+    init_from: Optional[str] = typer.Option(
+        None,
+        "--init-from",
+        help=(
+            "ID of a run whose checkpoint weights initialize this run at step 0 "
+            "(requires --init-step; mutually exclusive with --resume-from)."
+        ),
+    ),
+    init_step: Optional[int] = typer.Option(
+        None,
+        "--init-step",
+        min=0,
+        help="Checkpoint step of --init-from to load weights from.",
     ),
 ) -> None:
     """Launch a Hosted Training run from a config file.
@@ -1666,7 +1695,19 @@ def create_run(
         console.print(f"[red]Error:[/red] {rich_escape(conflict)}")
         raise typer.Exit(1)
     if resume_from is not None and not resume_from.strip():
-        console.print("[red]Error:[/red] --resume-from needs the ID of a PAUSED run.")
+        console.print("[red]Error:[/red] --resume-from needs a run ID.")
+        raise typer.Exit(1)
+    if resume_step is not None and resume_from is None:
+        console.print("[red]Error:[/red] --resume-step requires --resume-from.")
+        raise typer.Exit(1)
+    if init_from is not None and not init_from.strip():
+        console.print("[red]Error:[/red] --init-from needs a run ID.")
+        raise typer.Exit(1)
+    if init_from is not None and resume_from is not None:
+        console.print("[red]Error:[/red] --init-from and --resume-from are mutually exclusive.")
+        raise typer.Exit(1)
+    if (init_from is None) != (init_step is None):
+        console.print("[red]Error:[/red] --init-from and --init-step must be passed together.")
         raise typer.Exit(1)
 
     try:
@@ -1716,7 +1757,10 @@ def create_run(
         mode=mode,
         source_ref=ref,
         source_pr=pr,
-        resume_from=resume_from,
+        resume_from=resume_from.strip() if resume_from is not None else None,
+        resume_step=resume_step,
+        init_from=init_from.strip() if init_from is not None else None,
+        init_step=init_step,
     )
 
 

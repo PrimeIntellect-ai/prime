@@ -317,7 +317,7 @@ def test_live_lifecycle_commands_json_and_plain(monkeypatch: pytest.MonkeyPatch)
         if endpoint.endswith("/board/calls"):
             return {"inspect": "read", "steer": "operate", "pools": "operate", "relaunch": "host"}
         if endpoint.endswith("/board/relaunch-status"):
-            return {"seq": 9, "status": "completed"}
+            return {"pending": False, "error": None}
         return SAMPLE_RUN
 
     monkeypatch.setattr("prime_cli.client.APIClient.post", post)
@@ -429,7 +429,7 @@ def test_live_lifecycle_commands_json_and_plain(monkeypatch: pytest.MonkeyPatch)
     set_data = json.loads(r.stdout)
     assert set_data["seq"] == 9
     assert set_data["settings"] == {"flow.max_steps": "50", "flow.lr": "0.001"}
-    assert set_data["status"] == {"seq": 9, "status": "completed"}
+    assert set_data["status"] == {"pending": False, "error": None}
 
     # relaunch
     r = runner.invoke(

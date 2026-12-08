@@ -1823,9 +1823,15 @@ def _wait_for_relaunch(run_id: str, seq: int) -> dict[str, Any]:
             )
         except APIError as error:
             _fail(error)
-        state = str((status or {}).get("status") or "").lower()
-        if state in ("done", "applied", "completed", "succeeded", "failed", "skipped", "error"):
-            return status
+        if isinstance(status, dict) and "pending" in status:
+            if not status["pending"]:
+                if status.get("error"):
+                    _fail(APIError(str(status["error"])))
+                return status
+        else:
+            state = str((status or {}).get("status") or "").lower()
+            if state in ("done", "applied", "completed", "succeeded", "failed", "skipped", "error"):
+                return status
         if time.monotonic() >= deadline:
             _fail(APIError(f"relaunch control {seq} is still pending"))
         time.sleep(_RELAUNCH_POLL_SECONDS)

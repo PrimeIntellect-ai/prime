@@ -1559,6 +1559,14 @@ def create(
         "--gpu-type",
         help="GPU type/model (e.g. RTX_PRO_6000, H200_141GB). Required when --gpu-count > 0",
     ),
+    spot: bool = typer.Option(
+        False,
+        "--spot",
+        help=(
+            "Run as spot GPU capacity at a discounted GPU rate. An on-demand GPU sandbox "
+            "may preempt it (SIGTERM, grace period, then PREEMPTED). Requires --gpu-count > 0"
+        ),
+    ),
     # Hidden for compatibility: VM is the only runtime. The SDK's create()
     # always sends vm=true on the wire.
     vm: Optional[bool] = typer.Option(None, "--vm", hidden=True),
@@ -1715,6 +1723,10 @@ def create(
             )
             raise typer.Exit(1)
 
+        if spot and gpu_count == 0:
+            console.print("[red]--spot requires --gpu-count > 0.[/red]")
+            raise typer.Exit(1)
+
         if idle_timeout_minutes is not None:
             if idle_timeout_minutes < 1:
                 console.print("[red]--idle-timeout-minutes must be at least 1.[/red]")
@@ -1748,6 +1760,13 @@ def create(
         # via Pydantic's extra="ignore" default, hiding the misconfiguration
         # from the user. SDK version floor is bumped in a follow-up release PR.
         request_kwargs: Dict[str, Any] = {}
+        if spot:
+            if "spot" not in CreateSandboxRequest.model_fields:
+                console.print(
+                    "[red]Error:[/red] installed prime-sandboxes SDK does not support --spot."
+                )
+                raise typer.Exit(1)
+            request_kwargs["spot"] = True
         if idle_timeout_minutes is not None:
             if "idle_timeout_minutes" in CreateSandboxRequest.model_fields:
                 request_kwargs["idle_timeout_minutes"] = idle_timeout_minutes
@@ -1820,7 +1839,7 @@ def create(
         runtime_label = "VM (default)" if runtime_defaulted else "VM"
         console.print(f"Runtime: {runtime_label}")
         if gpu_count > 0:
-            console.print(f"GPUs: {gpu_type} x{gpu_count}")
+            console.print(f"GPUs: {gpu_type} x{gpu_count}{' (spot)' if spot else ''}")
         if network_allow is not None:
             console.print(
                 f"Egress Allowlist: {', '.join(network_allow) if network_allow else '(deny all)'}"

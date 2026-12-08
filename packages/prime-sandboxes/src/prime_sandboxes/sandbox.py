@@ -2219,6 +2219,10 @@ _ERROR_TYPE_MESSAGES: Dict[str, str] = {
     "IDLE_TIMEOUT": "The sandbox exceeded its idle timeout and was terminated.",
     "CREATE_FAILED": "The sandbox failed during creation.",
     "INTERNAL": "An internal platform error occurred while running the sandbox.",
+    "PREEMPTED": (
+        "The spot sandbox was preempted to make room for an on-demand GPU sandbox. "
+        "Retry with a new sandbox."
+    ),
     # Legacy error codes still stored on older sandboxes
     "PLACEMENT_UNSATISFIABLE": _PLACEMENT_FAILED_MESSAGE,
     "PLACEMENT_NO_CAPACITY": _PLACEMENT_FAILED_MESSAGE,

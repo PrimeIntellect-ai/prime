@@ -17,7 +17,7 @@ from ._connectrpc import raise_if_cancelled
 from .core import APIError
 from .exceptions import ProcessOutputLostError
 from .rpc_command_session import (
-    _CommandSessionStartResponseLike,
+    ReplayCursor,
     is_recoverable_stream_fault,
     parse_command_session_start_event,
 )
@@ -109,10 +109,7 @@ class AsyncSandboxProcess:
         (``AsyncSandboxClient.attach_process``)."""
         self._detaching = False
         self._remote_exited = False
-        self._output_sequence = 0
-        self._output_replay: bool | None = None
-        self._interrupted = False
-        self._observed_pid: int | None = None
+        self._cursor = ReplayCursor()
         self._output_recovery_failed = False
         self._signals_sent: set[Literal["terminate", "kill"]] = set()
         self._closed = False
@@ -224,7 +221,7 @@ class AsyncSandboxProcess:
                 and self._started.exception() is None
             )
             if (
-                started or self._observed_pid is not None or self._output_recovery_failed
+                started or self._cursor.pid is not None or self._output_recovery_failed
             ) and not self._remote_exited:
                 if "kill" in self._signals_sent:
                     await self._wait_for_exit_event()
@@ -336,41 +333,7 @@ class AsyncSandboxProcess:
         )
         await self._aclose_stream()
         await asyncio.sleep(delay)
-        self._stream = reconnect(self._started.done(), self._output_sequence)
-
-    def _accept_output_event(self, response: Message) -> bool:
-        """Validate replay metadata before exposing any bytes or a successful exit."""
-        event = cast(_CommandSessionStartResponseLike, response).event
-        kind = event.WhichOneof("event")
-        if kind == "start":
-            pid = int(event.start.pid)
-            if self._observed_pid is not None and self._observed_pid != pid:
-                raise ProcessOutputLostError("Process identity changed while reconnecting")
-            self._observed_pid = pid
-            supported = event.start.output_replay
-            if (self._interrupted or self._output_replay is True) and not supported:
-                raise ProcessOutputLostError(
-                    "Process stream interrupted, but sandboxd does not support output replay; "
-                    "complete output cannot be guaranteed"
-                )
-            self._output_replay = supported
-        elif kind == "data" and self._output_replay:
-            sequence = event.data.sequence
-            if sequence == 0 or sequence > self._output_sequence + 1:
-                raise ProcessOutputLostError(
-                    f"Process output gap: expected sequence {self._output_sequence + 1}, "
-                    f"received {sequence}"
-                )
-            if sequence <= self._output_sequence:
-                return False
-            self._output_sequence = sequence
-        elif kind == "end" and self._output_replay:
-            if event.end.output_sequence != self._output_sequence:
-                raise ProcessOutputLostError(
-                    f"Process exited with missing output: received sequence "
-                    f"{self._output_sequence}, final sequence {event.end.output_sequence}"
-                )
-        return True
+        self._stream = reconnect(self._started.done(), self._cursor.sequence)
 
     async def _pump(self) -> None:
         ended = False
@@ -381,7 +344,7 @@ class AsyncSandboxProcess:
                 error: BaseException | None = None
                 try:
                     async for response in self._stream:
-                        if not self._accept_output_event(response):
+                        if not self._cursor.accept(response):
                             continue
                         event = parse_command_session_start_event(response)
                         if event is None:
@@ -420,12 +383,7 @@ class AsyncSandboxProcess:
                         raise error
                     raise APIError("Process stream ended without an exit event")
 
-                self._interrupted = True
-                if self._output_replay is False:
-                    raise ProcessOutputLostError(
-                        "Process stream interrupted, but sandboxd does not support output replay; "
-                        "complete output cannot be guaranteed"
-                    ) from error
+                self._cursor.interrupt(error)
                 reconnects += 1
                 last_reconnect = time.monotonic()
                 await self._reconnect_stream(reconnects, error)

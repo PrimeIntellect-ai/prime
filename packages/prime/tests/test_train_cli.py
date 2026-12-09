@@ -1802,13 +1802,23 @@ _OSC8 = re.compile(r"\x1b\]8;[^;]*;([^\x1b]*)\x1b\\")
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
-def _mock_capacity_discovery(monkeypatch, *, reserved: tuple[str, ...] = ()) -> None:
+def _mock_capacity_discovery(
+    monkeypatch, *, reserved: tuple[str, ...] = (), pool_cached: tuple[str, ...] = ()
+) -> None:
     from prime_cli.api.training import AvailableFFTModelsResponse
 
     payload = {
         "models": [
             {"name": "m", "clusters": [{"clusterId": "c", "clusterName": "n", "gpuType": g}]}
             for g in reserved
+        ]
+        + [
+            # Anonymous shared-pool cache entries carry no cluster identity.
+            {
+                "name": "p",
+                "clusters": [{"clusterId": "", "clusterName": "", "gpuType": g, "onDemand": True}],
+            }
+            for g in pool_cached
         ],
         "onDemand": [
             {"gpuType": "H100_80GB", "pricePerGpuHour": 2.0, "availableNow": True},
@@ -1894,6 +1904,21 @@ def test_dispatch_error_with_reserved_capacity_keeps_backend_detail(
     assert result.exit_code == 1, result.output
     assert _BACKEND_DETAIL in " ".join(result.output.split())
     assert "is at capacity for Hosted Training" not in result.output
+
+
+def test_dispatch_on_at_capacity_gpu_ignores_pool_cache_entries(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A model warm on the shared pool is not reserved capacity."""
+    _mock_capacity_discovery(monkeypatch, pool_cached=("B200_180GB",))
+    _fail_create_run(monkeypatch, APIError(_BACKEND_CAPACITY_ERROR))
+
+    result = _dispatch_on(tmp_path, "B200_180GB")
+
+    assert result.exit_code == 1, result.output
+    plain = " ".join(result.output.split())
+    assert "B200_180GB is at capacity for Hosted Training right now." in plain
+    assert "Pick another GPU type from `prime train gpus`." in plain
 
 
 def test_dispatch_auth_error_is_not_blamed_on_capacity(monkeypatch, tmp_path: Path) -> None:
@@ -2109,7 +2134,10 @@ def test_train_rejected_pin_shows_the_backend_detail(monkeypatch, tmp_path: Path
     assert result.exit_code == 1, result.output
     lines = result.output.splitlines()
     assert f"Error: {detail}" in lines
-    assert "Pin-able clusters: `prime train models`" in lines
+    assert (
+        "Only your team's dedicated clusters can be pinned; list them with `prime train gpus`."
+        in " ".join(result.output.split())
+    )
     assert "HTTP 400" not in result.output
     # The GPU-type capacity lookup would misattribute a rejected pin.
     assert lookups == []

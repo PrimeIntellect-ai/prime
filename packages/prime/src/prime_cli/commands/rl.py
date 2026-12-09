@@ -22,8 +22,12 @@ from prime_cli.core import Config
 
 from ..api.rl import EnvServerInfo, RLClient, RLRun, RunFailure, RunRestarts
 from ..api.training import (
+    AvailableFFTModel,
+    AvailableFFTModelsResponse,
+    AvailableGpuTypesResponse,
     HostedTrainingClient,
     HostedTrainingRunResponse,
+    OnDemandGpuTypeAvailability,
     build_payload_from_toml,
     resolve_pull_request_head,
 )
@@ -79,18 +83,24 @@ RL_DISPATCH_JSON_HELP = json_output_help(
 )
 
 RL_MODELS_JSON_HELP = json_output_help(
-    ".available_fft_models[] = {name, clusters[{cluster_id, cluster_name, gpu_type?}]}",
+    ".available_fft_models[] = {name, clusters[{cluster_id, cluster_name, gpu_type?, "
+    "on_demand?}]} — on_demand = true marks an anonymous shared-pool entry (empty "
+    "cluster_id and cluster_name), one per GPU type",
+    "Kept for backward compatibility; `prime train gpus -o json` carries the same data:",
     ".on_demand[]? = {gpu_type, price_per_gpu_hour, available_now, discount_label?, is_beta, "
     "at_capacity, owned_type?}",
-    # available_now = the backend reports some free pool headroom for the
-    # GPU type; a run can still queue on GPU count/topology. at_capacity =
-    # priced but no inventory at all; listed after the sellable types.
-    ".on_demand_beta_access? = true | false — known on-demand beta enrollment; "
-    "false means 'not enrolled', absent means the backend did not report it",
-    ".clusters[]? = {cluster_id, cluster_name, gpu_type?, on_demand, owned_type?} — clusters "
-    "`--cluster-id` accepts; absent when the backend predates cluster pinning",
-    ".on_demand[].owned_type?, .clusters[].owned_type? = true — a GPU type you also "
-    "reserve, used only with `--on-demand`; absent otherwise",
+    ".on_demand_beta_access? = true | false — deprecated; absent when not reported",
+    ".clusters[]? = {cluster_id, cluster_name, gpu_type?, on_demand} — your team's dedicated "
+    "clusters `--cluster-id` accepts; absent when the backend predates cluster pinning",
+)
+
+RL_GPUS_JSON_HELP = json_output_help(
+    ".gpuTypes[] = string — every GPU type a run can be dispatched on",
+    ".onDemandGpuTypes[] = string — the subset billed per GPU-hour on shared capacity",
+    ".onDemand[]? = {gpuType, pricePerGpuHour, availableNow, atCapacity, isBeta, "
+    "discountLabel, ownedType?} — rates and availability; absent when they could not be loaded",
+    ".clusters[]? = {clusterId, clusterName, gpuType} — your team's dedicated clusters "
+    "`--cluster-id` accepts; absent when the backend did not report them",
 )
 
 
@@ -688,7 +698,7 @@ def _selected_cluster_id(
         if candidate is not None and not 1 <= len(candidate) <= CLUSTER_ID_MAX_LENGTH:
             raise ValueError(
                 f"{label} must be 1-{CLUSTER_ID_MAX_LENGTH} characters; "
-                "list clusters with `prime train models`."
+                "list your team's dedicated clusters with `prime train gpus`."
             )
     return cluster_id or config_cluster_id
 
@@ -1025,7 +1035,10 @@ def _dispatch_dedicated_run(
             console.print(f"[red]Error:[/red] {rich_escape(api_detail(e))}")
             unrelated = (UnauthorizedError, PaymentRequiredError, ServerError, APITimeoutError)
             if not isinstance(e, unrelated):
-                console.print("[dim]Pin-able clusters: `prime train models`[/dim]")
+                console.print(
+                    "[dim]Only your team's dedicated clusters can be pinned; "
+                    "list them with `prime train gpus`.[/dim]"
+                )
         else:
             _report_dispatch_error(e, client, resolved_gpu_type, team_id)
         if resume_from and resume_step is None:
@@ -1050,7 +1063,7 @@ def _print_on_demand_notice(out: Any) -> None:
     out.print(
         "[yellow]On-demand[/yellow] placement requested: the run is billed per "
         "GPU-hour even if your team has reserved capacity of this GPU type. "
-        "Rates: `prime train models`.\n",
+        "Rates: `prime train gpus`.\n",
         highlight=False,
     )
 
@@ -1560,7 +1573,8 @@ def create_run(
         None,
         "--cluster-id",
         help=(
-            "Pin the run to one cluster (IDs: `prime train models`). A "
+            "Pin the run to one of your team's dedicated clusters (IDs: "
+            "`prime train gpus`); on-demand capacity can't be pinned. A "
             "--gpu-type given with it must match the cluster's; omitted, "
             "the cluster's GPU type is used. Falls back to a top-level "
             '`cluster_id = "..."` in the TOML if unset, then to the '
@@ -1572,7 +1586,7 @@ def create_run(
         "--on-demand/--no-on-demand",
         help=(
             "Run on billed on-demand capacity (per GPU-hour, rates: `prime "
-            "train models`) even if your team has reserved capacity of the "
+            "train gpus`) even if your team has reserved capacity of the "
             "GPU type. Runs the default prime-rl image, so it can't be "
             "combined with --image-tag. Falls back to a "
             "top-level `on_demand = true` in the TOML if unset, then to the "
@@ -1836,15 +1850,11 @@ def list_models(
         help="Deprecated: the shared LoRA section is gone, so this is the default.",
     ),
 ) -> None:
-    """List available models for Hosted Training.
+    """List the models available for Hosted Training.
 
-    Shows the models pre-cached on dedicated dispatch clusters, plus
-    purchasable on-demand capacity and the clusters `--cluster-id` can pin
-    a run to, when the backend reports them. On-demand rates and clusters
-    of GPU types the team also reserves are marked: they need `--on-demand`.
-    The on-demand beta-enrollment flag is tri-state: explicit false/true are
-    reported as backend data; unknown (field absent) is treated as no
-    signal, never as a denial.
+    Shows the models pre-cached for full-FT dispatch and the GPU types each
+    is warm on. GPU types, rates, availability and the clusters
+    `--cluster-id` can pin are listed by `prime train gpus`.
     """
     validate_output_format(output, console)
 
@@ -1859,79 +1869,58 @@ def list_models(
         raise typer.Exit(1)
 
     fft_models = response.models
-    on_demand = sorted(response.on_demand, key=lambda entry: entry.at_capacity)
-    on_demand_beta_access = response.on_demand_beta_access
-    clusters = response.clusters
+    on_demand = _sorted_on_demand(response.on_demand)
 
     if output == "json":
         # Always include the models key (empty allowed) so scripts can rely
-        # on `.available_fft_models[]` being present.
-        payload: dict[str, Any] = {"available_fft_models": [m.model_dump() for m in fft_models]}
+        # on `.available_fft_models[]` being present. The other keys predate
+        # `prime train gpus` and stay for scripts that read them here.
+        payload: dict[str, Any] = {"available_fft_models": [_dump_fft_model(m) for m in fft_models]}
         if on_demand:
-            payload["on_demand"] = [_dump_owned_type(o) for o in on_demand]
-        if on_demand_beta_access is not None:
-            # `is not None` so an explicit false survives (a denial is
-            # data); unknown — older backend — is omitted.
-            payload["on_demand_beta_access"] = on_demand_beta_access
-        if clusters is not None:
-            payload["clusters"] = [_dump_owned_type(c) for c in clusters]
+            payload["on_demand"] = [_dump_without_false(o, "owned_type") for o in on_demand]
+        if response.on_demand_beta_access is not None:
+            payload["on_demand_beta_access"] = response.on_demand_beta_access
+        if response.clusters is not None:
+            payload["clusters"] = [
+                c.model_dump(exclude={"owned_type"}) for c in _pinnable(response.clusters)
+            ]
         output_data_as_json(payload, console)
         return
 
     if fft_models:
         _render_fft_models_table(fft_models)
-    elif not on_demand:
-        _render_discovery_empty_state(on_demand_beta_access)
-
-    if on_demand:
-        if fft_models:
-            console.print()
-        _render_on_demand_table(on_demand)
-
-    if clusters:
-        console.print()
-        _render_clusters_table(clusters)
-
-    if any(entry.owned_type for entry in [*on_demand, *(clusters or [])]):
-        console.print(_OWNED_TYPE_NOTE)
+    elif on_demand:
+        console.print("[yellow]No models are pre-cached for Hosted Training right now.[/yellow]")
+        console.print("[dim]On-demand runs download an uncached model when they start.[/dim]")
+    else:
+        _render_discovery_empty_state(response.on_demand_beta_access)
 
 
-def _dump_owned_type(entry: Any) -> dict[str, Any]:
-    """`owned_type` only when set, so output from backends that never send
-    it stays as it was."""
-    return entry.model_dump(exclude=None if entry.owned_type else {"owned_type"})
+def _dump_without_false(entry: Any, *flags: str, by_alias: bool = False) -> dict[str, Any]:
+    """Boolean flags only when set, so output from backends that never send
+    them stays as it was."""
+    unset = {flag for flag in flags if not getattr(entry, flag)}
+    return entry.model_dump(exclude=unset or None, by_alias=by_alias)
 
 
-_OWNED_TYPE_NOTE = (
-    "[dim]Rows marked (--on-demand) are GPU types your team also reserves; a run "
-    "uses them only with `prime train <config> --on-demand`.[/dim]"
-)
+def _dump_fft_model(model: AvailableFFTModel) -> dict[str, Any]:
+    return {
+        "name": model.name,
+        "clusters": [_dump_without_false(c, "on_demand") for c in model.clusters],
+    }
 
 
-def _render_clusters_table(clusters: list) -> None:
-    """Render the clusters `--cluster-id` accepts, reserved ones first."""
-    table = Table(title="Clusters", title_justify="left")
-    table.add_column("Cluster ID", style="cyan", no_wrap=True)
-    table.add_column("Name")
-    table.add_column("GPU Type", style="magenta")
-    table.add_column("Capacity")
-
-    for cluster in sorted(clusters, key=lambda c: (c.on_demand, c.gpu_type or "", c.cluster_name)):
-        table.add_row(
-            rich_escape(cluster.cluster_id),
-            rich_escape(cluster.cluster_name),
-            rich_escape(cluster.gpu_type or "-"),
-            _cluster_capacity_label(cluster),
-        )
-
-    console.print(table)
-    console.print("[dim]Pin a run to one with `prime train <config> --cluster-id <id>`.[/dim]")
+def _sorted_on_demand(on_demand: list) -> list:
+    """Sellable GPU types first, then the at-capacity ones, each in backend order."""
+    return sorted(on_demand, key=lambda entry: entry.at_capacity)
 
 
-def _cluster_capacity_label(cluster: Any) -> str:
-    if not cluster.on_demand:
-        return "Reserved"
-    return "On-demand (--on-demand)" if cluster.owned_type else "On-demand"
+def _pinnable(clusters: Optional[list]) -> list:
+    """The clusters `--cluster-id` can name: the team's own dedicated ones.
+
+    Older backends also listed shared on-demand pool clusters, which can no
+    longer be pinned; entries without an ID cannot be named at all."""
+    return [c for c in clusters or [] if c.is_pinnable]
 
 
 def _render_discovery_empty_state(on_demand_beta_access: bool | None) -> None:
@@ -1975,68 +1964,131 @@ def _render_fft_models_table(fft_models: list) -> None:
     for model in sorted(fft_models, key=lambda m: _model_name_sort_key(m.name)):
         gpu_types = sorted({c.gpu_type for c in model.clusters if c.gpu_type})
         table.add_row(
-            model.name,
-            ", ".join(gpu_types) or "-",
+            rich_escape(model.name),
+            rich_escape(", ".join(gpu_types) or "-"),
         )
 
     console.print(table)
-    console.print("[dim]Models pre-cached on clusters you can dispatch FFT runs to.[/dim]")
+    console.print("[dim]Models pre-cached on GPU types you can dispatch full-FT runs to.[/dim]")
 
 
-def _render_on_demand_table(on_demand: list) -> None:
-    """Render purchasable on-demand capacity.
+_OWNED_TYPE_NOTE = (
+    "[dim]Rows marked (--on-demand) are GPU types your team also reserves; a run "
+    "uses their on-demand rate only with `prime train <config> --on-demand`.[/dim]"
+)
 
-    Keyed by GPU type rather than by model, because an on-demand run
-    downloads a model that is not cached instead of being rejected — the
-    model table above covers what is warm.
 
-    `available_now` reports that the backend currently sees some free
+def _availability_label(entry: OnDemandGpuTypeAvailability) -> str:
+    """`available_now` reports that the backend currently sees some free
     pool headroom for the GPU type — a coarse capacity hint, not an
-    admission decision: whether a run starts or queues also depends on
-    its GPU count and topology, which the discovery endpoint knows
-    nothing about. Hence a `Capacity` column (Available/Busy) plus a
-    queue caveat, never a start-time promise.
+    admission decision: whether a run starts or queues also depends on its
+    GPU count and topology, which discovery knows nothing about. Hence
+    Available/Busy plus a queue caveat, never a start-time promise."""
+    if entry.at_capacity:
+        return "[dim]At capacity[/dim]"
+    if entry.available_now:
+        return "[green]Available[/green]"
+    return "[yellow]Busy[/yellow]"
+
+
+def _render_gpu_types_table(gpu_types: AvailableGpuTypesResponse, on_demand: list) -> bool:
+    """Render one row per way to run on a GPU type; False when there is none.
+
+    Reserved types (the team's or your own allocations) come first, then
+    the shared on-demand pool by rate entry: sellable, unpriced (rates
+    could not be loaded), at capacity. A type reserved and also sold
+    on-demand gets both rows; its on-demand row needs `--on-demand`.
 
     Notes are printed under the table rather than as its caption, which
     Rich wraps to the table's width and styles italic.
     """
-    beta = any(entry.is_beta for entry in on_demand)
-    table = Table(
-        title="On-Demand Capacity" + (" [yellow](beta)[/yellow]" if beta else ""),
-        title_justify="left",
-    )
-    table.add_column("GPU Type", style="magenta")
-    table.add_column("$/GPU-hr", style="green", justify="right")
-    table.add_column("Capacity")
+    priced = {entry.gpu_type for entry in on_demand}
+    pool_types = set(gpu_types.on_demand_gpu_types) | {
+        entry.gpu_type for entry in on_demand if not entry.owned_type
+    }
+    reserved = [t for t in gpu_types.gpu_types if t not in pool_types]
+    unpriced = [t for t in gpu_types.gpu_types if t in pool_types and t not in priced]
+    if not reserved and not on_demand and not unpriced:
+        return False
 
-    promos = []
-    for entry in on_demand:
-        if entry.at_capacity:
-            capacity = "[dim]At capacity[/dim]"
-        elif entry.available_now:
-            capacity = "[green]Available[/green]"
-        else:
-            capacity = "[yellow]Busy[/yellow]"
-        if entry.owned_type:
-            capacity += " (--on-demand)"
-        table.add_row(entry.gpu_type, f"${entry.price_per_gpu_hour:.2f}", capacity)
-        if entry.discount_label:
-            promos.append(entry.discount_label)
+    table = Table(title="GPU Types", title_justify="left")
+    table.add_column("GPU Type", style="magenta", no_wrap=True)
+    table.add_column("Capacity")
+    table.add_column("$/GPU-hr", style="green", justify="right")
+    table.add_column("Availability")
+
+    for gpu_type in reserved:
+        table.add_row(rich_escape(gpu_type), "Reserved", "-", "-")
+    sellable = [entry for entry in on_demand if not entry.at_capacity]
+    at_capacity = [entry for entry in on_demand if entry.at_capacity]
+    for entry in sellable:
+        table.add_row(*_on_demand_row(entry))
+    for gpu_type in unpriced:
+        table.add_row(rich_escape(gpu_type), "On-demand", "-", "-")
+    for entry in at_capacity:
+        table.add_row(*_on_demand_row(entry))
 
     console.print(table)
+
+    promos = sorted({entry.discount_label for entry in on_demand if entry.discount_label})
     if promos:
-        joined = ", ".join(rich_escape(label) for label in sorted(set(promos)))
+        joined = ", ".join(rich_escape(label) for label in promos)
         console.print(f"[bold yellow]{joined}[/bold yellow]")
-    # The rate is snapshotted at dispatch (queue promotion reuses it),
-    # while billable time only starts once pods are ready — two different
-    # events, not "when the run starts".
-    console.print(
-        "[dim]Rates are fixed at dispatch and billed per GPU-hour from pod ready, "
-        "prorated per second.[/dim]"
-    )
-    console.print("[dim]Runs may queue depending on GPU count and topology.[/dim]")
-    if any(entry.at_capacity for entry in on_demand):
+    if reserved:
+        console.print(
+            "[dim]Reserved capacity is your team's or your own allocation and is not "
+            "billed per GPU-hour.[/dim]"
+        )
+    if on_demand or unpriced:
+        # The rate is snapshotted at dispatch (queue promotion reuses it),
+        # while billable time only starts once pods are ready — two
+        # different events, not "when the run starts".
+        console.print(
+            "[dim]On-demand rates are fixed at dispatch and billed per GPU-hour from "
+            "pod ready, prorated per second.[/dim]"
+        )
+        console.print("[dim]Runs may queue depending on GPU count and topology.[/dim]")
+    if any(entry.owned_type for entry in on_demand):
+        console.print(_OWNED_TYPE_NOTE)
+    console.print("[dim]Choose one with `prime train <config> --gpu-type <type>`.[/dim]")
+    if at_capacity:
         print_dedicated_capacity_hint()
+    return True
+
+
+def _on_demand_row(entry: OnDemandGpuTypeAvailability) -> tuple[str, str, str, str]:
+    capacity = "On-demand"
+    if entry.is_beta:
+        capacity += " [yellow](beta)[/yellow]"
+    if entry.owned_type:
+        capacity += " (--on-demand)"
+    return (
+        rich_escape(entry.gpu_type),
+        capacity,
+        f"${entry.price_per_gpu_hour:.2f}",
+        _availability_label(entry),
+    )
+
+
+def _render_clusters_table(clusters: list) -> None:
+    """Render the team's dedicated clusters `--cluster-id` accepts."""
+    table = Table(title="Dedicated Clusters", title_justify="left")
+    table.add_column("Cluster ID", style="cyan", no_wrap=True)
+    table.add_column("Name")
+    table.add_column("GPU Type", style="magenta")
+
+    for cluster in sorted(clusters, key=lambda c: (c.gpu_type or "", c.cluster_name, c.cluster_id)):
+        table.add_row(
+            rich_escape(cluster.cluster_id),
+            rich_escape(cluster.cluster_name or "-"),
+            rich_escape(cluster.gpu_type or "-"),
+        )
+
+    console.print(table)
+    console.print(
+        "[dim]Pin a run to one with `prime train <config> --cluster-id <id>`. Only your "
+        "team's dedicated clusters can be pinned.[/dim]"
+    )
 
 
 def _at_capacity_rejection(
@@ -2053,7 +2105,7 @@ def _at_capacity_rejection(
         discovery = client.get_available_fft(team_id=team_id)
     except Exception:
         return False
-    reserved = {c.gpu_type for m in discovery.models for c in m.clusters}
+    reserved = {c.gpu_type for m in discovery.models for c in m.clusters if not c.on_demand}
     if gpu_type in reserved:
         return False
     return any(o.gpu_type == gpu_type and o.at_capacity for o in discovery.on_demand)
@@ -2076,7 +2128,7 @@ def _report_dispatch_error(
     if _PLACEMENT_FAILURE.search(detail):
         console.print(
             f"[red]Error:[/red] {gpu} is at capacity for Hosted Training right now. "
-            "Pick another GPU type from `prime train models`."
+            "Pick another GPU type from `prime train gpus`."
         )
     else:
         console.print(f"[red]Error:[/red] {rich_escape(detail)}")
@@ -2084,55 +2136,74 @@ def _report_dispatch_error(
     print_dedicated_capacity_hint()
 
 
-@app.command("gpus", rich_help_panel="Commands")
+@app.command("gpus", rich_help_panel="Commands", epilog=RL_GPUS_JSON_HELP)
 def list_gpus(
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
-    """List GPU types you can dispatch a full-FT run on.
+    """List GPU types for Hosted Training, with rates and availability.
 
     Reserved types (your team's or your own allocations) plus the types
     sold on-demand, which is what dispatch accepts: placement picks
     reserved capacity for the types you already hold and the billed
-    shared pool for the rest. Uses the active team from `prime config`
-    when set, otherwise your personal allocations. Pass any value to
-    `prime train run --gpu-type <value>` to steer dispatch.
+    shared pool for the rest. On-demand rows carry their $/GPU-hr rate and
+    whether the pool has free capacity. Your team's dedicated clusters,
+    which `--cluster-id` can pin a run to, are listed below when there are
+    any. Uses the active team from `prime config` when set, otherwise your
+    personal allocations. Pass a GPU type to
+    `prime train <config> --gpu-type <type>` to steer dispatch.
     """
     validate_output_format(output, console)
 
     try:
-        api_client = APIClient()
-        client = HostedTrainingClient(api_client)
+        client = HostedTrainingClient(APIClient())
         config = Config()
         response = client.list_available_gpu_types(team_id=config.team_id)
     except APIError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
 
-    if output == "json":
-        output_data_as_json(
-            {
-                "gpuTypes": response.gpu_types,
-                "onDemandGpuTypes": response.on_demand_gpu_types,
-            },
-            console,
+    # Rates, availability and pinnable clusters come from the discovery
+    # endpoint; without them the GPU types are still worth listing.
+    discovery: Optional[AvailableFFTModelsResponse]
+    try:
+        discovery = client.get_available_fft(
+            team_id=config.team_id, include_owned_types=True, missing_ok=False
         )
+    except APIError as e:
+        discovery = None
+        get_console(stderr=True).print(
+            f"[yellow]Warning:[/yellow] could not load on-demand rates and availability: "
+            f"{rich_escape(str(e))}"
+        )
+
+    on_demand = _sorted_on_demand(discovery.on_demand) if discovery else []
+    clusters = discovery.clusters if discovery else None
+    pinnable = _pinnable(clusters)
+
+    if output == "json":
+        payload: dict[str, Any] = {
+            "gpuTypes": response.gpu_types,
+            "onDemandGpuTypes": response.on_demand_gpu_types,
+        }
+        if discovery is not None:
+            payload["onDemand"] = [
+                _dump_without_false(o, "owned_type", by_alias=True) for o in on_demand
+            ]
+        if clusters is not None:
+            payload["clusters"] = [
+                c.model_dump(by_alias=True, include={"cluster_id", "cluster_name", "gpu_type"})
+                for c in pinnable
+            ]
+        output_data_as_json(payload, console)
         return
 
-    if not response.gpu_types:
+    if not _render_gpu_types_table(response, on_demand):
         console.print(
             "[yellow]No GPU types available.[/yellow] Contact support if you need access."
         )
-        return
-
-    # A flat list hid the one difference that costs money, so the
-    # on-demand ones are marked. `prime train models` carries the rates.
-    on_demand = set(response.on_demand_gpu_types)
-    console.print("[bold]Available GPU types[/bold] [dim](full-FT dispatch)[/dim]")
-    for gpu_type in response.gpu_types:
-        suffix = "  [dim](on-demand, billed per GPU-hour)[/dim]" if gpu_type in on_demand else ""
-        console.print(f"  [cyan]{gpu_type}[/cyan]{suffix}")
-    if on_demand:
-        console.print("[dim]Rates: `prime train models`[/dim]")
+    if pinnable:
+        console.print()
+        _render_clusters_table(pinnable)
 
 
 def _prompt_required_text(label: str, help_text: str, empty_error: str) -> str:

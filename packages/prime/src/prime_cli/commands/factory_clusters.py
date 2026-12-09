@@ -343,19 +343,21 @@ def _short_reason(reason: str) -> str:
     return short(reason)
 
 
-def _node_state(node: NodeMetrics) -> str:
+def _node_state(node: NodeMetrics, stacked: bool = False) -> str:
     """The node's state, with a GPU error in place of "ready" (or after any other state),
-    then Slurm's reason and which exporters are silent."""
+    then Slurm's reason and which exporters are silent; one per line when ``stacked``."""
     state = _state(node.state)
     if node.health == "gpu_error":
         error = "GPU error" if is_plain_mode() else "[bold red]GPU error[/bold red]"
         state = error if node.state == "ready" else f"{state}, {error}"
     if node.slurm_reason:
         reason = escape(_short_reason(node.slurm_reason))
-        state += f" {reason}" if is_plain_mode() else f" [yellow]{reason}[/yellow]"
+        reason = reason if is_plain_mode() else f"[yellow]{reason}[/yellow]"
+        state += f"\n{reason}" if stacked else f" {reason}"
     note = _reporting_note(node)
     if note:
-        state += f", {note}" if is_plain_mode() else f", [yellow]{note}[/yellow]"
+        note = note if is_plain_mode() else f"[yellow]{note}[/yellow]"
+        state += f"\n{note}" if stacked else f", {note}"
     return state
 
 
@@ -748,7 +750,7 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
         gpu_mem = _pct(v.gpu_memory_used_bytes, v.gpu_memory_total_bytes)
         row = [
             escape(node.name),
-            _node_state(node),
+            _node_state(node, stacked=True),
             _gpu_util(v) + cur.note("gpu_util_percent", "gpu_util_min_percent"),
             (
                 _used_of_total(v.gpu_memory_used_bytes, v.gpu_memory_total_bytes, bar=False)

@@ -1124,6 +1124,18 @@ def _rows(output: str) -> Dict[str, str]:
     return rows
 
 
+def _state_notes(output: str, name: str) -> str:
+    """The lines a node's STATE cell wraps onto below its row, joined."""
+    lines = output.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith(name + " "))
+    notes = []
+    for line in lines[start + 1 :]:
+        if not line.startswith(" ") or not line.strip():
+            break
+        notes.append(line.strip())
+    return " ".join(notes)
+
+
 def _spread_payload() -> Dict[str, Any]:
     throttled = _node("gpu-041", util=88.0)
     throttled["current"].update(
@@ -1346,7 +1358,8 @@ def test_a_drained_silent_node_reads_not_reporting(monkeypatch: pytest.MonkeyPat
 
     assert result.exit_code == 0, result.output
     rows = _rows(output)
-    assert "draining, not reporting" in rows["gpu-153"]
+    assert "draining" in rows["gpu-153"]
+    assert _state_notes(output, "gpu-153").startswith("not reporting")
     assert "not reporting" not in rows["gpu-01"]
 
     _install(monkeypatch, _payload(nodes=[_silent_node("gpu-153")]))
@@ -1415,9 +1428,12 @@ def test_reporting_state_is_legible(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert result.exit_code == 0, result.output
     rows = _rows(output)
-    assert 'draining "PSU swap, power brake retest", not reporting (last 3h ago)' in rows["gpu-153"]
-    assert "GPU exporter silent" in rows["gpu-02"]
-    assert "host exporter silent" in rows["gpu-03"]
+    assert "draining" in rows["gpu-153"]
+    notes = _state_notes(output, "gpu-153")
+    assert notes == '"PSU swap, power brake retest" not reporting (last 3h ago)'
+    assert _state_notes(output, "gpu-02") == "GPU exporter silent"
+    assert _state_notes(output, "gpu-03") == "host exporter silent"
+    assert _state_notes(output, "gpu-01") == ""
     assert "silent" not in rows["gpu-01"] and "reporting" not in rows["gpu-01"]
 
     _install(monkeypatch, _payload(nodes=[silent]))
@@ -1611,4 +1627,5 @@ def test_slurm_reason_shows_in_the_metrics_state(monkeypatch: pytest.MonkeyPatch
     result, output = _run("pc_123")
 
     assert result.exit_code == 0, result.output
-    assert 'draining "DC fan"' in _rows(output)["gpu-075"]
+    assert "draining" in _rows(output)["gpu-075"]
+    assert _state_notes(output, "gpu-075") == '"DC fan"'

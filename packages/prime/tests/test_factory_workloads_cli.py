@@ -1764,3 +1764,33 @@ def test_workloads_server_filtered_empty_history_is_definitive(
     assert result.exit_code == 0, result.output
     assert "No factory workloads match the given filters." in output
     assert "fetched window" not in output
+
+
+def test_workloads_show_slurm_job_id_and_nodelist_when_supplied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = _default_rows()
+    rows[0].update(slurm_job_id="8421", nodelist="gpu-[025,031-033]")
+    _install(monkeypatch, _workloads_payload(rows))
+
+    result = runner.invoke(app, ["factory", "workloads"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert "JOBID" in output and "NODELIST" in output
+    slurm_row = next(line for line in output.splitlines() if "slurm-job" in line)
+    assert "8421" in slurm_row and "gpu-[025,031-033]" in slurm_row
+    training_row = next(line for line in output.splitlines() if "training-job" in line)
+    assert "gpu-[" not in training_row
+
+
+def test_workloads_old_server_has_no_job_id_or_nodelist_columns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, _workloads_payload(_default_rows()))
+
+    result = runner.invoke(app, ["factory", "workloads"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert "JOBID" not in output and "NODELIST" not in output

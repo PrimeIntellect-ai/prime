@@ -1351,3 +1351,29 @@ def test_a_drained_silent_node_reads_not_reporting(monkeypatch: pytest.MonkeyPat
     assert result.exit_code == 0, result.output
     assert "gpu-153 is draining and its exporters sent nothing" in " ".join(output.split())
     assert "retry" not in output
+
+
+def test_throttled_time_shows_next_to_temp_and_power(monkeypatch: pytest.MonkeyPatch) -> None:
+    braking = _node("gpu-153")
+    braking["current"].update(gpu_power_violation_seconds=56.0, gpu_thermal_violation_seconds=0.0)
+    hot = _node("gpu-075")
+    hot["current"].update(gpu_thermal_violation_seconds=130.0)
+    clean = _node("gpu-01")
+    _install(monkeypatch, _payload(nodes=[clean, hot, braking]))
+
+    result, output = _run("pc_123")
+    assert result.exit_code == 0, result.output
+    rows = _rows(output)
+    assert "4880 W (power brake 56s)" in rows["gpu-153"]
+    assert "thermal" not in rows["gpu-153"]
+    assert "66°C (thermal 2min)" in rows["gpu-075"]
+    assert "brake" not in rows["gpu-01"] and "thermal" not in rows["gpu-01"]
+
+    result, output = _run("pc_123", "--sort", "errors", "--top", "2")
+    assert _order(output) == ["gpu-075", "gpu-153"]
+
+    _install(monkeypatch, _payload(nodes=[braking]))
+    result, output = _run("pc_123", "--node", "gpu-153")
+    assert result.exit_code == 0, result.output
+    assert "GPU POWER" in output and "(power brake 56s)" in output
+    assert "GPU TEMP" in output

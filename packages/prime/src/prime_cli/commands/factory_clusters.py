@@ -1074,6 +1074,12 @@ def render_metrics(
     elif node.gpus:
         out.append(Text())
         out.append(_gpus_table(node, metrics.step_seconds, trends))
+    elif node.reporting == "host_only":
+        out.append(
+            Text.from_markup(
+                "[dim]The GPU exporter is silent, so there is no per-GPU breakdown.[/dim]"
+            )
+        )
     else:
         out.append(
             Text.from_markup(
@@ -1310,9 +1316,16 @@ def _error_score(node: NodeMetrics, step: int) -> Tuple[float, ...]:
         if p.state is not None and p.state not in ("active", "active_defer")
     )
     values = _Latest(node, step).values
-    throttled = _throttled_seconds(node.window) or (
-        (values.gpu_thermal_violation_percent or 0) + (values.gpu_power_violation_percent or 0)
-    )
+    window = node.window
+    if window is not None and (
+        window.gpu_thermal_violation_seconds is not None
+        or window.gpu_power_violation_seconds is not None
+    ):
+        throttled = _throttled_seconds(window)
+    else:
+        throttled = (values.gpu_thermal_violation_percent or 0) + (
+            values.gpu_power_violation_percent or 0
+        )
     return (
         sum(1 for x in hardware if x.active),
         ports_down,

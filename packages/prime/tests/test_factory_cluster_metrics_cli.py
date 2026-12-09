@@ -1629,3 +1629,33 @@ def test_slurm_reason_shows_in_the_metrics_state(monkeypatch: pytest.MonkeyPatch
     assert result.exit_code == 0, result.output
     assert "draining" in _rows(output)["gpu-075"]
     assert _state_notes(output, "gpu-075") == '"DC fan"'
+
+
+def test_errors_sort_trusts_zero_window_seconds_over_percents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calm = _node("gpu-01")
+    calm["window"] = {"gpu_power_violation_seconds": 0.0, "gpu_thermal_violation_seconds": 0.0}
+    calm["current"]["gpu_power_violation_percent"] = 80.0
+    braked = _node("gpu-02")
+    braked["window"] = {"gpu_power_violation_seconds": 30.0}
+    _install(monkeypatch, _payload(nodes=[calm, braked]))
+
+    result, output = _run("pc_123", "--sort", "errors")
+
+    assert result.exit_code == 0, result.output
+    assert _order(output) == ["gpu-02", "gpu-01"]
+
+
+def test_node_with_a_silent_gpu_exporter_does_not_say_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = _node("gpu-02")
+    node["reporting"] = "host_only"
+    _install(monkeypatch, _payload(nodes=[node]))
+
+    result, output = _run("pc_123", "--node", "gpu-02")
+
+    assert result.exit_code == 0, result.output
+    assert "retry" not in output
+    assert "GPU exporter is silent, so there is no per-GPU breakdown" in " ".join(output.split())

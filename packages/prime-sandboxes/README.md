@@ -458,6 +458,30 @@ With output replay, the attached handle gets the output that sandboxd retains fr
 the start of the process. An older sandboxd sends only the output from the attach on.
 A process that exited within sandboxd's retention window reports its exit code.
 
+### Direct LAN Access Between Sandboxes
+
+A client running inside one sandbox (for example an agent harness) can reach a
+sandbox on the same node over the sandbox LAN instead of the public gateway.
+On a reused connection each operation then costs well under a millisecond of
+network time instead of a 60–300 ms gateway round trip. Enable it on the
+client in the calling sandbox:
+
+```python
+client = AsyncSandboxClient(direct_lan=True)
+await client.execute_command(workspace_id, "pytest -q")  # same API, same token
+```
+
+Both sandboxes must belong to one LAN network whose rules let the caller reach
+the target on port 49983, for example
+`LanRule(from_="tag:harness", to="tag:workspace", ports=[49983])`. Operations
+send the same sandbox token as on the gateway path. The client checks each
+sandbox once, and keeps using the gateway for a sandbox it cannot reach over
+the LAN: one that is not a LAN peer, one on another node, or one on a platform
+without LAN sandboxd access. A LAN connection that fails later also falls back
+to the gateway. Either way the client tries the LAN again after five minutes.
+Leave `direct_lan` off outside sandboxes: there it only adds one failed check
+per sandbox.
+
 ### File Operations
 
 ```python

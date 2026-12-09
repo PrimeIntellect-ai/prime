@@ -120,6 +120,8 @@ WINDOW_LABELS = {
 # at the speed of that GPU.
 CLOCK_SPREAD_MATERIAL = 0.2
 UTIL_SPREAD_MATERIAL_POINTS = 20.0
+# Throttled time below this is counter noise, not a cooling or power fault.
+VIOLATION_SHOWN_SECONDS = 1.0
 SORT_KEYS = ("temp", "min-clock", "errors")
 SORT_LABELS = {"temp": "hottest", "min-clock": "slowest SM clock", "errors": "most errors"}
 HOSTLIST_MAX = 10_000
@@ -440,6 +442,28 @@ def _util_spread_material(mean: Optional[float], minimum: Optional[float]) -> bo
     return mean - minimum >= UTIL_SPREAD_MATERIAL_POINTS
 
 
+def _with_violation(cell: str, seconds: Optional[float], label: str) -> str:
+    """``cell (power brake 56s)`` when the GPUs spent time throttled in the window."""
+    if not seconds or seconds < VIOLATION_SHOWN_SECONDS:
+        return cell
+    note = f"({label} {_age(seconds)})"
+    return f"{cell} {note}" if is_plain_mode() else f"{cell} [bold red]{note}[/bold red]"
+
+
+def _temp(values: MetricValues) -> str:
+    return _with_violation(
+        _num(values.gpu_temperature_celsius, "°C"),
+        values.gpu_thermal_violation_seconds,
+        "thermal",
+    )
+
+
+def _power(values: MetricValues) -> str:
+    return _with_violation(
+        _num(values.gpu_power_watts, " W"), values.gpu_power_violation_seconds, "power brake"
+    )
+
+
 def _sm_clock(values: MetricValues) -> str:
     mean, minimum = values.gpu_sm_clock_mhz, values.gpu_sm_clock_min_mhz
     if mean is None:
@@ -590,8 +614,8 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
                 else _bar(gpu_mem)
             )
             + cur.note("gpu_memory_used_bytes", "gpu_memory_total_bytes"),
-            _num(v.gpu_temperature_celsius, "°C") + cur.note("gpu_temperature_celsius"),
-            _num(v.gpu_power_watts, " W") + cur.note("gpu_power_watts"),
+            _temp(v) + cur.note("gpu_temperature_celsius"),
+            _power(v) + cur.note("gpu_power_watts"),
             _bar(v.cpu_util_percent) + cur.note("cpu_util_percent"),
             _bar(_pct(v.memory_used_bytes, v.memory_total_bytes))
             + cur.note("memory_used_bytes", "memory_total_bytes"),
@@ -653,8 +677,10 @@ def _node_summary(node: NodeMetrics, step: int, trends: bool) -> Table:
             False,
         ),
     ]
-    if cur.gpu_power_watts is not None:
-        rows.append(("GPU POWER", _num(cur.gpu_power_watts, " W"), "gpu_power_watts", False))
+    if cur.gpu_power_watts is not None or cur.gpu_power_violation_seconds:
+        rows.append(("GPU POWER", _power(cur), "gpu_power_watts", False))
+    if cur.gpu_temperature_celsius is not None or cur.gpu_thermal_violation_seconds:
+        rows.append(("GPU TEMP", _temp(cur), "gpu_temperature_celsius", False))
     if cur.gpu_nvlink_bytes_per_second is not None:
         rows.append(
             (
@@ -733,8 +759,8 @@ def _gpus_table(node: NodeMetrics, step: int, trends: bool) -> Table:
             _bar(cur.gpu_util_percent) + note("gpu_util_percent"),
             _used_of_total(cur.gpu_memory_used_bytes, cur.gpu_memory_total_bytes)
             + note("gpu_memory_used_bytes", "gpu_memory_total_bytes"),
-            _num(cur.gpu_temperature_celsius, "°C") + note("gpu_temperature_celsius"),
-            _num(cur.gpu_power_watts, " W") + note("gpu_power_watts"),
+            _temp(cur) + note("gpu_temperature_celsius"),
+            _power(cur) + note("gpu_power_watts"),
         ]
         if has_nvlink:
             row.append(_rate(cur.gpu_nvlink_bytes_per_second) + note("gpu_nvlink_bytes_per_second"))
@@ -1083,18 +1109,24 @@ def _hardware_xids(node: NodeMetrics) -> List[XidError]:
     return [x for x in node.xid_errors if not _application_xid(x)]
 
 
-def _error_score(node: NodeMetrics) -> Tuple[int, int, int, int]:
-    """Active hardware XIDs, IB ports not up, IB errors in the window, all hardware XIDs."""
+def _error_score(node: NodeMetrics, step: int) -> Tuple[float, ...]:
+    """Active hardware XIDs, IB ports not up, IB errors in the window, seconds of
+    thermal or power-brake throttling, then all hardware XIDs."""
     hardware = _hardware_xids(node)
     ports_down = sum(
         1
         for p in node.ib_ports
         if p.state is not None and p.state not in ("active", "active_defer")
     )
+    values = _Latest(node, step).values
+    throttled = (values.gpu_thermal_violation_seconds or 0) + (
+        values.gpu_power_violation_seconds or 0
+    )
     return (
         sum(1 for x in hardware if x.active),
         ports_down,
         _port_errors(node.ib_ports) or 0,
+        throttled,
         len(hardware),
     )
 
@@ -1110,7 +1142,7 @@ def _sort_key(sort: str, node: NodeMetrics, step: int) -> Tuple[Any, ...]:
         if clock is None:
             clock = values.gpu_sm_clock_mhz
         return (clock is None, clock or 0, node.name)
-    return (tuple(-n for n in _error_score(node)), node.name)
+    return (tuple(-n for n in _error_score(node, step)), node.name)
 
 
 def _scope(
@@ -1205,7 +1237,7 @@ def cluster_metrics(
         None,
         "--sort",
         help="Worst nodes first: temp (hottest), min-clock (slowest GPU's SM clock), "
-        "errors (active hardware XIDs, then IB ports down, then IB errors)",
+        "errors (active hardware XIDs, then IB ports down, IB errors, throttled time)",
     ),
     top: Optional[int] = typer.Option(
         None, "--top", min=1, help="Keep only the first N nodes after --sort"

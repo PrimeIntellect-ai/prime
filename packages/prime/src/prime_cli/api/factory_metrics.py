@@ -66,6 +66,8 @@ class MetricValues(_Model):
     tcp_retransmits_per_second: Optional[float] = None
     gpu_sm_clock_min_mhz: Optional[float] = None
     gpu_util_min_percent: Optional[float] = None
+    gpu_thermal_violation_seconds: Optional[float] = None
+    gpu_power_violation_seconds: Optional[float] = None
 
 
 class Coverage(_Model):

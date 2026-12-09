@@ -138,6 +138,10 @@ class FactoryWorkload(BaseModel):
     # are direct placement and carry None.
     scheduler_display_name: Optional[str] = None
     reason: Optional[str] = None
+    # Slurm rows on newer servers: the scheduler's own job id and the nodes
+    # the job holds as a Slurm hostlist (``gpu-[001-004]``). None elsewhere.
+    slurm_job_id: Optional[str] = None
+    nodelist: Optional[str] = None
     source: FactorySource
 
 
@@ -203,6 +207,7 @@ class FactoryNode(BaseModel):
     partitions: Optional[List[str]] = None
     taint_reason: Optional[FactoryTaintReason] = None
     power_cycle_requested_at: Optional[str] = None
+    slurm_reason: Optional[str] = None
 
 
 class FactoryNodesCluster(BaseModel):

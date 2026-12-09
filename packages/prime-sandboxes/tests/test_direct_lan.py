@@ -67,12 +67,13 @@ async def test_failed_probe_keeps_gateway_without_reprobing():
 
 
 @pytest.mark.asyncio
-async def test_lan_connection_failure_falls_back_to_gateway():
+@pytest.mark.parametrize("fault", [httpx.RemoteProtocolError, httpx.ConnectTimeout])
+async def test_lan_connection_failure_falls_back_to_gateway(fault):
     lan_up = True
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host.endswith(".sandbox.internal") and not lan_up:
-            raise httpx.RemoteProtocolError("Server disconnected", request=request)
+            raise fault("LAN down", request=request)
         return httpx.Response(200, text=request.url.host)
 
     client, requests = _client(handler)

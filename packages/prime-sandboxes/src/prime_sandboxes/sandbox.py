@@ -7065,6 +7065,10 @@ class AsyncSandboxClient:
                         # The process reconnects through the gateway.
                         self._direct_lan_failed(base_url)
                     raise
+                except Exception:
+                    # Transport faults are retried too; reconnect through the gateway.
+                    self._direct_lan_failed(base_url)
+                    raise
                 finally:
                     await client.close()
 

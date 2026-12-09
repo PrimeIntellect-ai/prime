@@ -35,6 +35,7 @@ _PROBE_EXTENSION = "prime_direct_lan_probe"
 # Errors where the request did not complete over the LAN.
 _FALLBACK_ERRORS = (
     httpx.ConnectError,
+    httpx.ConnectTimeout,
     httpx.ReadError,
     httpx.WriteError,
     httpx.RemoteProtocolError,

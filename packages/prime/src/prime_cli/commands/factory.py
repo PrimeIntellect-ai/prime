@@ -913,7 +913,7 @@ def _workload_cells(
     if show_reason:
         cells.append(rich_escape(job.reason) if job.reason else "[dim]-[/dim]")
     if show_job_id:
-        cells.append(rich_escape(job.slurm_job_id) if job.slurm_job_id else "[dim]-[/dim]")
+        cells.append(str(job.slurm_job_id) if job.slurm_job_id is not None else "[dim]-[/dim]")
     if show_nodelist:
         cells.append(rich_escape(job.nodelist) if job.nodelist else "[dim]-[/dim]")
     cells.append(rich_escape(job.id))
@@ -1032,7 +1032,7 @@ def _render_workloads(
     if show_reason:
         columns.append("REASON")
     # Older servers send neither; each column appears once a row carries it.
-    show_job_id = any(row.slurm_job_id for row in rows)
+    show_job_id = any(row.slurm_job_id is not None for row in rows)
     show_nodelist = any(row.nodelist for row in rows)
     if show_job_id:
         columns.append("JOBID")

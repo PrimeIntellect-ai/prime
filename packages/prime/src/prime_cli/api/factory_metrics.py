@@ -66,8 +66,17 @@ class MetricValues(_Model):
     tcp_retransmits_per_second: Optional[float] = None
     gpu_sm_clock_min_mhz: Optional[float] = None
     gpu_util_min_percent: Optional[float] = None
-    gpu_thermal_violation_seconds: Optional[float] = None
+    gpu_power_violation_percent: Optional[float] = None
+    gpu_thermal_violation_percent: Optional[float] = None
+
+
+class WindowStats(_Model):
+    """Read once over the whole window: seconds the (worst) GPU spent power- or
+    thermal-throttled, and the window's peak temperature."""
+
     gpu_power_violation_seconds: Optional[float] = None
+    gpu_thermal_violation_seconds: Optional[float] = None
+    gpu_temperature_max_celsius: Optional[float] = None
 
 
 class Coverage(_Model):
@@ -89,6 +98,7 @@ class GpuMetrics(_Model):
     current: MetricValues = MetricValues()
     current_age_seconds: Optional[Dict[str, Optional[float]]] = None
     series: Dict[str, List[MetricPoint]] = {}
+    window: Optional[WindowStats] = None
 
 
 class IbPortMetrics(_Model):
@@ -111,8 +121,29 @@ class IbPortMetrics(_Model):
     series: Dict[str, List[MetricPoint]] = {}
 
 
+class IbPortEvent(_Model):
+    """A run of consecutive steps in which one port's error counter rose.
+
+    ``counter`` is ``link_downed``, ``symbol_errors`` or ``receive_errors``;
+    ``count`` is approximate and ``resolution_seconds`` is the step the run is
+    measured in, so ``first_seen``/``last_seen`` are step ends.
+    """
+
+    device: str
+    port: str
+    counter: str
+    first_seen: AwareUTCDatetime = None
+    last_seen: AwareUTCDatetime = None
+    count: Optional[int] = None
+    resolution_seconds: Optional[int] = None
+
+
 class XidError(_Model):
-    """One XID a GPU raised in the window; ``active`` when its gauge holds it now."""
+    """One XID a GPU raised in the window; ``active`` when its gauge holds it now.
+
+    ``category`` is ``hardware`` or ``application`` on newer servers, ``None``
+    on older ones.
+    """
 
     gpu: int
     code: int
@@ -120,6 +151,7 @@ class XidError(_Model):
     first_seen: AwareUTCDatetime = None
     last_seen: AwareUTCDatetime = None
     active: bool = False
+    category: Optional[str] = None
 
 
 class NodeMetrics(_Model):
@@ -129,7 +161,11 @@ class NodeMetrics(_Model):
     ``coverage`` maps a summed metric to how many sources reported into the
     sum; ``current_age_seconds`` is as on ``GpuMetrics``. Both are optional.
     ``xid_errors`` (newest first) and ``health`` (``ok``/``gpu_error``, or
-    ``None`` without an XID gauge) are absent on older servers.
+    ``None`` when the node reports nothing) are absent on older servers, as are
+    the rest: ``reporting`` (``reporting``/``gpu_only``/``host_only``/
+    ``not_reporting``) and ``last_reported_at`` say which exporters are live,
+    ``window`` holds whole-window stats, ``slurm_reason`` is Slurm's node
+    reason and ``ib_events`` (``None`` when the read failed) the IB error runs.
     """
 
     name: str
@@ -144,6 +180,11 @@ class NodeMetrics(_Model):
     ib_ports: List[IbPortMetrics] = []
     xid_errors: List[XidError] = []
     health: Optional[str] = None
+    reporting: Optional[str] = None
+    last_reported_at: AwareUTCDatetime = None
+    window: Optional[WindowStats] = None
+    slurm_reason: Optional[str] = None
+    ib_events: Optional[List[IbPortEvent]] = None
 
 
 class ClusterNodeMetrics(_Model):
@@ -166,6 +207,8 @@ class ClusterNodeMetrics(_Model):
     unavailable_reason: Optional[str] = None
     unavailable_code: Optional[str] = None
     nodes: List[NodeMetrics]
+    # Names from ``nodes=`` or the Slurm job that are not GPU nodes of the cluster.
+    missing_nodes: List[str] = []
 
     _raw_response: Dict[str, Any] = PrivateAttr(default_factory=dict)
 
@@ -186,12 +229,17 @@ class FactoryMetricsClient:
         window: str = "1h",
         node: Optional[str] = None,
         current_only: bool = False,
+        nodes: Optional[str] = None,
+        slurm_job_id: Optional[int] = None,
     ) -> ClusterNodeMetrics:
         """Fetch per-node metrics for one dedicated cluster.
 
         With ``node``, the response holds only that node, with its per-GPU
-        breakdown. ``current_only`` tells the server to skip the range queries
-        the series are built from, which is most of the work. Only members of
+        breakdown. ``nodes`` (a comma list or Slurm hostlist) and
+        ``slurm_job_id`` narrow the response to those nodes on servers that
+        support them; older servers ignore both. ``current_only`` tells the
+        server to skip the range queries the series are built from, which is
+        most of the work. Only members of
         the cluster's team can read its metrics; any other cluster id, or a
         node outside the cluster, is a 404.
         """
@@ -202,6 +250,10 @@ class FactoryMetricsClient:
             params: Dict[str, Any] = {"window": window}
             if node is not None:
                 params["node"] = node
+            if nodes is not None:
+                params["nodes"] = nodes
+            if slurm_job_id is not None:
+                params["slurm_job_id"] = slurm_job_id
             if current_only:
                 params["current_only"] = "true"
             response = self.client.get(endpoint, params=params)

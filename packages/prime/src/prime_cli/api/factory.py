@@ -140,7 +140,7 @@ class FactoryWorkload(BaseModel):
     reason: Optional[str] = None
     # Slurm rows on newer servers: the scheduler's own job id and the nodes
     # the job holds as a Slurm hostlist (``gpu-[001-004]``). None elsewhere.
-    slurm_job_id: Optional[str] = None
+    slurm_job_id: Optional[int] = None
     nodelist: Optional[str] = None
     source: FactorySource
 

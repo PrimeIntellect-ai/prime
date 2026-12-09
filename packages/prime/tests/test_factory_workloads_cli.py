@@ -1794,3 +1794,21 @@ def test_workloads_old_server_has_no_job_id_or_nodelist_columns(
 
     assert result.exit_code == 0, result.output
     assert "JOBID" not in output and "NODELIST" not in output
+
+
+@pytest.mark.parametrize("plain", [False, True])
+def test_workloads_fold_a_long_nodelist(monkeypatch: pytest.MonkeyPatch, plain: bool) -> None:
+    rows = _default_rows()
+    nodelist = ",".join(f"gpu-{i:03d}" for i in range(0, 60, 2))
+    rows[0].update(slurm_job_id="8421", nodelist=nodelist)
+    _install(monkeypatch, _workloads_payload(rows))
+
+    args = ["factory", "workloads", *(["--plain"] if plain else [])]
+    result = runner.invoke(app, args, env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    pieces = [line for line in output.splitlines() if "gpu-0" in line]
+    assert len(pieces) > 1
+    assert "".join("".join(p.split()) for p in pieces).count("gpu-") >= 30
+    assert all(len(max(p.split(), key=len)) <= 40 for p in pieces)

@@ -888,7 +888,7 @@ WORKLOAD_COLUMNS: Dict[str, Dict[str, Any]] = {
     "DURATION": {"justify": "right", "no_wrap": True},
     "REASON": {"style": "yellow"},
     "JOBID": {"justify": "right", "no_wrap": True},
-    "NODELIST": {"overflow": "fold"},
+    "NODELIST": {"overflow": "fold", "max_width": NODELIST_WIDTH_MAX},
     "ID": {"style": "dim", "no_wrap": True},
 }
 

@@ -1597,17 +1597,16 @@ def create_run(
         None,
         "--volume",
         help=(
-            "Named volume for the run: outputs go under runs/<runId>/, and "
-            "for SFT the volume is mounted at /volume, so each "
-            "[[data.source]] dataset must point at a path on the volume (e.g. "
-            '/volume/datasets/<name> or the relative "datasets/<name>" — '
-            "the platform resolves it). Upload a dataset with `prime volumes "
-            "put`; accounts with a cluster allocation can also use `prime "
-            "volumes ssh <volume> --read-write` and the huggingface CLI "
-            "inside that session (see `prime volumes`). Without a volume, "
-            "SFT only works with fake datasets. Falls back to a "
-            'top-level `volume = "..."` in the TOML. Created on the fly '
-            "(default 5Ti) if it doesn't exist."
+            "Named volume mounted at /volume for datasets, custom models, or "
+            "shared files you bring to the run. For SFT, each [[data.source]] "
+            "dataset must point at a path on the volume (e.g. "
+            '/volume/datasets/<name> or the relative "datasets/<name>"). '
+            "Upload a dataset with `prime volumes put`; accounts with a "
+            "cluster allocation can also use `prime volumes ssh <volume> "
+            "--read-write` and the huggingface CLI inside that session (see "
+            "`prime volumes`). Without a volume, SFT only works with fake "
+            'datasets. Falls back to a top-level `volume = "..."` in the '
+            "TOML. Created on the fly (default 5Ti) if it doesn't exist."
         ),
     ),
     volume_size: Optional[str] = typer.Option(
@@ -2616,9 +2615,9 @@ def resume_run(
 ) -> None:
     """Resume a PAUSED Hosted Training run from its checkpoint as a new run.
 
-    The new run reuses the paused run's config, volume, image and GPU type.
-    Secrets are not kept once a run starts, so pass them again with
-    -e/--env-file.
+    The new run reuses the paused run's config, image, GPU type, and any
+    attached volume. Secrets are not kept once a run starts, so pass them
+    again with -e/--env-file.
 
     Example:
 

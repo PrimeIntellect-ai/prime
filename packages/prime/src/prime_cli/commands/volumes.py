@@ -51,7 +51,7 @@ from ..utils import (
 from .rl import VOLUME_DEFAULT_SIZE
 
 app = PlainTyper(
-    help="Manage volumes for dedicated run outputs and SFT datasets",
+    help="Manage volumes for training datasets, custom models, and shared files",
     no_args_is_help=True,
 )
 console = get_console()
@@ -200,7 +200,7 @@ def delete(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation"),
 ) -> None:
     """Delete a volume and everything on it."""
-    if not confirm_or_skip(f"Delete volume {name} and all run data on it?", yes):
+    if not confirm_or_skip(f"Delete volume {name} and all data on it?", yes):
         raise typer.Exit(0)
     client, team_id = _client()
     try:

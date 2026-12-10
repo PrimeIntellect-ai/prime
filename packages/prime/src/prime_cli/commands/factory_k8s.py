@@ -515,3 +515,7 @@ def _write_private(path: Path, content: str) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+# Reservation management registers its commands on `app`.
+from . import factory_k8s_pools  # noqa: E402,F401

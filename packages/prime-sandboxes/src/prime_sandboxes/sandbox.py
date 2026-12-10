@@ -165,8 +165,7 @@ GATEWAY_CONNECTION_RETRYABLE_EXCEPTIONS = (
 _LIVE_PROCESS_NO_TIMEOUT_MS = 9_999_999_999
 _PROCESS_INPUT_TIMEOUT_MS = 30_000
 _PROCESS_SIGNAL_TIMEOUT_MS = 10_000
-_LIVE_PROCESS_TCP_KEEPALIVE_SECONDS = 15.0
-_LIVE_PROCESS_POOL_IDLE_TIMEOUT_SECONDS = 300.0
+_PLAINTEXT_TCP_KEEPALIVE_SECONDS = 15.0
 
 # Live-process control RPC retry budget (see _execute_process_control_rpc).
 # Worst-case retry horizon: 3 attempts x the 30s stdin RPC timeout plus
@@ -610,13 +609,19 @@ class _ExecSession:
         )
 
 
-def _live_process_transport() -> HTTPTransport:
+def _plaintext_transport() -> HTTPTransport:
+    # Plaintext endpoints (sandboxd over the sandbox LAN, local stacks) speak
+    # HTTP/1.1, one request per connection, so a single transport carries any
+    # number of concurrent streams without the gateway's HTTP/2 stream cap.
+    # conduitd authorizes every new LAN connection with a gateway round trip,
+    # so idle connections stay pooled as long as direct LAN keeps them.
     # A bare HTTPTransport carries no trust roots on some pyqwest versions
-    # (only the default singleton does), so pass certifi's bundle explicitly.
+    # (only the default singleton does), so pass certifi's bundle explicitly:
+    # a process that fell back from the LAN reconnects through the gateway.
     return HTTPTransport(
         tls_ca_cert=_ca_bundle(),
-        tcp_keepalive_interval=_LIVE_PROCESS_TCP_KEEPALIVE_SECONDS,
-        pool_idle_timeout=_LIVE_PROCESS_POOL_IDLE_TIMEOUT_SECONDS,
+        tcp_keepalive_interval=_PLAINTEXT_TCP_KEEPALIVE_SECONDS,
+        pool_idle_timeout=DIRECT_LAN_KEEPALIVE_EXPIRY_SECONDS,
     )
 
 
@@ -636,8 +641,8 @@ def _is_tls_gateway(base_url: str) -> bool:
 
 def _command_transport() -> HTTPTransport:
     # Pinned HTTP/2: under ALPN a burst on a cold transport races the upgrade and
-    # fails requests with "ALPN upgraded to HTTP/2". Plaintext gateways (local
-    # stacks) bypass the pool, since pinned HTTP/2 there would mean h2c.
+    # fails requests with "ALPN upgraded to HTTP/2". Plaintext endpoints bypass
+    # the pool, since pinned HTTP/2 there would mean h2c.
     return HTTPTransport(tls_ca_cert=_ca_bundle(), http_version=HTTPVersion.HTTP2)
 
 
@@ -677,10 +682,12 @@ def _lease_command_client(
     pool: _CommandTransportPool[_PooledClient],
     leases: contextlib.ExitStack,
     base_url: str,
+    plaintext: Optional[_PooledClient] = None,
 ) -> Optional[_PooledClient]:
-    """Lease a pooled command client for TLS gateways; plaintext uses the default."""
+    """Lease a pooled command client for TLS gateways; plaintext uses ``plaintext``,
+    or the default client when None."""
     if not _is_tls_gateway(base_url):
-        return None
+        return plaintext
     return leases.enter_context(pool.lease())
 
 
@@ -5573,6 +5580,7 @@ class AsyncSandboxClient:
         self._command_pool: _CommandTransportPool[HTTPClient] = _CommandTransportPool(
             self._new_command_http_client
         )
+        self._plaintext_client: Optional[HTTPClient] = None
         self._operation_leases = _AsyncPollLeaseRegistry()
         self._poll_leases = self._operation_leases
         # Checkpoints outlive their sandboxes; leases use checkpoint scopes.
@@ -7027,13 +7035,9 @@ class AsyncSandboxClient:
         # command pool limits long-lived streams per connection and leaves room
         # for control RPCs, without opening a connection for every command.
         leases = contextlib.ExitStack()
-        if _is_tls_gateway(base_url):
-            transport = None
-            http_client = leases.enter_context(self._command_pool.lease())
-        else:
-            # Plaintext command-session endpoints do not necessarily speak HTTP/2.
-            transport = _live_process_transport()
-            http_client = HTTPClient(transport=transport)
+        http_client = _lease_command_client(
+            self._command_pool, leases, base_url, self._get_plaintext_client()
+        )
         try:
             rpc_client = ConnectClient(
                 base_url,
@@ -7059,8 +7063,6 @@ class AsyncSandboxClient:
             )
         except BaseException:
             leases.close()
-            if transport is not None:
-                await transport.aclose()
             raise
 
         async def write_stdin(data: bytes) -> None:
@@ -7146,7 +7148,6 @@ class AsyncSandboxClient:
                 stream,
                 write_stdin,
                 send_signal,
-                transport=transport,
                 reconnect=reconnect,
                 release_transport=leases.close,
                 session_uuid=session_uuid,
@@ -7187,7 +7188,9 @@ class AsyncSandboxClient:
             # Meter control calls too: blocked stdin writes must never fill the
             # unaccounted headroom and prevent a signal from unblocking them.
             with contextlib.ExitStack() as leases:
-                http_client = _lease_command_client(self._command_pool, leases, base_url)
+                http_client = _lease_command_client(
+                    self._command_pool, leases, base_url, self._get_plaintext_client()
+                )
                 rpc_client = ConnectClient(
                     base_url,
                     codec=GOOGLE_PROTOBUF_BINARY_CODEC,
@@ -7244,6 +7247,13 @@ class AsyncSandboxClient:
         self._command_transports.append(transport)
         return HTTPClient(transport=transport)
 
+    def _get_plaintext_client(self) -> HTTPClient:
+        if self._plaintext_client is None:
+            transport = _plaintext_transport()
+            self._command_transports.append(transport)
+            self._plaintext_client = HTTPClient(transport=transport)
+        return self._plaintext_client
+
     async def _execute_command_connect_rpc(
         self,
         sandbox_id: str,
@@ -7272,7 +7282,9 @@ class AsyncSandboxClient:
                 base_url,
                 codec=GOOGLE_PROTOBUF_BINARY_CODEC,
                 send_compression=None,
-                http_client=_lease_command_client(self._command_pool, command_lease, base_url),
+                http_client=_lease_command_client(
+                    self._command_pool, command_lease, base_url, self._get_plaintext_client()
+                ),
             )
             try:
                 stream = rpc_client.execute_server_stream(

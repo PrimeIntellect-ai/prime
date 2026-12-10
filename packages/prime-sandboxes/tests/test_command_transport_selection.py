@@ -459,6 +459,56 @@ async def test_native_pool_lease_released_on_stream_construction_error(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_plaintext_sessions_and_controls_share_one_client(monkeypatch):
+    """Direct LAN processes reuse one client, so they reuse authorized connections."""
+    from conftest import _end_event, _start_event
+
+    seen = []
+    stdin_written = asyncio.Event()
+
+    class FakeConnectClient:
+        def __init__(self, address, **kwargs):
+            seen.append(kwargs["http_client"])
+
+        def execute_server_stream(self, **kwargs):
+            stdin_written.clear()
+
+            async def events():
+                yield _start_event(42, output_replay=True)
+                await stdin_written.wait()
+                yield _end_event(0)
+
+            return events()
+
+        async def execute_unary(self, **kwargs):
+            stdin_written.set()
+            return getattr(command_session_pb2, kwargs["method"].name + "Response")()
+
+        async def close(self):
+            pass
+
+    class PlaintextCache:
+        async def get_or_refresh(self, _sandbox_id: str):
+            return {**_auth_payload(), "gateway_url": "http://job.sandbox.internal:49983"}
+
+    monkeypatch.setattr("prime_sandboxes.sandbox.ConnectClient", FakeConnectClient)
+    client = AsyncSandboxClient(api_key="test-key")
+    cast(Any, client)._auth_cache = PlaintextCache()
+    try:
+        for _ in range(2):
+            process = await client.open_process("sandbox", "cat")
+            await process.write_stdin(b"input")
+            assert await process.wait() == 0
+            await process.aclose()
+    finally:
+        await client.aclose()
+
+    assert len(seen) == 4
+    assert seen[0] is not None and all(http_client is seen[0] for http_client in seen)
+    assert client._command_pool._slots == []
+
+
+@pytest.mark.asyncio
 async def test_blocked_stdin_cannot_starve_kill(monkeypatch):
     """Full streaming and blocked-input connections must leave kill admissible."""
     from conftest import _end_event, _start_event

@@ -11,7 +11,6 @@ from connectrpc.client import ConnectClient
 from connectrpc.code import Code
 from connectrpc.errors import ConnectError
 from google.protobuf.message import Message
-from pyqwest import HTTPTransport
 
 from ._connectrpc import raise_if_cancelled
 from .core import APIError
@@ -92,7 +91,6 @@ class AsyncSandboxProcess:
         stream: AsyncIterator[Message],
         write_stdin: _WriteStdin,
         send_signal: _SendSignal,
-        transport: HTTPTransport | None = None,
         reconnect: _Reconnect | None = None,
         release_transport: _ReleaseTransport | None = None,
         session_uuid: str | None = None,
@@ -103,7 +101,6 @@ class AsyncSandboxProcess:
         self.stderr = _AsyncProcessStream()
         self._stream_client = stream_client
         self._stream = stream
-        self._transport = transport
         self._release_transport = release_transport
         self._write_stdin = write_stdin
         self._send_process_signal = send_signal
@@ -141,7 +138,6 @@ class AsyncSandboxProcess:
         stream: AsyncIterator[Message],
         write_stdin: _WriteStdin,
         send_signal: _SendSignal,
-        transport: HTTPTransport | None = None,
         reconnect: _Reconnect | None = None,
         release_transport: _ReleaseTransport | None = None,
         session_uuid: str | None = None,
@@ -156,7 +152,6 @@ class AsyncSandboxProcess:
             stream,
             write_stdin,
             send_signal,
-            transport,
             reconnect,
             release_transport,
             session_uuid,
@@ -293,10 +288,6 @@ class AsyncSandboxProcess:
         release, self._release_transport = self._release_transport, None
         if release is not None:
             release()
-        transport, self._transport = self._transport, None
-        if transport is not None:
-            with contextlib.suppress(Exception):
-                await transport.aclose()
 
     async def _wait_for_exit_event(self) -> bool:
         if self._remote_exited:
@@ -465,5 +456,5 @@ class AsyncSandboxProcess:
             await self._aclose_stream()
             await self._stream_client.close()
             # Callers that only consume the streams never reach aclose(), so a
-            # process-owned transport is released here too once the stream ends.
+            # transport lease is released here too once the stream ends.
             await self._close_transport()

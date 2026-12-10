@@ -561,6 +561,7 @@ def _fake_sandbox(**overrides: Any) -> SimpleNamespace:
         created_at=now,
         started_at=now - timedelta(minutes=10),
         timeout_minutes=60,
+        resume_at=None,
     )
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -1781,6 +1782,146 @@ def test_pause_and_resume_commands(monkeypatch: pytest.MonkeyPatch) -> None:
     assert resumed.exit_code == 0, resumed.output
     assert "becomes RUNNING" in strip_ansi(resumed.output)
     assert calls == [("pause", "sandbox-1"), ("resume", "sandbox-1")]
+
+
+def test_pause_command_with_auto_resume_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_cli(monkeypatch)
+    calls: list[tuple[str, dict[str, Any]]] = []
+    wake = datetime(2026, 12, 10, 15, 30, 0, tzinfo=timezone.utc)
+
+    def pause(self: Any, sandbox_id: str, **kwargs: Any) -> SimpleNamespace:
+        calls.append((sandbox_id, kwargs))
+        return SimpleNamespace(status="RUNNING", checkpoint_id="pause-1", resume_at=wake)
+
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.pause", pause)
+
+    by_dur = runner.invoke(app, ["sandbox", "pause", "sandbox-1", "--resume-in", "10m"])
+    assert by_dur.exit_code == 0, by_dur.output
+    assert "Scheduled auto-resume: 2026-12-10 15:30:00 UTC" in strip_ansi(by_dur.output)
+
+    by_ts = runner.invoke(
+        app, ["sandbox", "pause", "sandbox-1", "--resume-at", "2026-12-10T15:30:00Z"]
+    )
+    assert by_ts.exit_code == 0, by_ts.output
+    assert calls == [
+        ("sandbox-1", {"resume_at": None, "resume_after_seconds": 600}),
+        ("sandbox-1", {"resume_at": wake, "resume_after_seconds": None}),
+    ]
+
+    both = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "pause",
+            "sandbox-1",
+            "--resume-in",
+            "10m",
+            "--resume-at",
+            "2026-12-10T15:30:00Z",
+        ],
+    )
+    assert both.exit_code == 1
+    assert "not both" in strip_ansi(both.output)
+
+    naive = runner.invoke(
+        app, ["sandbox", "pause", "sandbox-1", "--resume-at", "2026-12-10T15:30:00"]
+    )
+    assert naive.exit_code != 0
+
+
+def test_get_displays_resume_at_and_hides_internal_advanced_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from prime_sandboxes import Sandbox
+
+    _configure_cli(monkeypatch)
+    now = datetime(2026, 12, 10, 14, 0, 0, tzinfo=timezone.utc)
+    wake = datetime(2026, 12, 10, 15, 30, 0, tzinfo=timezone.utc)
+    sandbox = Sandbox(
+        id="sandbox-1",
+        name="wake-box",
+        dockerImage="python:3.11-slim",
+        cpuCores=1.0,
+        memoryGB=2.0,
+        diskSizeGB=5.0,
+        diskMountPath="/sandbox-workspace",
+        gpuCount=0,
+        vm=True,
+        status="PAUSED",
+        timeoutMinutes=60,
+        createdAt=now,
+        updatedAt=now,
+        resumeAt=wake,
+        advancedConfigs={"pauseResumeAt": "2026-12-10T15:30:00Z"},
+    )
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.get", lambda self, sid: sandbox)
+
+    table_res = runner.invoke(app, ["sandbox", "get", "sandbox-1"])
+    assert table_res.exit_code == 0, table_res.output
+    assert "Resume At" in strip_ansi(table_res.output)
+    assert "2026-12-10 15:30:00 UTC" in strip_ansi(table_res.output)
+
+    json_res = runner.invoke(app, ["sandbox", "get", "sandbox-1", "--output", "json"])
+    assert json_res.exit_code == 0, json_res.output
+    data = json.loads(json_res.output)
+    assert data["resume_at"] == "2026-12-10 15:30:00 UTC"
+    assert "advanced_configs" not in data
+
+
+def test_list_json_includes_resume_at(monkeypatch: pytest.MonkeyPatch) -> None:
+    from prime_sandboxes import Sandbox, SandboxListResponse
+
+    _configure_cli(monkeypatch)
+    now = datetime(2026, 12, 10, 14, 0, 0, tzinfo=timezone.utc)
+    wake = datetime(2026, 12, 10, 15, 30, 0, tzinfo=timezone.utc)
+    paused = Sandbox(
+        id="sandbox-1",
+        name="wake-box",
+        dockerImage="python:3.11-slim",
+        cpuCores=1.0,
+        memoryGB=2.0,
+        diskSizeGB=5.0,
+        diskMountPath="/sandbox-workspace",
+        gpuCount=0,
+        vm=True,
+        status="PAUSED",
+        timeoutMinutes=60,
+        createdAt=now,
+        updatedAt=now,
+        resumeAt=wake,
+    )
+    running = Sandbox(
+        id="sandbox-2",
+        name="run-box",
+        dockerImage="python:3.11-slim",
+        cpuCores=1.0,
+        memoryGB=2.0,
+        diskSizeGB=5.0,
+        diskMountPath="/sandbox-workspace",
+        gpuCount=0,
+        vm=True,
+        status="RUNNING",
+        timeoutMinutes=60,
+        createdAt=now,
+        updatedAt=now,
+    )
+    monkeypatch.setattr(
+        "prime_cli.commands.sandbox.SandboxClient.list",
+        lambda self, **kwargs: SandboxListResponse(
+            sandboxes=[paused, running],
+            total=2,
+            page=1,
+            perPage=50,
+            hasNext=False,
+        ),
+    )
+
+    res = runner.invoke(app, ["sandbox", "list", "--output", "json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    by_id = {row["id"]: row for row in data["sandboxes"]}
+    assert by_id["sandbox-1"]["resume_at"] == "2026-12-10 15:30:00 UTC"
+    assert by_id["sandbox-2"]["resume_at"] is None
 
 
 def _network_status_with_rules(

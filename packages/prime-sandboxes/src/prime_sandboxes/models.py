@@ -580,6 +580,7 @@ class Sandbox(BaseModel):
     team_id: Optional[str] = Field(None, alias="teamId")
     region: Optional[str] = None
     pending_image_build_id: Optional[str] = Field(default=None, alias="pendingImageBuildId")
+    resume_at: Optional[datetime] = Field(default=None, alias="resumeAt")
 
     model_config = ConfigDict(populate_by_name=True)
 

@@ -190,7 +190,7 @@ _MEMORY_RESTORE_SHAPE = ("cpu_cores", "memory_gb", "gpu_count", "gpu_type")
 _PAUSE_RESTORABLE_STATES = ("FROZEN", "DURABLE")
 
 
-_MAX_PAUSE_RESUME_AFTER_SECONDS = 365 * 24 * 3600
+_MAX_PAUSE_RESUME_AFTER_SECONDS = 14 * 24 * 3600
 
 
 def _validate_timeout(timeout_seconds: float) -> None:

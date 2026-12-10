@@ -207,7 +207,20 @@ def _assert_no_secrets(text: str) -> None:
 
 
 def _tree(root: Path) -> Dict[str, bytes]:
-    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in root.rglob("*")
+        if p.is_file() and p.name != cd.STATE_FILE
+    }
+
+
+def _seed(platform: FakePlatform, checkpoint_id: Optional[str] = None) -> Path:
+    """A destination this command already started downloading into."""
+    out = Path(RUN_ID) / "step_150"
+    (out / "trainer").mkdir(parents=True)
+    state = {"checkpoint_id": checkpoint_id or platform.checkpoint_id}
+    (out / cd.STATE_FILE).write_text(json.dumps(state))
+    return out
 
 
 def test_downloads_every_page_with_marker_last(platform):
@@ -316,8 +329,7 @@ def test_path_traversal_is_refused(platform, bad):
 
 
 def test_resume_skips_complete_files_and_ranges_partial_ones(platform):
-    out = Path(RUN_ID) / "step_150"
-    (out / "trainer").mkdir(parents=True)
+    out = _seed(platform)
     (out / "trainer/__0_0.distcp").write_bytes(platform.files["trainer/__0_0.distcp"])
     shard = platform.files["trainer/__1_0.distcp"]
     (out / "trainer/__1_0.distcp.part").write_bytes(shard[:400])
@@ -337,8 +349,7 @@ def test_resume_skips_complete_files_and_ranges_partial_ones(platform):
 
 def test_resume_restarts_when_range_is_ignored(platform):
     platform.ignore_range = True
-    out = Path(RUN_ID) / "step_150"
-    (out / "trainer").mkdir(parents=True)
+    out = _seed(platform)
     (out / "trainer/__1_0.distcp.part").write_bytes(b"x" * 400)
 
     result = _run("download", RUN_ID, "--step", "150", "-o", "json")
@@ -348,8 +359,7 @@ def test_resume_restarts_when_range_is_ignored(platform):
 
 
 def test_wrong_size_file_is_replaced(platform):
-    out = Path(RUN_ID) / "step_150"
-    (out / "trainer").mkdir(parents=True)
+    out = _seed(platform)
     (out / "trainer/__0_0.distcp").write_bytes(b"stale")
 
     result = _run("download", RUN_ID, "--step", "150")
@@ -435,8 +445,7 @@ def test_interrupt_leaves_resumable_state(platform):
 
 
 def test_existing_marker_is_written_last_again(platform):
-    out = Path(RUN_ID) / "step_150"
-    (out / "trainer").mkdir(parents=True)
+    out = _seed(platform)
     for path, body in platform.files.items():
         if path != "trainer/__2_0.distcp":
             (out / path).write_bytes(body)
@@ -459,8 +468,7 @@ def test_existing_marker_is_written_last_again(platform):
 
 
 def test_already_complete_downloads_nothing(platform):
-    out = Path(RUN_ID) / "step_150"
-    (out / "trainer").mkdir(parents=True)
+    out = _seed(platform)
     for path, body in platform.files.items():
         (out / path).write_bytes(body)
 
@@ -533,3 +541,56 @@ def test_safe_relative_path():
     for bad in ["", "..", "a/..", "/a", "a//b", "./a", "a\x00b", "D:\\x"]:
         with pytest.raises(cd.DownloadError):
             cd.safe_relative_path(bad)
+
+
+def test_destination_of_another_checkpoint_is_refused(platform):
+    out = _seed(platform, checkpoint_id=f"{RUN_ID}-step_100")
+    (out / "trainer/__0_0.distcp").write_bytes(platform.files["trainer/__0_0.distcp"])
+
+    result = _run("download", RUN_ID, "--step", "150", "--out", str(out))
+
+    assert result.exit_code == 1
+    text = " ".join(result.output.split())
+    assert f"checkpoint {RUN_ID}-step_100, not {RUN_ID}-step_150" in text
+    assert platform.storage_calls == []
+
+
+def test_unrecorded_existing_files_are_refused(platform):
+    out = Path("ckpt")
+    (out / "trainer").mkdir(parents=True)
+    (out / "trainer/__1_0.distcp.part").write_bytes(b"x" * 10)
+
+    result = _run("download", RUN_ID, "--step", "150", "--out", "ckpt")
+
+    assert result.exit_code == 1
+    assert "did not record" in result.output
+    assert platform.storage_calls == []
+
+
+def test_first_download_records_the_checkpoint(platform):
+    result = _run("download", RUN_ID, "--step", "150")
+
+    assert result.exit_code == 0, result.output
+    state = json.loads((Path(RUN_ID) / "step_150" / cd.STATE_FILE).read_text())
+    assert state == {"checkpoint_id": platform.checkpoint_id}
+
+
+def test_wrong_size_marker_is_hidden_during_shard_transfers(platform):
+    out = _seed(platform)
+    (out / "trainer/.metadata").write_bytes(b"old")
+    seen_marker = []
+    original = platform._storage
+
+    def storage(request):
+        if "distcp" in request.url.path:
+            seen_marker.append((out / "trainer/.metadata").exists())
+        return original(request)
+
+    platform._storage = storage
+
+    result = _run("download", RUN_ID, "--step", "150")
+
+    assert result.exit_code == 0, result.output
+    assert seen_marker == [False, False, False]
+    assert platform.storage_paths()[-1] == "trainer/.metadata"
+    assert _tree(out) == platform.files

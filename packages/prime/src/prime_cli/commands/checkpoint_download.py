@@ -4,6 +4,7 @@ Presigned storage URLs carry signatures, so they are never printed, logged,
 or put into error messages, and storage requests never carry the API key.
 """
 
+import json
 import logging
 import os
 import random
@@ -61,6 +62,8 @@ EXPIRY_MARGIN = timedelta(seconds=60)
 # A URL refused this soon after it was issued was not refused for expiring.
 FRESH_URL_SECONDS = 30.0
 PART_SUFFIX = ".part"
+# Records which checkpoint a destination holds, so reruns never mix checkpoints.
+STATE_FILE = ".prime-download.json"
 
 NOT_FOUND_MESSAGE = "Checkpoint not found, or you don't have access to it."
 _STATUS_PREFIX = re.compile(r"^HTTP (\d{3})\b")
@@ -198,6 +201,8 @@ class Manifest:
 
     def _check_layout(self) -> None:
         paths = set(self.entries)
+        if STATE_FILE in paths or STATE_FILE + PART_SUFFIX in paths:
+            raise DownloadError(f"Refusing to download: the checkpoint lists {STATE_FILE!r}.")
         for path in paths:
             if path + PART_SUFFIX in paths:
                 raise DownloadError(
@@ -387,10 +392,45 @@ def _refuse_links(out_dir: Path, paths: List[str]) -> None:
             raise DownloadError(f"{current} is a directory where a file is needed.")
 
 
+def _check_state(manifest: Manifest, out_dir: Path) -> None:
+    """Files and .part files may only be reused for the checkpoint that wrote them."""
+    state = out_dir / STATE_FILE
+    if state.is_symlink() or (state.exists() and not state.is_file()):
+        raise DownloadError(f"{state} is not a regular file; remove it or choose another --out.")
+    if state.is_file():
+        try:
+            recorded = json.loads(state.read_text()).get("checkpoint_id")
+        except (ValueError, AttributeError, OSError):
+            recorded = None
+        if recorded != manifest.checkpoint_id:
+            raise DownloadError(
+                f"{out_dir} holds a download of "
+                f"{'another checkpoint' if recorded is None else f'checkpoint {recorded}'}, "
+                f"not {manifest.checkpoint_id}; choose another --out or empty it."
+            )
+        return
+    for path in manifest.entries:
+        dest = _destination(out_dir, path)
+        if dest.exists() or _part_path(dest).exists():
+            raise DownloadError(
+                f"{out_dir} already has checkpoint files that this command did not record "
+                f"downloading for {manifest.checkpoint_id}; choose another --out or empty it."
+            )
+
+
+def write_state(manifest: Manifest, out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state = out_dir / STATE_FILE
+    tmp = state.with_name(state.name + PART_SUFFIX)
+    tmp.write_text(json.dumps({"checkpoint_id": manifest.checkpoint_id}) + "\n")
+    os.replace(tmp, state)
+
+
 def plan_download(manifest: Manifest, out_dir: Path) -> _Plan:
     if out_dir.exists() and not out_dir.is_dir():
         raise DownloadError(f"{out_dir} exists and is not a directory.")
     _refuse_links(out_dir, list(manifest.entries))
+    _check_state(manifest, out_dir)
     to_fetch, skipped, remaining = [], [], 0
     for path in sorted(manifest.entries):
         entry = manifest.entries[path]
@@ -474,11 +514,14 @@ def run_transfers(
     marker = next((e for e in plan.to_fetch if e.path == MARKER_PATH), None)
     rest = [e for e in plan.to_fetch if e is not marker]
     marker_entry = manifest.entries.get(MARKER_PATH)
+    marker_dest = _destination(out_dir, MARKER_PATH)
     if rest and marker is None and marker_entry is not None:
         # A complete-looking marker over an incomplete copy: park it until the end.
-        dest = _destination(out_dir, MARKER_PATH)
-        os.replace(dest, _part_path(dest))
+        os.replace(marker_dest, _part_path(marker_dest))
         marker = marker_entry
+    elif rest and marker is not None and marker_dest.is_file():
+        # A wrong-size marker is replaced anyway; it must not sit beside partial shards.
+        marker_dest.unlink()
 
     owns_storage = storage is None
     client = storage or _storage_client()
@@ -675,6 +718,7 @@ def download_checkpoint_command(
                     ui.print("Cancelled.")
                     raise typer.Exit(1)
 
+        write_state(manifest, out_dir)
         transferred = 0
         if plan.to_fetch:
             started = True

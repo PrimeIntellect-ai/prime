@@ -165,6 +165,11 @@ prime train logs <run-id> -f
 prime train metrics <run-id>
 prime train checkpoints <run-id>
 
+# Download a checkpoint to ./<run-id>/step_<N> (resumable; rerun to continue).
+# Full-finetune checkpoints are raw torch DCP shards for prime-rl; no Hugging
+# Face conversion is included. Omit --step for the latest READY step.
+prime train checkpoints download <run-id> --step <N> [--out <dir>]
+
 # Serve a checkpoint as an OpenAI-compatible endpoint
 prime train deploy <run-id> --step <N> --wait
 ```

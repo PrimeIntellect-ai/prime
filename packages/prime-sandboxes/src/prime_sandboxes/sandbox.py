@@ -59,6 +59,9 @@ from tenacity import (
 )
 
 from ._connectrpc import GOOGLE_PROTOBUF_BINARY_CODEC, raise_if_cancelled
+from ._direct_lan import KEEPALIVE_EXPIRY_SECONDS as DIRECT_LAN_KEEPALIVE_EXPIRY_SECONDS
+from ._direct_lan import DirectLanRoutes
+from ._direct_lan import FallbackTransport as DirectLanFallbackTransport
 from ._polling import (
     CHECKPOINT_POLL_FAST_DELAY,
     CHECKPOINT_POLL_FAST_WINDOW,
@@ -5471,6 +5474,9 @@ class SandboxClient:
 class AsyncSandboxClient:
     """Async client for sandbox API operations"""
 
+    # Set by __init__(direct_lan=True); None routes everything through the gateway.
+    _direct_lan: Optional[DirectLanRoutes] = None
+
     def __init__(
         self,
         api_key: Optional[str] = None,
@@ -5480,6 +5486,7 @@ class AsyncSandboxClient:
         background_job_output_concurrency: int = MAX_CONCURRENT_BACKGROUND_JOB_OUTPUT_READS,
         background_job_output_queue_size: int = MAX_PENDING_BACKGROUND_JOB_OUTPUTS,
         background_job_output_cache_bytes: int = BACKGROUND_JOB_OUTPUT_CACHE_BYTES,
+        direct_lan: bool = False,
     ):
         """Initialize async sandbox client
 
@@ -5490,6 +5497,10 @@ class AsyncSandboxClient:
             background_job_output_concurrency: Maximum completed jobs downloading output at once
             background_job_output_queue_size: Maximum unique completed jobs waiting for output
             background_job_output_cache_bytes: Maximum client-local successful output cache size
+            direct_lan: When this client runs inside a sandbox, reach sandboxes on
+                the same node over the sandbox LAN instead of the public gateway.
+                Both sandboxes must share a LAN network with a rule allowing port
+                49983. Other sandboxes, and any LAN failure, use the gateway.
         """
         _validate_background_job_output_limits(
             background_job_output_concurrency,
@@ -5507,6 +5518,7 @@ class AsyncSandboxClient:
         # Shared httpx client for gateway operations (upload/download/execute)
         # Initialized lazily to allow connection pooling and reuse
         self._gateway_client: Optional[httpx.AsyncClient] = None
+        self._direct_lan: Optional[DirectLanRoutes] = DirectLanRoutes() if direct_lan else None
         self._command_transports: List[HTTPTransport] = []
         self._command_pool: _CommandTransportPool[HTTPClient] = _CommandTransportPool(
             self._new_command_http_client
@@ -5551,14 +5563,37 @@ class AsyncSandboxClient:
         different operations to have different timeout values.
         """
         if self._gateway_client is None:
-            self._gateway_client = httpx.AsyncClient(
-                timeout=None,  # No default timeout - set per request
-                limits=httpx.Limits(
-                    max_connections=self._max_connections,
-                    max_keepalive_connections=self._max_keepalive_connections,
-                ),
+            limits = httpx.Limits(
+                max_connections=self._max_connections,
+                max_keepalive_connections=self._max_keepalive_connections,
             )
+            if self._direct_lan is None:
+                self._gateway_client = httpx.AsyncClient(
+                    timeout=None,  # No default timeout - set per request
+                    limits=limits,
+                )
+            else:
+                limits.keepalive_expiry = DIRECT_LAN_KEEPALIVE_EXPIRY_SECONDS
+                self._gateway_client = httpx.AsyncClient(
+                    timeout=None,
+                    transport=DirectLanFallbackTransport(
+                        httpx.AsyncHTTPTransport(limits=limits), self._direct_lan
+                    ),
+                )
         return self._gateway_client
+
+    async def _sandbox_auth(self, sandbox_id: str) -> Dict[str, Any]:
+        """Sandbox auth, with ``gateway_url`` on the sandbox LAN when direct LAN
+        access is enabled and reaches the sandbox."""
+        auth = await self._auth_cache.get_or_refresh(sandbox_id)
+        if self._direct_lan is None:
+            return auth
+        return await self._direct_lan.route(auth, self._get_gateway_client())
+
+    def _direct_lan_failed(self, base_url: str) -> None:
+        """Send the sandbox a failed LAN request addressed to the gateway for a while."""
+        if self._direct_lan is not None:
+            self._direct_lan.fail_url(base_url)
 
     @_gateway_post_retry
     async def _gateway_post(
@@ -6745,7 +6780,7 @@ class AsyncSandboxClient:
         """GET (payload None) or POST sandboxd's local-forwards through the gateway."""
         reauthed = False
         while True:
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/network/local-forwards"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -6919,7 +6954,7 @@ class AsyncSandboxClient:
     ) -> AsyncSandboxProcess:
         """Stream the live process ``session_uuid``: start it with ``start``, or
         attach to it with Connect when ``start`` is None."""
-        auth = await self._auth_cache.get_or_refresh(sandbox_id)
+        auth = await self._sandbox_auth(sandbox_id)
         gateway_url = auth["gateway_url"].rstrip("/")
         base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
         headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -7002,7 +7037,7 @@ class AsyncSandboxClient:
                 reattach_request = start
             reauthed = False
             while True:
-                auth = await self._auth_cache.get_or_refresh(sandbox_id)
+                auth = await self._sandbox_auth(sandbox_id)
                 base_url = f"{auth['gateway_url'].rstrip('/')}/{auth['user_ns']}/{auth['job_id']}"
                 client = ConnectClient(
                     base_url,
@@ -7026,6 +7061,13 @@ class AsyncSandboxClient:
                     ):
                         reauthed = True
                         continue
+                    if error.code == Code.UNAVAILABLE:
+                        # The process reconnects through the gateway.
+                        self._direct_lan_failed(base_url)
+                    raise
+                except Exception:
+                    # Transport faults are retried too; reconnect through the gateway.
+                    self._direct_lan_failed(base_url)
                     raise
                 finally:
                     await client.close()
@@ -7073,7 +7115,7 @@ class AsyncSandboxClient:
         # must retry without consuming a transient attempt, which a decorator's
         # single stop counter cannot express.
         while True:
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -7104,6 +7146,9 @@ class AsyncSandboxClient:
                         reauthed = True
                         continue
                     failures += 1
+                    if error.code == Code.UNAVAILABLE:
+                        # The retry goes through the gateway.
+                        self._direct_lan_failed(base_url)
                     if failures < _PROCESS_CONTROL_RPC_ATTEMPTS and is_transient_control_fault(
                         error
                     ):
@@ -7151,7 +7196,7 @@ class AsyncSandboxClient:
             request, method, timeout_ms = session.next_call()
             if timeout_ms <= 0:
                 raise CommandTimeoutError(sandbox_id, command, effective_timeout)
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -7230,6 +7275,9 @@ class AsyncSandboxClient:
                 await rpc_client.close()
                 command_lease.close()
 
+            if not isinstance(error, ConnectError) or error.code == Code.UNAVAILABLE:
+                # The reattach goes through the gateway.
+                self._direct_lan_failed(base_url)
             try:
                 delay = session.reattach_delay(error)
             except ProcessOutputLostError:
@@ -7965,7 +8013,7 @@ class AsyncSandboxClient:
         attempt = 0
         last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/upload"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -8072,7 +8120,7 @@ class AsyncSandboxClient:
         attempt = 0
         last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/upload"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -8168,7 +8216,7 @@ class AsyncSandboxClient:
         attempt = 0
         last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/download"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -8282,7 +8330,7 @@ class AsyncSandboxClient:
         attempt = 0
         last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/read-file"
             headers = {"Authorization": f"Bearer {auth['token']}"}

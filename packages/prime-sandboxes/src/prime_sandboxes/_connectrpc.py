@@ -1,6 +1,7 @@
 """Connect RPC runtime compatibility for the SDK's Google protobuf messages."""
 
 import asyncio
+from collections.abc import AsyncIterator
 from importlib.metadata import PackageNotFoundError, version
 
 
@@ -44,6 +45,30 @@ def raise_if_cancelled(error: BaseException) -> None:
         and isinstance(error.__cause__, asyncio.CancelledError)
     ):
         raise error.__cause__
+
+
+# Bounds reading a server stream to EOF after its final message.
+STREAM_DRAIN_SECONDS = 1.0
+
+
+async def drain_stream(stream: AsyncIterator[object]) -> None:
+    """Read a server stream to EOF after its final message, best effort.
+
+    Leaving an HTTP/1.1 response before Connect's end-of-stream frame and the
+    terminating chunk makes the transport close the connection instead of
+    pooling it, and on direct LAN every new connection costs conduitd a
+    gateway round trip. A stream that does not end within STREAM_DRAIN_SECONDS
+    is abandoned; read errors are ignored because the result is already in.
+    """
+
+    async def read() -> None:
+        async for _ in stream:
+            pass
+
+    try:
+        await asyncio.wait_for(read(), STREAM_DRAIN_SECONDS)
+    except Exception as error:
+        raise_if_cancelled(error)
 
 
 # Response-body read faults raised inside pyqwest's Rust core (string set

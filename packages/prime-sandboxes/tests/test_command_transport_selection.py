@@ -508,6 +508,112 @@ async def test_plaintext_sessions_and_controls_share_one_client(monkeypatch):
     assert client._command_pool._slots == []
 
 
+def _connect_frame(flags: int, payload: bytes) -> bytes:
+    return bytes([flags]) + len(payload).to_bytes(4, "big") + payload
+
+
+def _http_chunk(data: bytes) -> bytes:
+    return f"{len(data):x}\r\n".encode() + data + b"\r\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["open_process", "execute_command"])
+async def test_plaintext_commands_reuse_one_connection(mode):
+    """Sequential direct LAN commands reuse one HTTP/1.1 connection even when
+    Connect's end-of-stream frame arrives in a later write than the end event."""
+    from conftest import _end_event, _start_event
+
+    accepted = 0
+    events = _connect_frame(0, _start_event(42, output_replay=True).SerializeToString())
+    events += _connect_frame(0, _end_event(0).SerializeToString())
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal accepted
+        accepted += 1
+        try:
+            while True:
+                head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").lower()
+                if "transfer-encoding: chunked" in head:
+                    while size := int((await reader.readline()).split(b";")[0], 16):
+                        await reader.readexactly(size + 2)
+                    await reader.readline()
+                else:
+                    length = [h for h in head.splitlines() if h.startswith("content-length:")]
+                    await reader.readexactly(int(length[0].split(":")[1]) if length else 0)
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/connect+proto\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n" + _http_chunk(events)
+                )
+                await writer.drain()
+                await asyncio.sleep(0.01)
+                writer.write(_http_chunk(_connect_frame(2, b"{}")) + b"0\r\n\r\n")
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    class LocalCache:
+        async def get_or_refresh(self, _sandbox_id: str):
+            return {**_auth_payload(), "gateway_url": f"http://127.0.0.1:{port}"}
+
+    client = AsyncSandboxClient(api_key="test-key")
+    cast(Any, client)._auth_cache = LocalCache()
+    try:
+        for _ in range(5):
+            if mode == "open_process":
+                process = await client.open_process("sandbox", "true")
+                assert await process.wait() == 0
+                await process.aclose()
+            else:
+                assert (await client.execute_command("sandbox", "true")).exit_code == 0
+    finally:
+        await client.aclose()
+        server.close()
+
+    assert accepted == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["open_process", "execute_command"])
+async def test_stream_that_never_ends_after_exit_is_abandoned(monkeypatch, mode):
+    """A stream left open after its end event cannot hold up the result or aclose()."""
+    from conftest import _end_event, _start_event
+
+    class FakeConnectClient:
+        def __init__(self, _address, **_kwargs):
+            pass
+
+        def execute_server_stream(self, **_kwargs):
+            async def events():
+                yield _start_event(42, output_replay=True)
+                yield _end_event(0)
+                await asyncio.Event().wait()
+
+            return events()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr("prime_sandboxes._connectrpc.STREAM_DRAIN_SECONDS", 0.05)
+    monkeypatch.setattr("prime_sandboxes.sandbox.ConnectClient", FakeConnectClient)
+    client = AsyncSandboxClient(api_key="test-key")
+    cast(Any, client)._auth_cache = _AsyncFakeCache()
+    try:
+        if mode == "open_process":
+            process = await client.open_process("sandbox", "true")
+            assert await process.wait() == 0
+            await asyncio.wait_for(process.aclose(), 1)
+        else:
+            result = await asyncio.wait_for(client.execute_command("sandbox", "true"), 1)
+            assert result.exit_code == 0
+    finally:
+        await client.aclose()
+
+
 @pytest.mark.asyncio
 async def test_blocked_stdin_cannot_starve_kill(monkeypatch):
     """Full streaming and blocked-input connections must leave kill admissible."""

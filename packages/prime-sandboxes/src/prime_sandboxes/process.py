@@ -12,7 +12,7 @@ from connectrpc.code import Code
 from connectrpc.errors import ConnectError
 from google.protobuf.message import Message
 
-from ._connectrpc import raise_if_cancelled
+from ._connectrpc import drain_stream, raise_if_cancelled
 from .core import APIError
 from .exceptions import ProcessOutputLostError
 from .rpc_command_session import (
@@ -252,7 +252,9 @@ class AsyncSandboxProcess:
                         else:
                             await self._wait_for_exit_event()
 
-            if not self._pump_task.done():
+            # After the exit event the pump only drains, bounded by drain_stream,
+            # so let it finish and pool the connection.
+            if not self._pump_task.done() and not self._remote_exited:
                 self._pump_task.cancel()
             with contextlib.suppress(BaseException):
                 await self._pump_task
@@ -382,6 +384,7 @@ class AsyncSandboxProcess:
                                 )
                             if not self._exit.done():
                                 self._exit.set_result(cast(int, value))
+                            await drain_stream(self._stream)
                             break
                 except asyncio.CancelledError:
                     raise

@@ -58,7 +58,7 @@ from tenacity import (
     wait_random_exponential,
 )
 
-from ._connectrpc import GOOGLE_PROTOBUF_BINARY_CODEC, raise_if_cancelled
+from ._connectrpc import GOOGLE_PROTOBUF_BINARY_CODEC, drain_stream, raise_if_cancelled
 from ._direct_lan import KEEPALIVE_EXPIRY_SECONDS as DIRECT_LAN_KEEPALIVE_EXPIRY_SECONDS
 from ._direct_lan import DirectLanRoutes
 from ._direct_lan import FallbackTransport as DirectLanFallbackTransport
@@ -7297,6 +7297,7 @@ class AsyncSandboxClient:
                     result = session.feed(event)
                     if result is None:
                         continue
+                    await drain_stream(stream)
                     if result.kill_cause == "timeout":
                         ctx = await self._get_sandbox_error_context(sandbox_id)
                         if ctx["status"] is not None and ctx["status"] != "RUNNING":

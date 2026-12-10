@@ -3,6 +3,7 @@
 import json
 import re
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -22,6 +23,7 @@ API_KEY = "sk-secret-api-key"
 NOW = datetime(2026, 12, 10, tzinfo=timezone.utc).isoformat()
 
 runner = CliRunner()
+REAL_WAIT = cd._wait
 
 
 def _files(n_shards: int = 3) -> Dict[str, bytes]:
@@ -175,6 +177,14 @@ def platform(monkeypatch, tmp_path):
     monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
     monkeypatch.delenv("PRIME_TEAM_ID", raising=False)
     monkeypatch.setattr(cd.time, "sleep", lambda _: None)
+    waits = []
+
+    def no_wait(stop, seconds):
+        waits.append(seconds)
+        if stop is not None and stop.is_set():
+            raise cd._Interrupted
+
+    monkeypatch.setattr(cd, "_wait", no_wait)
 
     original_init = APIClient.__init__
 
@@ -594,3 +604,132 @@ def test_wrong_size_marker_is_hidden_during_shard_transfers(platform):
     assert seen_marker == [False, False, False]
     assert platform.storage_paths()[-1] == "trainer/.metadata"
     assert _tree(out) == platform.files
+
+
+def test_oversized_storage_body_is_never_written_past_the_listing(platform, monkeypatch):
+    shard = "trainer/__0_0.distcp"
+    listed = len(platform.files[shard])
+    original = platform._storage
+    written = [0]
+    real_open = open
+
+    class Tracked:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def write(self, data):
+            written[0] += len(data)
+            return self.fh.write(data)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.fh.close()
+
+    def storage(request):
+        if request.url.path.endswith(shard):
+            return httpx.Response(200, content=iter([b"x" * listed, b"y" * 10_000_000]))
+        return original(request)
+
+    def tracking_open(path, mode="r", *args, **kwargs):
+        fh = real_open(path, mode, *args, **kwargs)
+        return Tracked(fh) if str(path).endswith("__0_0.distcp.part") else fh
+
+    platform._storage = storage
+    monkeypatch.setattr("builtins.open", tracking_open)
+
+    result = _run("download", RUN_ID, "--step", "150", "-c", "1")
+
+    assert result.exit_code == 1
+    assert "more bytes than the listed" in result.output
+    assert written[0] == listed
+    assert not (Path(RUN_ID) / "step_150" / f"{shard}.part").exists()
+    assert not (Path(RUN_ID) / "step_150/trainer/.metadata").exists()
+
+
+def test_refresh_that_drops_a_file_fails(platform):
+    platform.expired_generations = {0}
+    platform.reissue_after = 3
+    original = platform._download_page
+
+    def drop_on_refresh(checkpoint_id, request):
+        if len(platform.page_calls) >= 3:
+            platform.paths = [p for p in sorted(platform.files) if p != "trainer/__0_0.distcp"]
+        return original(checkpoint_id, request)
+
+    platform._download_page = drop_on_refresh
+
+    result = _run("download", RUN_ID, "--step", "150", "-c", "1")
+
+    assert result.exit_code == 1
+    assert "changed on the server" in result.output
+
+
+def test_listing_that_never_ends_is_refused(platform):
+    original = platform._download_page
+
+    def endless(checkpoint_id, request):
+        response = original(checkpoint_id, request)
+        body = response.json()
+        body["next_offset"] = body["offset"] + 2
+        if body["offset"] >= 4:
+            body["files"] = [
+                {**f, "path": f"trainer/extra_{body['offset']}_{i}", "filename": "x"}
+                for i, f in enumerate(body["files"] or [{"url": "u", "size": 0}])
+            ]
+        return httpx.Response(200, json=body)
+
+    platform._download_page = endless
+
+    result = _run("download", RUN_ID, "--step", "150")
+
+    assert result.exit_code == 1
+    assert "changed while it was read" in result.output
+    assert len(platform.page_calls) < 10
+
+
+def test_page_without_files_but_a_next_offset_is_refused(platform):
+    original = platform._download_page
+
+    def empty_pages(checkpoint_id, request):
+        body = original(checkpoint_id, request).json()
+        if body["offset"] > 0:
+            body["files"] = []
+            body["next_offset"] = body["offset"] + 2
+        return httpx.Response(200, json=body)
+
+    platform._download_page = empty_pages
+
+    result = _run("download", RUN_ID, "--step", "150")
+
+    assert result.exit_code == 1
+    assert "did not advance" in result.output
+
+
+def test_retry_wait_ends_as_soon_as_stop_is_set():
+    stop = threading.Event()
+    threading.Timer(0.05, stop.set).start()
+    started = time.monotonic()
+
+    with pytest.raises(cd._Interrupted):
+        REAL_WAIT(stop, 30)
+
+    assert time.monotonic() - started < 5
+
+
+def test_page_retries_stop_once_transfers_are_stopping():
+    calls = []
+
+    class RL:
+        def get_checkpoint_download_page(self, *args, **kwargs):
+            calls.append(args)
+            raise AssertionError("no API call once stopping")
+
+    manifest = cd.Manifest(RL(), "ckpt")
+    manifest.stop = threading.Event()
+    manifest.stop.set()
+
+    with pytest.raises(cd._Interrupted):
+        manifest.fetch_page(0)
+    assert calls == []

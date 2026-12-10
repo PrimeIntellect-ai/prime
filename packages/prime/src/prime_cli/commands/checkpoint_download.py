@@ -104,6 +104,14 @@ def _backoff(attempt: int) -> float:
     return min(30.0, 2.0**attempt) + random.uniform(0, 1)
 
 
+def _wait(stop: Optional[threading.Event], seconds: float) -> None:
+    """Sleep between retries; raise _Interrupted as soon as `stop` is set."""
+    if stop is None:
+        time.sleep(seconds)
+    elif stop.wait(seconds):
+        raise _Interrupted
+
+
 def safe_relative_path(raw: str) -> str:
     """The server's path if it stays inside the step directory, else DownloadError."""
     bad = (
@@ -147,9 +155,13 @@ class Manifest:
         self.checkpoint_id = checkpoint_id
         self.entries: Dict[str, _Entry] = {}
         self.first: Optional[CheckpointDownloadPage] = None
+        # Set while transfers run, so page retries end promptly on Ctrl-C or a failure.
+        self.stop: Optional[threading.Event] = None
 
     def fetch_page(self, offset: int) -> CheckpointDownloadPage:
         for attempt in range(API_ATTEMPTS):
+            if self.stop is not None and self.stop.is_set():
+                raise _Interrupted
             try:
                 return self.rl.get_checkpoint_download_page(
                     self.checkpoint_id, offset=offset, limit=PAGE_LIMIT
@@ -168,7 +180,7 @@ class Manifest:
                 retry = status in (429, 503) or isinstance(e, (ServerError, APITimeoutError))
                 if not retry or attempt == API_ATTEMPTS - 1:
                     raise DownloadError(_redact(str(e))) from None
-                time.sleep(_backoff(attempt + 1))
+                _wait(self.stop, _backoff(attempt + 1))
         raise AssertionError("unreachable")
 
     def load(self) -> CheckpointDownloadPage:
@@ -183,9 +195,13 @@ class Manifest:
                 if path in self.entries:
                     raise DownloadError(f"The server listed {path!r} twice; refusing to download.")
                 self.entries[path] = _Entry(path=path, size=f.size, page=holder, url=f.url)
+            if len(self.entries) > self.first.file_count:
+                raise DownloadError(
+                    "The checkpoint listing changed while it was read; run the command again."
+                )
             if page.next_offset is None:
                 break
-            if page.next_offset <= offset:
+            if not page.files or page.next_offset <= offset:
                 raise DownloadError("The checkpoint listing did not advance; try again later.")
             offset = page.next_offset
         first = self.first
@@ -241,6 +257,12 @@ class Manifest:
             if refused and self._recently_refreshed(page):
                 raise DownloadError("Storage refused freshly issued download URLs.")
             fresh = self.fetch_page(page.offset)
+            expected = {path for path, e in self.entries.items() if e.page is page}
+            if {f.path for f in fresh.files} != expected:
+                raise DownloadError(
+                    "The checkpoint changed on the server during the download; "
+                    "run the command again."
+                )
             for f in fresh.files:
                 entry = self.entries.get(safe_relative_path(f.path))
                 if entry is None or entry.page is not page or entry.size != f.size:
@@ -323,17 +345,24 @@ def download_file(
                     mode = "wb"
                 else:
                     raise DownloadError(f"{entry.path}: storage returned HTTP {code}.")
+                oversized = False
                 with open(part, mode) as fh:
                     for chunk in response.iter_bytes():
                         if stop.is_set():
                             raise _Interrupted
+                        if counted + len(chunk) > entry.size:
+                            oversized = True
+                            break
                         fh.write(chunk)
                         counted += len(chunk)
                         transferred += len(chunk)
                         advance(len(chunk))
-            if counted > entry.size:
+            if oversized:
+                # Never write past the listed size: free space was checked against it.
                 restart()
-                raise _Retryable("more bytes than listed")
+                raise DownloadError(
+                    f"{entry.path}: storage sent more bytes than the listed {entry.size}."
+                )
             if counted < entry.size:
                 raise _Retryable("connection closed early")
         except _UrlRejected:
@@ -350,7 +379,7 @@ def download_file(
                 raise DownloadError(
                     f"{entry.path}: failed after {attempts} attempts ({_redact(reason)})."
                 ) from None
-            time.sleep(_backoff(attempts))
+            _wait(stop, _backoff(attempts))
 
 
 @dataclass
@@ -526,6 +555,7 @@ def run_transfers(
     owns_storage = storage is None
     client = storage or _storage_client()
     stop = threading.Event()
+    manifest.stop = stop
     total = sum(e.size for e in plan.to_fetch) + (
         marker.size if marker is not None and marker not in plan.to_fetch else 0
     )
@@ -570,6 +600,7 @@ def run_transfers(
                 one(marker, progress)
     finally:
         httpx_logger.setLevel(previous_level)
+        manifest.stop = None
         if owns_storage:
             client.close()
     return transferred

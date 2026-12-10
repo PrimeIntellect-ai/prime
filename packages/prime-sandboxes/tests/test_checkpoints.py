@@ -879,6 +879,70 @@ async def test_async_pause_and_resume_requests(monkeypatch: pytest.MonkeyPatch) 
     assert calls == [("POST", "/sandbox/sandbox-1/pause"), ("POST", "/sandbox/sandbox-1/resume")]
 
 
+def test_pause_with_auto_resume_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = SandboxClient(APIClient(api_key="test-key"))
+    calls: list[tuple[str, str, dict]] = []
+    wake = datetime(2026, 12, 10, 15, 30, 0, tzinfo=timezone.utc)
+
+    def request(method: str, path: str, **kwargs) -> dict:
+        calls.append((method, path, kwargs))
+        return {
+            **sandbox_response(),
+            "checkpointId": "pause-1",
+            "resumeAt": "2026-12-10T15:30:00Z",
+        }
+
+    monkeypatch.setattr(client.client, "request", request)
+    p1 = client.pause("sandbox-1", resume_after_seconds=600)
+    p2 = client.pause("sandbox-1", resume_at=wake)
+
+    assert p1.resume_at == wake
+    assert p2.resume_at == wake
+    assert calls[0] == (
+        "POST",
+        "/sandbox/sandbox-1/pause",
+        {"json": {"resume_after_seconds": 600}, "idempotent_post": True},
+    )
+    assert calls[1] == (
+        "POST",
+        "/sandbox/sandbox-1/pause",
+        {"json": {"resume_at": "2026-12-10T15:30:00Z"}, "idempotent_post": True},
+    )
+
+    with pytest.raises(ValueError, match="at most one"):
+        client.pause("sandbox-1", resume_at=wake, resume_after_seconds=60)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        client.pause("sandbox-1", resume_at=datetime(2026, 12, 10, 15, 30, 0))
+    with pytest.raises(ValueError, match="between 1"):
+        client.pause("sandbox-1", resume_after_seconds=0)
+    with pytest.raises(ValueError, match="between 1"):
+        client.pause("sandbox-1", resume_after_seconds=True)
+
+
+@pytest.mark.asyncio
+async def test_async_pause_with_auto_resume_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    wake = datetime(2026, 12, 10, 15, 30, 0, tzinfo=timezone.utc)
+    async with AsyncSandboxClient(api_key="test-key") as client:
+        calls: list[tuple[str, str, dict]] = []
+
+        async def request(method: str, path: str, **kwargs) -> dict:
+            calls.append((method, path, kwargs))
+            return {
+                **sandbox_response(),
+                "checkpointId": "pause-1",
+                "resumeAt": "2026-12-10T15:30:00Z",
+            }
+
+        monkeypatch.setattr(client.client, "request", request)
+        paused = await client.pause("sandbox-1", resume_after_seconds=300)
+        paused_at = await client.pause("sandbox-1", resume_at=wake)
+
+    assert paused.resume_at == wake
+    assert paused_at.resume_at == wake
+    assert calls[0][2]["json"] == {"resume_after_seconds": 300}
+    assert calls[1][2]["json"] == {"resume_at": "2026-12-10T15:30:00Z"}
+
+
 def fork_source_response() -> dict:
     return {
         **sandbox_response(),

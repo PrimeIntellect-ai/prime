@@ -244,6 +244,7 @@ def _format_sandbox_for_list(sandbox: Sandbox) -> Dict[str, Any]:
         "expires": _format_sandbox_expiry(sandbox),  # For table output
         "timeout_minutes": sandbox.timeout_minutes,  # For JSON output
         "expires_at": iso_timestamp(deadline) if deadline else None,  # For JSON output
+        "resume_at": iso_timestamp(sandbox.resume_at) if sandbox.resume_at else None,
     }
 
 
@@ -301,6 +302,8 @@ def _format_sandbox_for_details(sandbox: Sandbox) -> Dict[str, Any]:
         "region": getattr(sandbox, "region", None),
     }
 
+    if sandbox.resume_at:
+        data["resume_at"] = iso_timestamp(sandbox.resume_at)
     if sandbox.started_at:
         data["started_at"] = iso_timestamp(sandbox.started_at)
     if sandbox.terminated_at:
@@ -314,6 +317,7 @@ def _format_sandbox_for_details(sandbox: Sandbox) -> Dict[str, Any]:
     if sandbox.advanced_configs:
         advanced_configs = sandbox.advanced_configs.model_dump()
         advanced_configs.pop("vmEgressPolicy", None)
+        advanced_configs.pop("pauseResumeAt", None)
         if advanced_configs:
             data["advanced_configs"] = advanced_configs
 
@@ -405,6 +409,7 @@ def list_sandboxes_cmd(
                     "created_at": sandbox_data["created_at"],
                     "timeout_minutes": sandbox_data["timeout_minutes"],
                     "expires_at": sandbox_data["expires_at"],
+                    "resume_at": sandbox_data["resume_at"],
                 }
                 sandboxes_data.append(json_sandbox)
 
@@ -511,6 +516,8 @@ def get(
             table.add_row("Timeout (minutes)", str(sandbox_data["timeout_minutes"]))
             if sandbox_data.get("idle_timeout_minutes") is not None:
                 table.add_row("Idle Timeout (minutes)", str(sandbox_data["idle_timeout_minutes"]))
+            if sandbox_data.get("resume_at"):
+                table.add_row("Resume At", sandbox_data["resume_at"])
             if sandbox_data.get("error_type"):
                 table.add_row(
                     "Error Type", Text(_format_error_type(sandbox_data["error_type"]), style="red")
@@ -973,6 +980,25 @@ def _parse_duration(value: str) -> int:
     if not number.isdigit() or int(number) <= 0:
         raise typer.BadParameter(f"invalid duration {value!r}; use e.g. 30m, 12h, 7d")
     return int(number) * (unit or 1)
+
+
+def _parse_iso_datetime(value: str) -> datetime:
+    """Parse a timezone-aware ISO-8601 timestamp (e.g. 2026-12-10T15:00:00Z)."""
+    raw = value.strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise typer.BadParameter(
+            f"invalid timestamp {value!r}; use an ISO-8601 timestamp with timezone, "
+            "e.g. 2026-12-10T15:00:00Z"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise typer.BadParameter(
+            f"timestamp {value!r} must include a timezone offset (e.g. 'Z' or '+00:00')"
+        )
+    return parsed.astimezone(timezone.utc)
 
 
 @checkpoint_app.command("create")
@@ -2541,12 +2567,27 @@ def _print_network_status(
         console.print(f"  [cyan]Header rules:[/cyan] {escape(summary)}")
 
 
-def _request_pause_or_resume(sandbox_id: str, resume: bool) -> None:
+def _request_pause_or_resume(
+    sandbox_id: str,
+    resume: bool,
+    *,
+    resume_at: Optional[datetime] = None,
+    resume_after_seconds: Optional[int] = None,
+) -> None:
     """Send a pause or resume request and report the accepted transition."""
     try:
         client = SandboxClient(APIClient())
-        sandbox = client.resume(sandbox_id) if resume else client.pause(sandbox_id)
-    except APIError as exc:
+        if resume:
+            sandbox = client.resume(sandbox_id)
+        elif resume_at is not None or resume_after_seconds is not None:
+            sandbox = client.pause(
+                sandbox_id,
+                resume_at=resume_at,
+                resume_after_seconds=resume_after_seconds,
+            )
+        else:
+            sandbox = client.pause(sandbox_id)
+    except (APIError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     target = "RUNNING" if resume else "PAUSED"
@@ -2555,6 +2596,11 @@ def _request_pause_or_resume(sandbox_id: str, resume: bool) -> None:
         f"(status {escape(sandbox.status)}); it becomes {target} once the node finishes. "
         f"Check with 'prime sandbox get {escape(sandbox_id)}'."
     )
+    scheduled_resume_at = getattr(sandbox, "resume_at", None)
+    if not resume and scheduled_resume_at:
+        console.print(
+            f"Scheduled auto-resume: [cyan]{escape(iso_timestamp(scheduled_resume_at))}[/cyan]."
+        )
     checkpoint_id = getattr(sandbox, "checkpoint_id", None)
     if not resume and checkpoint_id:
         console.print(
@@ -2564,9 +2610,33 @@ def _request_pause_or_resume(sandbox_id: str, resume: bool) -> None:
 
 
 @app.command(no_args_is_help=True)
-def pause(sandbox_id: str) -> None:
+def pause(
+    sandbox_id: str,
+    resume_in: Optional[str] = typer.Option(
+        None,
+        "--resume-in",
+        help="Automatically resume after this duration, e.g. 10m, 2h, 90s",
+    ),
+    resume_at: Optional[str] = typer.Option(
+        None,
+        "--resume-at",
+        help=(
+            "Automatically resume at an ISO-8601 timestamp with timezone, e.g. 2026-12-10T15:00:00Z"
+        ),
+    ),
+) -> None:
     """Pause a running VM sandbox, keeping its memory and disk on its node."""
-    _request_pause_or_resume(sandbox_id, resume=False)
+    if resume_in is not None and resume_at is not None:
+        console.print("[red]Error:[/red] Use either --resume-in or --resume-at, not both")
+        raise typer.Exit(1)
+    resume_after_seconds = _parse_duration(resume_in) if resume_in is not None else None
+    parsed_resume_at = _parse_iso_datetime(resume_at) if resume_at is not None else None
+    _request_pause_or_resume(
+        sandbox_id,
+        resume=False,
+        resume_at=parsed_resume_at,
+        resume_after_seconds=resume_after_seconds,
+    )
 
 
 @app.command(no_args_is_help=True)

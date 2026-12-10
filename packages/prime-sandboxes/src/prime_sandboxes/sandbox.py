@@ -190,9 +190,42 @@ _MEMORY_RESTORE_SHAPE = ("cpu_cores", "memory_gb", "gpu_count", "gpu_type")
 _PAUSE_RESTORABLE_STATES = ("FROZEN", "DURABLE")
 
 
+_MAX_PAUSE_RESUME_AFTER_SECONDS = 14 * 24 * 3600
+
+
 def _validate_timeout(timeout_seconds: float) -> None:
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and greater than zero")
+
+
+def _build_pause_payload(
+    resume_at: Optional[datetime],
+    resume_after_seconds: Optional[int],
+) -> Optional[Dict[str, Any]]:
+    """Validate and serialize optional auto-wake arguments for POST /sandbox/{id}/pause."""
+    if resume_at is not None and resume_after_seconds is not None:
+        raise ValueError("Specify at most one of resume_at or resume_after_seconds, not both")
+    if resume_after_seconds is not None:
+        if (
+            isinstance(resume_after_seconds, bool)
+            or not isinstance(resume_after_seconds, int)
+            or resume_after_seconds < 1
+            or resume_after_seconds > _MAX_PAUSE_RESUME_AFTER_SECONDS
+        ):
+            raise ValueError(
+                f"resume_after_seconds must be an integer between 1 and "
+                f"{_MAX_PAUSE_RESUME_AFTER_SECONDS}"
+            )
+        return {"resume_after_seconds": resume_after_seconds}
+    if resume_at is not None:
+        if (
+            not isinstance(resume_at, datetime)
+            or resume_at.tzinfo is None
+            or resume_at.utcoffset() is None
+        ):
+            raise ValueError("resume_at must be a timezone-aware datetime")
+        return {"resume_at": resume_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
+    return None
 
 
 def _validate_fork_arguments(
@@ -3346,13 +3379,30 @@ class SandboxClient:
         response = self.client.request("GET", f"/sandbox/{sandbox_id}")
         return Sandbox.model_validate(response)
 
-    def pause(self, sandbox_id: str) -> PausedSandbox:
+    def pause(
+        self,
+        sandbox_id: str,
+        *,
+        resume_at: Optional[datetime] = None,
+        resume_after_seconds: Optional[int] = None,
+    ) -> PausedSandbox:
         """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously
         (``wait_for_pause`` waits for it).
 
+        Optionally schedule automatic wake-up with ``resume_at`` (timezone-aware
+        UTC/offset ``datetime``) or ``resume_after_seconds`` (mutually exclusive).
+
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        response = self.client.request("POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True)
+        payload = _build_pause_payload(resume_at, resume_after_seconds)
+        if payload is not None:
+            response = self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", json=payload, idempotent_post=True
+            )
+        else:
+            response = self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
+            )
         return PausedSandbox.model_validate(response)
 
     def resume(self, sandbox_id: str) -> Sandbox:
@@ -5921,15 +5971,30 @@ class AsyncSandboxClient:
         response = await self.client.request("GET", f"/sandbox/{sandbox_id}")
         return Sandbox.model_validate(response)
 
-    async def pause(self, sandbox_id: str) -> PausedSandbox:
+    async def pause(
+        self,
+        sandbox_id: str,
+        *,
+        resume_at: Optional[datetime] = None,
+        resume_after_seconds: Optional[int] = None,
+    ) -> PausedSandbox:
         """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously
         (``wait_for_pause`` waits for it).
 
+        Optionally schedule automatic wake-up with ``resume_at`` (timezone-aware
+        UTC/offset ``datetime``) or ``resume_after_seconds`` (mutually exclusive).
+
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        response = await self.client.request(
-            "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
-        )
+        payload = _build_pause_payload(resume_at, resume_after_seconds)
+        if payload is not None:
+            response = await self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", json=payload, idempotent_post=True
+            )
+        else:
+            response = await self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
+            )
         return PausedSandbox.model_validate(response)
 
     async def resume(self, sandbox_id: str) -> Sandbox:

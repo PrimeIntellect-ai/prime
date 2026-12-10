@@ -2,8 +2,9 @@
 
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 from prime_cli.core import APIClient, APIError
 
@@ -141,6 +142,34 @@ class RLCheckpoint(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class CheckpointDownloadFile(BaseModel):
+    """One file of a checkpoint with its presigned URL. The URL carries a
+    signature: never print or log it."""
+
+    filename: str
+    # Relative to the step directory; == filename for shared hosted runs.
+    path: str
+    url: str = Field(..., repr=False)
+    size: int = Field(..., ge=0)
+
+
+class CheckpointDownloadPage(BaseModel):
+    """One page of GET /rft/checkpoints/{id}/download. total_size and
+    file_count cover the whole checkpoint; next_offset is None on the last
+    page. Shared hosted runs return a single page with run_id, step and
+    expires_at None."""
+
+    checkpoint_id: str
+    run_id: Optional[str] = None
+    step: Optional[int] = None
+    files: List[CheckpointDownloadFile] = Field(default_factory=list)
+    total_size: int = Field(..., ge=0)
+    file_count: int = Field(..., ge=0)
+    offset: int = 0
+    next_offset: Optional[int] = None
+    expires_at: Optional[datetime] = None
+
+
 class EnvServerInfo(BaseModel):
     """Env-server pod info for a Hosted Training run."""
 
@@ -267,6 +296,27 @@ class RLClient:
             if hasattr(e, "response") and hasattr(e.response, "text"):
                 raise APIError(f"Failed to list checkpoints: {e.response.text}")
             raise APIError(f"Failed to list checkpoints: {str(e)}")
+
+    def get_checkpoint_download_page(
+        self, checkpoint_id: str, offset: int = 0, limit: int = 1000
+    ) -> CheckpointDownloadPage:
+        """One page of presigned download URLs for a checkpoint's files.
+
+        Typed APIError subclasses (NotFoundError, ServerError, ...) pass
+        through unwrapped so callers can branch on 404/409/503.
+        """
+        response = self.client.get(
+            f"/rft/checkpoints/{quote(checkpoint_id, safe='')}/download",
+            params={"offset": offset, "limit": limit},
+        )
+        try:
+            return CheckpointDownloadPage.model_validate(response)
+        except ValidationError as e:
+            # The error text echoes input values, which include presigned URLs.
+            fields = sorted({".".join(str(p) for p in err["loc"]) for err in e.errors()})
+            raise APIError(
+                f"Unexpected checkpoint download response (invalid: {', '.join(fields)})"
+            ) from None
 
     def get_run(self, run_id: str, timeout: Optional[int] = None) -> RLRun:
         """Get details of a specific Hosted Training run.

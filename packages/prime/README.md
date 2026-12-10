@@ -350,7 +350,7 @@ metadata is excluded. These commands report usage without enforcing the cap.
 While a run or read-write session holds the volume, `ls`, `du`, `cat` and
 `get` read it live, as that writer has it right now: the CLI starts (or
 reuses) a read-only SSH view of the writer's volume and runs the read there,
-so a run's checkpoints are visible and downloadable mid-run. This needs your
+so files written during a run are visible and downloadable mid-run. This needs your
 SSH key (`prime config set-ssh-key-path`); the view stops after 30 minutes
 idle. Otherwise, and while a finished writer is still syncing back, reads use
 the stored copy. Notes about the source go to stderr; `cat` writes only the

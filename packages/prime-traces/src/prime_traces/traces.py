@@ -301,6 +301,15 @@ class TracesClient:
             compress=compress,
             max_attempts=max_attempts,
         )
+        if max_in_flight == 1:
+            results: List[UploadReceipt] = []
+            for batch in iter_batches(lines, target_bytes=target_batch_bytes):
+                receipt = UploadReceipt.model_validate(send(batch))
+                results.append(receipt)
+                if on_batch is not None:
+                    on_batch(batch, receipt)
+            return results
+
         receipts: Dict[int, UploadReceipt] = {}
         in_flight: Dict["Future[dict]", Batch] = {}
         errors: List[BaseException] = []

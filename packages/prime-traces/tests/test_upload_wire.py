@@ -471,3 +471,60 @@ class TestConcurrentBatches:
             upload(
                 make_client(lambda request: httpx.Response(201, json=COMMITTED)), max_in_flight=0
             )
+
+    def test_serial_max_in_flight_avoids_executor_and_does_not_block_process_exit(
+        self, make_client
+    ):
+        import subprocess
+        import sys
+        import time
+
+        handler_threads = []
+        callback_threads = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            handler_threads.append(threading.current_thread())
+            digest = request.headers["Idempotency-Key"].split(":", 1)[1]
+            return httpx.Response(201, json={"upload_id": digest, "status": "committed"})
+
+        receipts = make_client(handler).upload_lines(
+            self.LINES[:3],
+            target_batch_bytes=12,
+            max_in_flight=1,
+            compress=False,
+            on_batch=lambda batch, receipt: callback_threads.append(threading.current_thread()),
+        )
+        assert len(receipts) == 3
+        assert handler_threads == [threading.current_thread()] * 3
+        assert callback_threads == [threading.current_thread()] * 3
+
+        # A daemon thread stalled inside max_in_flight=1 must not create a non-daemon
+        # ThreadPoolExecutor worker that blocks interpreter shutdown via atexit.
+        script = """
+import threading, time, httpx
+from prime_traces import TracesClient
+
+started = threading.Event()
+class SlowTransport(httpx.BaseTransport):
+    def handle_request(self, request):
+        started.set()
+        time.sleep(5.0)
+        return httpx.Response(503)
+
+client = TracesClient(
+    api_key="k", base_url="https://api.primeintellect.ai", transport=SlowTransport()
+)
+t = threading.Thread(
+    target=lambda: client.upload_lines([b'{"id":"1"}\\n'], max_in_flight=1, max_attempts=1),
+    daemon=True,
+)
+t.start()
+assert started.wait(timeout=2.0)
+"""
+        t0 = time.monotonic()
+        res = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=5
+        )
+        elapsed = time.monotonic() - t0
+        assert res.returncode == 0, res.stderr
+        assert elapsed < 2.0, f"process exit blocked on stalled upload ({elapsed:.2f}s)"

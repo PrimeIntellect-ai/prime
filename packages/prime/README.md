@@ -145,7 +145,25 @@ prime train list --all-users  # Include teammates' runs
 prime train logs <run-id> -f
 prime train metrics <run-id>
 prime train checkpoints <run-id>
+
+# Download a checkpoint to ./<run-id>/step_<N> (omit --step for the latest READY step)
+prime train checkpoints download <run-id> --step <N> [--out <dir>] [--concurrency 8] [-y] [-o json]
 ```
+
+`prime train checkpoints download` writes each file at its path inside the
+step directory, downloading 8 files in parallel by default. Full-finetune
+checkpoints are raw torch DCP shards that prime-rl loads; converting them to
+Hugging Face format is not included. Files stream to `.part` files and are
+renamed when complete, and `trainer/.metadata`, the completion marker, is
+written last, so a partial copy never looks complete. An interrupted or failed
+download resumes when you rerun the same command: files already present at the
+right size are skipped and partial files continue with HTTP range requests.
+The destination records which checkpoint it holds in `.prime-download.json`;
+files are only reused for that checkpoint, and a directory holding another
+checkpoint, or checkpoint files the command did not record, is refused.
+Above 5 GB the command asks for confirmation unless you pass `--yes`, which is
+required when it is not running interactively. It checks free disk space first.
+With `-o json`, progress goes to stderr and stdout carries only the result.
 
 ### Environments Hub
 

@@ -59,6 +59,7 @@ from ..utils.prime_rl_recipes import (
     overlay_gpu_type,
 )
 from ..utils.prompt import confirm_or_skip
+from .checkpoint_download import CHECKPOINT_DOWNLOAD_JSON_HELP, download_checkpoint_command
 from .feedback import submit_feedback
 from .inference_deploy import DEPLOYMENT_JSON_HELP, deploy_checkpoint_command
 from .usage import RUN_USAGE_JSON_HELP, run_usage_command
@@ -3465,7 +3466,22 @@ def get_distributions(
         raise typer.Exit(1)
 
 
-@app.command("checkpoints", rich_help_panel="Monitoring", epilog=RL_CHECKPOINTS_JSON_HELP)
+class _CheckpointsGroup(DefaultCommandGroup):
+    """``checkpoints RUN_ID`` keeps meaning ``checkpoints list RUN_ID``."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, default_cmd_name="list", **kwargs)
+
+
+checkpoints_app = PlainTyper(
+    cls=_CheckpointsGroup,
+    help=("List or download a run's checkpoints. `prime train checkpoints <run_id>` lists them."),
+    no_args_is_help=True,
+)
+app.add_typer(checkpoints_app, name="checkpoints", rich_help_panel="Monitoring")
+
+
+@checkpoints_app.command("list", epilog=RL_CHECKPOINTS_JSON_HELP)
 def list_checkpoints(
     run_id: str = typer.Argument(..., help="Run ID to list checkpoints for"),
     status_filter: Optional[str] = typer.Option(
@@ -3526,6 +3542,11 @@ def list_checkpoints(
     except APIError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
+
+
+checkpoints_app.command("download", epilog=CHECKPOINT_DOWNLOAD_JSON_HELP)(
+    download_checkpoint_command
+)
 
 
 # `prime train usage` — token usage and price for one run; lives next to the

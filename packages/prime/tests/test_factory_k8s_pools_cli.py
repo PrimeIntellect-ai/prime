@@ -338,6 +338,87 @@ def test_reserve_wait_polls_until_loginable(fake):
     assert "prime factory k8s login yttrium-prod --pool exp" in result.clean
 
 
+def _existing(name="exp", nodes=("node-3",), credential="cred-1", dev=False):
+    entry = _reservation(name, nodes=nodes)
+    entry["pool"]["tailscaleCredentialId"] = credential
+    entry["pool"]["devPrimeFactoryOperator"] = dev
+    return entry
+
+
+def test_reserve_retry_resumes_with_the_reservations_own_nodes_and_tailnet(fake):
+    # node-3 reads unavailable (it's the reservation's own); the retry still
+    # goes through with it, the stored credential and dev operator setting.
+    fake.reservations = [_existing(dev=True)]
+    fake.credentials = [{"id": "x", "name": "other"}, {"id": "cred-1", "name": "acme-tailnet"}]
+    result = _run(["reserve", "exp", "--node", "node-1", "-m", "carol@acme.ai", "--yes"])
+    assert result.exit_code == 0, result.clean
+    assert "resuming it" in result.clean
+    assert "--node is ignored when resuming" in result.clean
+    call = fake.called("reserve")[0][1]
+    assert call["node_names"] == ["node-3"]
+    assert call["tailscale_credential_id"] == "cred-1"
+    assert call["dev_prime_factory_operator"] is True
+    assert call["member_user_ids"] == [ME, CAROL]
+
+
+def test_reserve_retry_interactive_skips_the_node_picker(fake):
+    fake.state["interactive"] = True
+    fake.reservations = [_existing()]
+    # members: keep the marked one; confirm.
+    result = _run(["reserve", "exp"], input="\ny\n")
+    assert result.exit_code == 0, result.clean
+    assert "Select nodes" not in result.clean
+    assert fake.called("reserve")[0][1]["node_names"] == ["node-3"]
+
+
+def test_reserve_asks_the_platform_who_you_are_when_not_saved(fake, monkeypatch):
+    monkeypatch.setattr(pools, "Config", lambda: SimpleNamespace(team_id="team-1", user_id=None))
+    monkeypatch.setattr(
+        pools, "APIClient", lambda: SimpleNamespace(get=lambda path: {"data": {"id": ME}})
+    )
+    result = _run(["reserve", "exp", "-n", "node-1", "--yes"])
+    assert result.exit_code == 0, result.clean
+    assert fake.called("reserve")[0][1]["member_user_ids"] == [ME]
+
+
+def test_reserve_refuses_when_you_cant_be_identified(fake, monkeypatch):
+    monkeypatch.setattr(pools, "Config", lambda: SimpleNamespace(team_id="team-1", user_id=None))
+    monkeypatch.setattr(pools, "APIClient", lambda: SimpleNamespace(get=lambda path: {}))
+    result = _run(["reserve", "exp", "-n", "node-1", "--yes"])
+    assert result.exit_code == 1
+    assert "--no-self" in result.clean
+    assert fake.called("reserve") == []
+
+
+def test_reserve_wait_is_skipped_when_your_own_grant_failed(fake):
+    fake.reserve_response = {
+        "pool": {"id": "p-new"},
+        "memberOutcomes": [{"userId": ME, "status": "failed", "error": "quota"}],
+    }
+    result = _run(["reserve", "exp", "-n", "node-1", "--yes", "--wait"])
+    assert result.exit_code == 1
+    assert "nothing to wait for" in result.clean
+    assert fake.called("login_access") == []
+
+
+def test_ambiguous_member_name_is_an_error(fake, monkeypatch):
+    monkeypatch.setattr(
+        pools,
+        "fetch_team_members",
+        lambda _client, team_id: [
+            {"userId": "u1", "userName": "Sam", "userEmail": "sam1@acme.ai"},
+            {"userId": "u2", "userName": "Sam", "userEmail": "sam2@acme.ai"},
+        ],
+    )
+    result = _run(["members", "add", "alpha", "Sam"])
+    assert result.exit_code == 1
+    assert "sam1@acme.ai, sam2@acme.ai" in result.clean
+    assert fake.called("add_members") == []
+    result = _run(["members", "add", "alpha", "sam2@acme.ai"])
+    assert result.exit_code == 0, result.clean
+    assert fake.called("add_members") == [("add_members", "p-alpha", ["u2"])]
+
+
 # ---------------------------------------------------------------------------
 # reserve, interactive
 # ---------------------------------------------------------------------------
@@ -358,7 +439,7 @@ def test_reserve_interactive_walks_every_step(fake):
             "y",  # confirm
         ]
     )
-    result = _run(["reserve"], input=answers + "\n")
+    result = _run(["reserve", "--team", "team-9"], input=answers + "\n")
     assert result.exit_code == 0, result.clean
     call = fake.called("reserve")[0][1]
     assert call["prime_cluster_id"] == "c1"
@@ -370,7 +451,7 @@ def test_reserve_interactive_walks_every_step(fake):
     assert "lowercase" in result.clean
     assert (
         "prime factory k8s reserve exp --cluster yttrium --node node-1 --node node-2 "
-        "--tailscale-credential two" in result.clean
+        "--tailscale-credential two --team team-9" in result.clean
     )
 
 

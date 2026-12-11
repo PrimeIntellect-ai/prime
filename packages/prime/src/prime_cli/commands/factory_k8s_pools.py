@@ -193,6 +193,20 @@ def _credentials(client: FactoryK8sClient, team_id: str, err_console) -> Optiona
         raise _api_fail(err_console, e)
 
 
+def _my_user_id(err_console) -> Optional[str]:
+    """The caller's user id: the one saved by `prime login`, or else asked of
+    the platform."""
+    user_id = Config().user_id
+    if user_id:
+        return user_id
+    try:
+        response = APIClient().get("/user/whoami")
+    except APIError as e:
+        raise _api_fail(err_console, e)
+    data = response.get("data") if isinstance(response, dict) else None
+    return data.get("id") if isinstance(data, dict) else None
+
+
 def _team_members(team_id: str, err_console) -> List[Dict[str, Any]]:
     try:
         return fetch_team_members(APIClient(), team_id)
@@ -216,16 +230,19 @@ def _resolve_members(values: List[str], members: List[Dict], err_console) -> Lis
     ids: List[str] = []
     for value in values:
         lowered = value.lower()
-        match = next(
-            (
-                m
-                for m in members
-                if value == m.get("userId")
-                or lowered == (m.get("userEmail") or "").lower()
-                or lowered == (m.get("userName") or "").lower()
-            ),
-            None,
-        )
+        matches = [
+            m
+            for m in members
+            if value == m.get("userId") or lowered == (m.get("userEmail") or "").lower()
+        ] or [m for m in members if lowered == (m.get("userName") or "").lower()]
+        if len(matches) > 1:
+            emails = ", ".join(m.get("userEmail") or m["userId"] for m in matches)
+            raise _fail(
+                err_console,
+                f"'{value}' matches several teammates: {emails}.",
+                "Pass an email or user id instead.",
+            )
+        match = matches[0] if matches else None
         if match is None:
             raise _fail(
                 err_console,
@@ -448,8 +465,39 @@ def reserve(
         candidates = _candidates(client, chosen_cluster.id, err)
         _check_cluster_flags(candidates, chosen_cluster, err)
 
+    # Reserving a name that already exists on the cluster resumes that
+    # reservation (the retry after a partial failure): the platform keeps its
+    # nodes, tailnet and dev operator setting and only adds missing members,
+    # so they are sent as they are.
+    existing_entry = None
+    if chosen_cluster is not None and pool_name is not None:
+        existing_entry = next(
+            (
+                r
+                for r in _reservations(client, team_id, err)
+                if r["pool"].get("name") == pool_name
+                and r["pool"].get("primeClusterId") == chosen_cluster.id
+            ),
+            None,
+        )
+    existing = existing_entry["pool"] if existing_entry else None
+    held: List[str] = list(existing_entry.get("nodeNames") or []) if existing_entry else []
+    if existing is not None:
+        err.print(
+            f"[yellow]'{escape(existing['name'])}' already exists on this cluster: "
+            "resuming it.[/yellow] Its nodes, tailnet and dev operator setting stay as they are; "
+            "members without access are added."
+        )
+
     node_names: List[str] = list(dict.fromkeys(nodes or []))
-    if node_names:
+    if existing is not None:
+        if node_names and set(node_names) != set(held):
+            err.print(
+                "[dim]--node is ignored when resuming. "
+                "Use `prime factory k8s scale` to change its nodes.[/dim]"
+            )
+        node_names = list(held)
+    elif node_names:
         _check_requested_nodes(node_names, candidates, [], err)
     elif interactive and chosen_cluster is not None:
         if candidates is None:
@@ -472,7 +520,14 @@ def reserve(
     elif not node_names:
         missing.append("--node")
 
-    me = Config().user_id
+    me = _my_user_id(err)
+    member_picker = interactive and not members
+    if me is None and not no_self and not member_picker:
+        raise _fail(
+            err,
+            "Couldn't tell which user you are, so you can't be added as a member.",
+            "Run `prime whoami`, or pass --no-self.",
+        )
     team_members = _team_members(team_id, err)
     members_by_id = {m["userId"]: m for m in team_members if m.get("userId")}
     if members:
@@ -495,7 +550,14 @@ def reserve(
     credentials = _credentials(client, team_id, err)
     credential_id: Optional[str] = None
     credential_name: Optional[str] = None
-    if credential:
+    existing_credential = existing.get("tailscaleCredentialId") if existing else None
+    if existing_credential and not credential:
+        credential_id = existing_credential
+        credential_name = next(
+            (c.get("name") for c in credentials or [] if c.get("id") == existing_credential),
+            None,
+        )
+    elif credential:
         match = next(
             (c for c in credentials or [] if credential in (c.get("id"), c.get("name"))), None
         )
@@ -542,9 +604,11 @@ def reserve(
         missing.append("--tailscale-credential")
 
     supports_dev = bool(candidates and candidates.get("supportsDevPrimeFactoryOperator"))
-    if dev_operator and candidates is not None and not supports_dev:
+    if existing is not None:
+        dev_operator = dev_operator or bool(existing.get("devPrimeFactoryOperator"))
+    elif dev_operator and candidates is not None and not supports_dev:
         raise _fail(err, "This cluster doesn't support the dev operator option.")
-    if not dev_operator and interactive and supports_dev:
+    if existing is None and not dev_operator and interactive and supports_dev:
         dev_operator = typer.confirm(
             "Run a vcluster-backed dev prime-factory-operator in it?", default=False
         )
@@ -592,6 +656,7 @@ def reserve(
         failed = _print_outcomes(response.get("memberOutcomes") or [], members_by_id, err)
         if interactive:
             command = _reserve_command(
+                team,
                 pool_name,
                 chosen_cluster,
                 node_names,
@@ -608,10 +673,17 @@ def reserve(
             "Run the same reserve again to retry them: it resumes this reservation."
         )
 
+    outcomes = response.get("memberOutcomes") or []
+    my_grant_failed = any(o.get("userId") == me and o.get("status") == "failed" for o in outcomes)
     if me not in member_ids:
         if output != "json":
             err.print(
                 "\n[dim]You are not a member, so there is nothing for you to log in to.[/dim]"
+            )
+    elif my_grant_failed:
+        if wait:
+            err.print(
+                "\n[dim]Your own access wasn't granted, so there's nothing to wait for.[/dim]"
             )
     elif wait:
         cluster_name = _wait_for_login(client, chosen_cluster.display_name, pool_name, err)
@@ -626,7 +698,7 @@ def reserve(
 
 
 def _reserve_command(
-    pool_name, cluster, node_names, member_ids, members_by_id, credential, dev_operator, me
+    team, pool_name, cluster, node_names, member_ids, members_by_id, credential, dev_operator, me
 ) -> str:
     parts = ["prime", "factory", "k8s", "reserve", pool_name, "--cluster", cluster.display_name]
     for name in node_names:
@@ -641,6 +713,8 @@ def _reserve_command(
     parts += ["--tailscale-credential", credential]
     if dev_operator:
         parts.append("--dev-operator")
+    if team:
+        parts += ["--team", team]
     return " ".join(shlex.quote(p) for p in parts)
 
 

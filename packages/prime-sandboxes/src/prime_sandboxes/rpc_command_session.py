@@ -37,7 +37,7 @@ class _CommandSessionSelectorFactory(Protocol):
 
 
 class _CommandInputFactory(Protocol):
-    def __call__(self, *, stdin: bytes) -> Message: ...
+    def __call__(self, *, stdin: bytes = ..., close_stdin: bool = ...) -> Message: ...
 
 
 class _CommandSessionSendInputRequestFactory(Protocol):
@@ -355,6 +355,14 @@ def build_command_session_send_input_request(
     return _COMMAND_SESSION_SEND_INPUT_REQUEST_FACTORY(
         session=_COMMAND_SESSION_SELECTOR_FACTORY(session_uuid=session_uuid),
         input=_COMMAND_INPUT_FACTORY(stdin=data),
+        input_uuid=input_uuid,
+    )
+
+
+def build_command_session_close_stdin_request(*, session_uuid: str, input_uuid: str) -> Message:
+    return _COMMAND_SESSION_SEND_INPUT_REQUEST_FACTORY(
+        session=_COMMAND_SESSION_SELECTOR_FACTORY(session_uuid=session_uuid),
+        input=_COMMAND_INPUT_FACTORY(close_stdin=True),
         input_uuid=input_uuid,
     )
 

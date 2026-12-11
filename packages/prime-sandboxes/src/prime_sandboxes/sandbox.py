@@ -135,6 +135,7 @@ from .rpc_command_session import (
     COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
     COMMAND_SESSION_START_RPC_METHOD,
     ReplayCursor,
+    build_command_session_close_stdin_request,
     build_command_session_connect_request,
     build_command_session_send_input_request,
     build_command_session_send_signal_request,
@@ -7096,6 +7097,17 @@ class AsyncSandboxClient:
                 "stdin",
             )
 
+        async def close_stdin() -> None:
+            await self._execute_process_control_rpc(
+                sandbox_id,
+                build_command_session_close_stdin_request(
+                    session_uuid=session_uuid, input_uuid=_canonical_uuid_key()
+                ),
+                COMMAND_SESSION_SEND_INPUT_RPC_METHOD,
+                _PROCESS_INPUT_TIMEOUT_MS,
+                "close stdin",
+            )
+
         async def send_signal(signal: Literal["terminate", "kill"]) -> None:
             signal_uuid = _canonical_uuid_key()
             await self._execute_process_control_rpc(
@@ -7173,6 +7185,7 @@ class AsyncSandboxClient:
                 attached=start is None,
                 sandbox_id=sandbox_id,
                 check_sandbox_state=check_sandbox_state,
+                close_stdin=close_stdin,
             )
         except BaseException:
             leases.close()

@@ -1,0 +1,63 @@
+[project]
+name = "prime-hub"
+# Version is single-sourced from src/prime_hub/__init__.py via Hatch
+dynamic = ["version"]
+description = "Prime Intellect Hub SDK - Store, version and download tasks and tasksets"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [
+    { name = "Prime Intellect", email = "contact@primeintellect.ai" }
+]
+# A leaf package: eval and training libraries fetch tasks with it, so nothing here
+# may pull in the CLI.
+dependencies = [
+    "httpx>=0.25.0",
+    "pathspec>=0.12.0",
+    "pydantic>=2.0.0",
+]
+keywords = ["tasks", "tasksets", "evals", "evaluations", "training"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence"
+]
+
+[project.urls]
+Homepage = "https://github.com/PrimeIntellect-ai/prime"
+Documentation = "https://github.com/PrimeIntellect-ai/prime/tree/main/packages/prime-hub"
+Repository = "https://github.com/PrimeIntellect-ai/prime.git"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "ruff>=0.13.1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/prime_hub/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/prime_hub"]
+
+[tool.pytest.ini_options]
+addopts = "-v"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+extend-select = ["E", "F", "I"]

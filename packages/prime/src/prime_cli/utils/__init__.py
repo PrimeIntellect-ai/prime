@@ -26,9 +26,12 @@ from .plain import DefaultCommandGroup, PlainAwareTyperGroup, PlainTyper, get_co
 from .prompt import (
     any_provided,
     confirm_or_skip,
+    parse_selection,
     prompt_for_value,
+    prompt_validated,
     require_selection,
     select_item_interactive,
+    select_many_interactive,
     validate_env_var_name,
 )
 from .time_utils import human_age, iso_timestamp, sort_by_created
@@ -54,8 +57,11 @@ __all__ = [
     "json_output_help",
     "any_provided",
     "confirm_or_skip",
+    "parse_selection",
     "prompt_for_value",
+    "prompt_validated",
     "select_item_interactive",
+    "select_many_interactive",
     "require_selection",
     "validate_env_var_name",
     "load_toml",

@@ -2573,17 +2573,19 @@ def _request_pause_or_resume(
     *,
     resume_at: Optional[datetime] = None,
     resume_after_seconds: Optional[int] = None,
+    wake_on_request: bool = False,
 ) -> None:
     """Send a pause or resume request and report the accepted transition."""
     try:
         client = SandboxClient(APIClient())
         if resume:
             sandbox = client.resume(sandbox_id)
-        elif resume_at is not None or resume_after_seconds is not None:
+        elif resume_at is not None or resume_after_seconds is not None or wake_on_request:
             sandbox = client.pause(
                 sandbox_id,
                 resume_at=resume_at,
                 resume_after_seconds=resume_after_seconds,
+                wake_on_request=wake_on_request,
             )
         else:
             sandbox = client.pause(sandbox_id)
@@ -2601,6 +2603,8 @@ def _request_pause_or_resume(
         console.print(
             f"Scheduled auto-resume: [cyan]{escape(iso_timestamp(scheduled_resume_at))}[/cyan]."
         )
+    if not resume and wake_on_request:
+        console.print("Wakes on the next request through the sandbox gateway.")
     checkpoint_id = getattr(sandbox, "checkpoint_id", None)
     if not resume and checkpoint_id:
         console.print(
@@ -2624,6 +2628,14 @@ def pause(
             "Automatically resume at an ISO-8601 timestamp with timezone, e.g. 2026-12-10T15:00:00Z"
         ),
     ),
+    wake_on_request: bool = typer.Option(
+        False,
+        "--wake-on-request",
+        help=(
+            "Resume on the next request through the sandbox gateway (sandboxd API or an "
+            "exposed port), holding that request until the sandbox runs again"
+        ),
+    ),
 ) -> None:
     """Pause a running VM sandbox, keeping its memory and disk on its node."""
     if resume_in is not None and resume_at is not None:
@@ -2636,6 +2648,7 @@ def pause(
         resume=False,
         resume_at=parsed_resume_at,
         resume_after_seconds=resume_after_seconds,
+        wake_on_request=wake_on_request,
     )
 
 

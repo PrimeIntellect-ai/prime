@@ -200,8 +200,19 @@ def _validate_timeout(timeout_seconds: float) -> None:
 def _build_pause_payload(
     resume_at: Optional[datetime],
     resume_after_seconds: Optional[int],
+    wake_on_request: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Validate and serialize optional auto-wake arguments for POST /sandbox/{id}/pause."""
+    payload = _build_pause_schedule(resume_at, resume_after_seconds)
+    if wake_on_request:
+        payload = {**(payload or {}), "wake_on_request": True}
+    return payload
+
+
+def _build_pause_schedule(
+    resume_at: Optional[datetime],
+    resume_after_seconds: Optional[int],
+) -> Optional[Dict[str, Any]]:
     if resume_at is not None and resume_after_seconds is not None:
         raise ValueError("Specify at most one of resume_at or resume_after_seconds, not both")
     if resume_after_seconds is not None:
@@ -3392,16 +3403,20 @@ class SandboxClient:
         *,
         resume_at: Optional[datetime] = None,
         resume_after_seconds: Optional[int] = None,
+        wake_on_request: bool = False,
     ) -> PausedSandbox:
         """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously
         (``wait_for_pause`` waits for it).
 
         Optionally schedule automatic wake-up with ``resume_at`` (timezone-aware
         UTC/offset ``datetime``) or ``resume_after_seconds`` (mutually exclusive).
+        With ``wake_on_request``, the first request that reaches the paused sandbox
+        through the gateway (its sandboxd API or an exposed port) resumes it and is
+        held until it runs again; it combines with a scheduled wake-up.
 
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        payload = _build_pause_payload(resume_at, resume_after_seconds)
+        payload = _build_pause_payload(resume_at, resume_after_seconds, wake_on_request)
         if payload is not None:
             response = self.client.request(
                 "POST", f"/sandbox/{sandbox_id}/pause", json=payload, idempotent_post=True
@@ -5985,16 +6000,20 @@ class AsyncSandboxClient:
         *,
         resume_at: Optional[datetime] = None,
         resume_after_seconds: Optional[int] = None,
+        wake_on_request: bool = False,
     ) -> PausedSandbox:
         """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously
         (``wait_for_pause`` waits for it).
 
         Optionally schedule automatic wake-up with ``resume_at`` (timezone-aware
         UTC/offset ``datetime``) or ``resume_after_seconds`` (mutually exclusive).
+        With ``wake_on_request``, the first request that reaches the paused sandbox
+        through the gateway (its sandboxd API or an exposed port) resumes it and is
+        held until it runs again; it combines with a scheduled wake-up.
 
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        payload = _build_pause_payload(resume_at, resume_after_seconds)
+        payload = _build_pause_payload(resume_at, resume_after_seconds, wake_on_request)
         if payload is not None:
             response = await self.client.request(
                 "POST", f"/sandbox/{sandbox_id}/pause", json=payload, idempotent_post=True

@@ -382,6 +382,19 @@ def test_reserve_interactive_without_the_node_route_asks_for_flags(fake):
     assert "Pass --node instead" in result.clean
 
 
+def test_reserve_interactive_counts_unavailable_nodes_by_reason_on_big_clusters(fake):
+    fake.state["interactive"] = True
+    fake.candidates = _candidates(
+        nodes=[_node(f"s-{i}", False, "Claimed by Slurm") for i in range(20)]
+        + [_node("c-1", False, "Cordoned"), _node("free-1")]
+    )
+    result = _run(["reserve", "exp"], input="q\n")
+    assert "21 node(s) can't be reserved now" in result.clean
+    assert "20  Claimed by Slurm (s-0, …)" in result.clean
+    assert "1  Cordoned (c-1)" in result.clean
+    assert "s-5" not in result.clean
+
+
 def test_reserve_interactive_cancel_makes_no_call(fake):
     fake.state["interactive"] = True
     result = _run(["reserve", "exp"], input="q\n")

@@ -285,14 +285,23 @@ def _node_label(node: Dict[str, Any]) -> str:
 
 
 def _print_unavailable(nodes: List[Dict[str, Any]], err_console, limit: int = 15) -> None:
+    """Each unavailable node with why; past `limit`, a count per reason."""
     if not nodes:
         return
     err_console.print(f"\n[dim]{len(nodes)} node(s) can't be reserved now:[/dim]")
-    for node in nodes[:limit]:
-        reason = node.get("unavailableReason") or "unavailable"
-        err_console.print(f"[dim]  {escape(node['name'])}: {escape(reason)}[/dim]")
-    if len(nodes) > limit:
-        err_console.print(f"[dim]  … and {len(nodes) - limit} more[/dim]")
+    if len(nodes) <= limit:
+        for node in nodes:
+            reason = node.get("unavailableReason") or "unavailable"
+            err_console.print(f"[dim]  {escape(node['name'])}: {escape(reason)}[/dim]")
+        return
+    by_reason: Dict[str, List[str]] = {}
+    for node in nodes:
+        by_reason.setdefault(node.get("unavailableReason") or "unavailable", []).append(
+            node["name"]
+        )
+    for reason, names in sorted(by_reason.items(), key=lambda item: -len(item[1])):
+        example = names[0] if len(names) == 1 else f"{names[0]}, …"
+        err_console.print(f"[dim]  {len(names):>4}  {escape(reason)} ({escape(example)})[/dim]")
 
 
 def _pick(choice: Optional[Any], err_console) -> Any:
@@ -309,7 +318,8 @@ def _check_cluster_flags(candidates: Optional[Dict], cluster: Any, err_console) 
         raise _fail(
             err_console,
             f"Kubernetes reservations aren't enabled on {cluster.display_name} right now.",
-            "The cluster may not have reported in recently. Contact support if it persists.",
+            "Either it hasn't reported in recently or reservations aren't set up on it. "
+            "Contact support if this persists.",
         )
     if not candidates.get("selfServiceEnabled"):
         raise _fail(

@@ -1803,9 +1803,13 @@ def test_pause_command_with_auto_resume_options(monkeypatch: pytest.MonkeyPatch)
         app, ["sandbox", "pause", "sandbox-1", "--resume-at", "2026-12-10T15:30:00Z"]
     )
     assert by_ts.exit_code == 0, by_ts.output
+    wake_only = runner.invoke(app, ["sandbox", "pause", "sandbox-1", "--wake-on-request"])
+    assert wake_only.exit_code == 0, wake_only.output
+    assert "Wakes on the next request" in strip_ansi(wake_only.output)
     assert calls == [
-        ("sandbox-1", {"resume_at": None, "resume_after_seconds": 600}),
-        ("sandbox-1", {"resume_at": wake, "resume_after_seconds": None}),
+        ("sandbox-1", {"resume_at": None, "resume_after_seconds": 600, "wake_on_request": False}),
+        ("sandbox-1", {"resume_at": wake, "resume_after_seconds": None, "wake_on_request": False}),
+        ("sandbox-1", {"resume_at": None, "resume_after_seconds": None, "wake_on_request": True}),
     ]
 
     both = runner.invoke(

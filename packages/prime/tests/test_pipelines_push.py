@@ -79,7 +79,7 @@ def test_a_published_version_is_refused(hub: FakeHub, pipeline):
     assert result.exit_code == 1
     assert "1.0.0 is already published (version_exists)" in output
     assert "Bump the version in pyproject.toml." in output
-    assert "--auto-bump" not in output
+    assert "--auto-bump" in output and "--dev" in output
 
 
 @pytest.mark.parametrize("requirement", ["verifiers<0.2.0", "verifiers"])

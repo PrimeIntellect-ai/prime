@@ -1114,3 +1114,548 @@ def test_xids_pass_through_json(monkeypatch: pytest.MonkeyPatch) -> None:
     nodes = json.loads(result.stdout)["nodes"]
     assert nodes[0]["health"] == "gpu_error"
     assert nodes[0]["xid_errors"] == payload["nodes"][0]["xid_errors"]
+
+
+def _rows(output: str) -> Dict[str, str]:
+    rows: Dict[str, str] = {}
+    for line in output.splitlines():
+        if line.startswith("gpu-"):
+            rows.setdefault(line.split()[0], line)
+    return rows
+
+
+def _state_notes(output: str, name: str) -> str:
+    """The lines a node's STATE cell wraps onto below its row, joined."""
+    lines = output.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith(name + " "))
+    notes = []
+    for line in lines[start + 1 :]:
+        if not line.startswith(" ") or not line.strip():
+            break
+        notes.append(line.strip())
+    return " ".join(notes)
+
+
+def _spread_payload() -> Dict[str, Any]:
+    throttled = _node("gpu-041", util=88.0)
+    throttled["current"].update(
+        gpu_sm_clock_mhz=1483.0,
+        gpu_sm_clock_min_mhz=613.0,
+        gpu_util_min_percent=40.0,
+        gpu_temperature_celsius=71,
+    )
+    even = _node("gpu-025", util=93.0)
+    even["current"].update(
+        gpu_sm_clock_mhz=1893.6,
+        gpu_sm_clock_min_mhz=1861.0,
+        gpu_util_min_percent=90.0,
+        gpu_temperature_celsius=80,
+    )
+    older = _node("gpu-030", util=91.0)
+    older["current"].update(gpu_sm_clock_mhz=1900.0, gpu_temperature_celsius=60)
+    return _payload(nodes=[throttled, even, older])
+
+
+def test_min_spread_renders_in_the_existing_cells(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _spread_payload())
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    rows = _rows(output)
+    assert "1483 MHz (min 613)" in rows["gpu-041"]
+    assert "88% (min 40)" in rows["gpu-041"]
+    assert "1894 MHz (min 1861)" in rows["gpu-025"]
+    assert "1900 MHz" in rows["gpu-030"] and "(min" not in rows["gpu-030"]
+    assert "MIN" not in output.splitlines()[1]
+
+
+def test_min_spread_is_highlighted_only_when_material() -> None:
+    from prime_cli.api.factory_metrics import MetricValues
+
+    loud = factory_clusters._sm_clock(
+        MetricValues(gpu_sm_clock_mhz=1483.0, gpu_sm_clock_min_mhz=613.0)
+    )
+    quiet = factory_clusters._sm_clock(
+        MetricValues(gpu_sm_clock_mhz=1893.6, gpu_sm_clock_min_mhz=1861.0)
+    )
+    assert "bold yellow" in loud and "dim" not in loud
+    assert "[dim](min 1861)[/dim]" in quiet
+    assert factory_clusters._util_spread_material(92.0, 40.0)
+    assert not factory_clusters._util_spread_material(92.0, 85.0)
+    assert not factory_clusters._util_spread_material(None, 10.0)
+
+
+def test_node_view_shows_util_and_clock_spread(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _spread_payload()
+    payload["nodes"] = payload["nodes"][:1]
+    _install(monkeypatch, payload)
+
+    result, output = _run("pc_123", "--node", "gpu-041")
+
+    assert result.exit_code == 0, result.output
+    assert "GPU UTIL" in output and "(min 40)" in output
+    assert "1483 MHz (min 613)" in output
+
+
+def _order(output: str) -> List[str]:
+    return [line.split()[0] for line in output.splitlines() if line.startswith("gpu-")]
+
+
+def test_sort_temp_and_min_clock_put_the_worst_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _spread_payload())
+
+    result, output = _run("pc_123", "--sort", "temp")
+    assert result.exit_code == 0, result.output
+    assert _order(output) == ["gpu-025", "gpu-041", "gpu-030"]
+    assert "hottest first" in output
+
+    result, output = _run("pc_123", "--sort", "min-clock", "--top", "2")
+    assert result.exit_code == 0, result.output
+    # gpu-030 has no min from this server and falls back to its mean clock.
+    assert _order(output) == ["gpu-041", "gpu-025"]
+    assert "2 of 3 nodes" in output and "slowest SM clock first" in output
+
+
+def test_sort_errors_ranks_hardware_xids_then_ib(monkeypatch: pytest.MonkeyPatch) -> None:
+    xid = _node("gpu-01")
+    xid["health"] = "gpu_error"
+    xid["xid_errors"] = [_xid(5, 79, "GPU fell off the bus", 5, True)]
+    ib = _node("gpu-02", receive_errors=12)
+    app_only = _node("gpu-03")
+    app_only["health"] = "ok"
+    app_only["xid_errors"] = [_xid(i, 31, "GPU memory page fault", 1, True) for i in range(4)]
+    clean = _node("gpu-00")
+    _install(monkeypatch, _payload(nodes=[clean, app_only, ib, xid]))
+
+    result, output = _run("pc_123", "--sort", "errors", "--top", "3")
+
+    assert result.exit_code == 0, result.output
+    assert _order(output)[:3] == ["gpu-01", "gpu-02", "gpu-00"]
+    assert "3 of 4 nodes" in output and "most errors first" in output
+
+
+def test_nodes_scopes_by_list_or_hostlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    nodes = [_node(f"gpu-{i:03d}") for i in (25, 31, 32, 33, 40)]
+    dummy = _install(monkeypatch, _payload(nodes=nodes))
+
+    result, output = _run("pc_123", "--nodes", "gpu-[025,031-032],gpu-099")
+
+    assert result.exit_code == 0, result.output
+    assert _order(output) == ["gpu-025", "gpu-031", "gpu-032"]
+    assert "3 of 5 nodes" in output
+    assert "Not GPU nodes of this cluster: gpu-099" in output
+    # An older server ignores the parameter; the CLI picks the names out itself.
+    assert dummy.metrics_calls[0]["params"]["nodes"] == "gpu-[025,031-032],gpu-099"
+
+
+def test_scoping_cuts_the_json_nodes_and_keeps_their_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _spread_payload()
+    payload["nodes"][0]["future_key"] = {"kept": True}
+    _install(monkeypatch, payload)
+
+    result = runner.invoke(
+        app,
+        ["factory", "metrics", "pc_123", "--json", "--sort", "min-clock", "--top", "1"],
+        env=TEST_ENV,
+    )
+
+    assert result.exit_code == 0, result.output
+    body = json.loads(result.stdout)
+    assert [n["name"] for n in body["nodes"]] == ["gpu-041"]
+    assert body["nodes"][0]["future_key"] == {"kept": True}
+    assert body["cluster_id"] == "pc_123"
+
+
+def test_expand_hostlist() -> None:
+    expand = factory_clusters.expand_hostlist
+    assert expand("a,b, a") == ["a", "b"]
+    assert expand("gpu-[008-010,1]") == ["gpu-008", "gpu-009", "gpu-010", "gpu-1"]
+    assert expand("r[1-2]n[1-2]") == ["r1n1", "r1n2", "r2n1", "r2n2"]
+    for bad in ("gpu-[1-", "gpu-[a-b]", "gpu-[5-1]", " , "):
+        with pytest.raises(ValueError):
+            expand(bad)
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["--sort", "hot"], "Invalid --sort 'hot'"),
+        (["--top", "3"], "--top needs --sort"),
+        (["--node", "gpu-01", "--sort", "temp"], "--node shows a single node"),
+        (["--node", "gpu-01", "--nodes", "gpu-02"], "Pass only one of --node, --nodes and --job"),
+        (["--nodes", "gpu-01", "--job", "8421"], "Pass only one of --node, --nodes and --job"),
+        (["--nodes", "gpu-[1-"], "Invalid --nodes"),
+    ],
+)
+def test_scoping_usage_errors_exit_2(
+    monkeypatch: pytest.MonkeyPatch, args: List[str], message: str
+) -> None:
+    _install(monkeypatch, _payload())
+
+    result, output = _run("pc_123", *args)
+
+    assert result.exit_code == 2
+    assert message in " ".join(output.split())
+
+
+def test_cluster_option_is_an_alias_for_the_argument(monkeypatch: pytest.MonkeyPatch) -> None:
+    dummy = _install(monkeypatch, _payload())
+
+    result = runner.invoke(app, ["factory", "metrics", "--cluster", "pc_123"], env=TEST_ENV)
+    assert result.exit_code == 0, result.output
+    assert dummy.metrics_calls[0]["endpoint"] == METRICS_ENDPOINT
+
+    result, _ = _run("pc_123", "--cluster", "pc_123")
+    assert result.exit_code == 0, result.output
+
+    result, output = _run("pc_123", "--cluster", "other")
+    assert result.exit_code == 2
+    assert "Two clusters given" in output
+
+    result = runner.invoke(app, ["factory", "metrics", "--window", "6h"], env=TEST_ENV)
+    assert result.exit_code == 2
+    assert "Missing cluster" in strip_ansi(result.output)
+
+
+def test_application_xids_are_counted_apart_and_summarised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _xid_payload()
+    payload["nodes"][0]["xid_errors"].append(_xid(3, 31, "GPU memory page fault", 1, True))
+    payload["nodes"][1]["xid_errors"] = [
+        _xid(i, 31, "GPU memory page fault", 1, True) for i in (0, 1)
+    ]
+    _install(monkeypatch, payload)
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    rows = _rows(output)
+    assert "2 (1 active) +1 app" in rows["gpu-01"]
+    assert "+2 app" in rows["gpu-02"] and "active" not in rows["gpu-02"]
+    assert "GPU memory page fault" not in output
+    assert "3 application XIDs (31) on 2 nodes not listed" in " ".join(output.split())
+
+    payload["nodes"] = payload["nodes"][:1]
+    _install(monkeypatch, payload)
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert result.exit_code == 0, result.output
+    detail = next(line for line in output.splitlines() if "GPU memory page fault" in line)
+    assert "application" in detail and "active" not in detail
+
+
+def _silent_node(name: str) -> Dict[str, Any]:
+    return {"name": name, "gpu_type": "H100_80GB", "gpu_count": 8, "state": "draining"}
+
+
+def test_a_drained_silent_node_reads_not_reporting(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _payload(nodes=[_node("gpu-01"), _silent_node("gpu-153")]))
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    rows = _rows(output)
+    assert "draining" in rows["gpu-153"]
+    assert _state_notes(output, "gpu-153").startswith("not reporting")
+    assert "not reporting" not in rows["gpu-01"]
+
+    _install(monkeypatch, _payload(nodes=[_silent_node("gpu-153")]))
+    result, output = _run("pc_123", "--node", "gpu-153")
+    assert result.exit_code == 0, result.output
+    assert "gpu-153 is draining and not reporting (nothing reported in this window)" in " ".join(
+        output.split()
+    )
+    assert "retry" not in output
+
+
+def test_throttled_time_shows_next_to_temp_and_power(monkeypatch: pytest.MonkeyPatch) -> None:
+    braking = _node("gpu-153")
+    braking["window"] = {
+        "gpu_power_violation_seconds": 56.0,
+        "gpu_thermal_violation_seconds": 0.0,
+        "gpu_temperature_max_celsius": 81.0,
+    }
+    # No window from this server: the current share of time stands in.
+    hot = _node("gpu-075")
+    hot["current"].update(gpu_thermal_violation_percent=12.4, gpu_power_violation_percent=0.2)
+    clean = _node("gpu-01")
+    clean["window"] = {"gpu_power_violation_seconds": 0.0, "gpu_thermal_violation_seconds": 0.0}
+    _install(monkeypatch, _payload(nodes=[clean, hot, braking]))
+
+    result, output = _run("pc_123")
+    assert result.exit_code == 0, result.output
+    rows = _rows(output)
+    assert "4880 W (power brake 56s)" in rows["gpu-153"]
+    assert "thermal" not in rows["gpu-153"] and "peak" not in rows["gpu-153"]
+    assert "66°C (thermal 12%)" in rows["gpu-075"] and "brake" not in rows["gpu-075"]
+    assert "brake" not in rows["gpu-01"] and "thermal" not in rows["gpu-01"]
+
+    result, output = _run("pc_123", "--sort", "errors", "--top", "2")
+    assert _order(output) == ["gpu-153", "gpu-075"]
+
+    braking["gpus"] = [_gpu(0, 90.0)]
+    braking["gpus"][0]["window"] = {"gpu_power_violation_seconds": 56.0}
+    _install(monkeypatch, _payload(nodes=[braking]))
+    result, output = _run("pc_123", "--node", "gpu-153")
+    assert result.exit_code == 0, result.output
+    assert "GPU POWER" in output and "(power brake 56s)" in output
+    assert "66°C (peak 81°C)" in output
+    gpu_row = next(line for line in output.splitlines() if line.strip().startswith("0 "))
+    assert "(power brake 56s)" in gpu_row
+
+
+def test_reporting_state_is_legible(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    silent = _silent_node("gpu-153")
+    silent.update(
+        reporting="not_reporting",
+        slurm_reason="PSU swap, power brake retest",
+        last_reported_at=(datetime.now(timezone.utc) - timedelta(hours=3)).isoformat(),
+    )
+    host_only = _node("gpu-02")
+    host_only["reporting"] = "host_only"
+    gpu_only = _node("gpu-03")
+    gpu_only["reporting"] = "gpu_only"
+    fine = _node("gpu-01")
+    fine["reporting"] = "reporting"
+    _install(monkeypatch, _payload(nodes=[fine, host_only, gpu_only, silent]))
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    rows = _rows(output)
+    assert "draining" in rows["gpu-153"]
+    notes = _state_notes(output, "gpu-153")
+    assert notes == '"PSU swap, power brake retest" not reporting (last 3h ago)'
+    assert _state_notes(output, "gpu-02") == "GPU exporter silent"
+    assert _state_notes(output, "gpu-03") == "host exporter silent"
+    assert _state_notes(output, "gpu-01") == ""
+    assert "silent" not in rows["gpu-01"] and "reporting" not in rows["gpu-01"]
+
+    _install(monkeypatch, _payload(nodes=[silent]))
+    result, output = _run("pc_123", "--node", "gpu-153")
+    assert "not reporting (last reported 3h ago)" in " ".join(output.split())
+
+
+def test_server_reported_reporting_wins_over_the_heuristic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quiet = _silent_node("gpu-01")
+    quiet["reporting"] = "reporting"
+    _install(monkeypatch, _payload(nodes=[quiet]))
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    assert "not reporting" not in output
+
+
+def test_xid_category_decides_what_counts_as_application(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = _node("gpu-01")
+    node["health"] = "ok"
+    node["xid_errors"] = [
+        {**_xid(1, 13, "Graphics engine exception", 2, True), "category": "application"},
+        {**_xid(2, 31, "GPU memory page fault", 2, True), "category": "application"},
+        {**_xid(3, 94, "Contained ECC error", 9, False), "category": "hardware"},
+    ]
+    _install(monkeypatch, _payload(nodes=[node]))
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    assert "1 +2 app" in _rows(output)["gpu-01"]
+    assert "Contained ECC error" in output and "Graphics engine exception" not in output
+    assert "2 application XIDs (13, 31) on 1 node not listed" in " ".join(output.split())
+
+
+def _ib_event(device: str, counter: str, minutes_ago: int, count: int = 1) -> Dict[str, Any]:
+    from datetime import datetime, timedelta, timezone
+
+    last = datetime(2026, 12, 9, 21, 14, tzinfo=timezone.utc) - timedelta(minutes=minutes_ago)
+    first = last - timedelta(minutes=4)
+    return {
+        "device": device,
+        "port": "1",
+        "counter": counter,
+        "first_seen": first.isoformat().replace("+00:00", "Z"),
+        "last_seen": last.isoformat().replace("+00:00", "Z"),
+        "count": count,
+        "resolution_seconds": 120,
+    }
+
+
+def test_ib_events_are_listed_with_utc_times(monkeypatch: pytest.MonkeyPatch) -> None:
+    flapping = _node("gpu-104")
+    flapping["ib_events"] = [
+        _ib_event("mlx5_6", "link_downed", 0, 2),
+        _ib_event("mlx5_6", "symbol_errors", 30, 340),
+    ]
+    quiet = _node("gpu-01")
+    quiet["ib_events"] = []
+    _install(monkeypatch, _payload(nodes=[quiet, flapping]))
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    for header in ("IB EVENT", "FROM (UTC)", "TO (UTC)"):
+        assert header in output
+    events = [line for line in output.splitlines() if line.startswith("gpu-104") and "mlx5" in line]
+    assert "link down" in events[0] and "~2" in events[0]
+    assert "12-09 21:10" in events[0] and "12-09 21:14" in events[0]
+    assert "symbol errors" in events[1] and "~340" in events[1]
+    assert "times are step ends, 2min resolution" in output
+
+
+def test_ib_events_failed_read_and_older_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    failed = _node("gpu-01", with_gpus=True)
+    failed["ib_events"] = None
+    _install(monkeypatch, _payload(nodes=[failed]))
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert "IB events could not be read" in output
+
+    _install(monkeypatch, _payload(nodes=[_node("gpu-01", with_gpus=True)]))
+    result, output = _run("pc_123", "--node", "gpu-01")
+    assert "IB EVENT" not in output and "could not be read" not in output
+
+
+def test_cluster_view_caps_ib_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    node = _node("gpu-121")
+    node["ib_events"] = [_ib_event("mlx5_6", "receive_errors", i * 5) for i in range(25)]
+    _install(monkeypatch, _payload(nodes=[node]))
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    assert sum(1 for line in output.splitlines() if "receive errors" in line) == 20
+    assert "5 older not shown" in output
+
+
+def test_nodes_uses_the_server_filter_and_warns_on_missing_nodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _payload(nodes=[_node("gpu-025"), _node("gpu-031")], missing_nodes=["gpu-999"])
+    dummy = _install(monkeypatch, payload)
+
+    result, output = _run("pc_123", "--nodes", "gpu-025, gpu-031,gpu-999")
+
+    assert result.exit_code == 0, result.output
+    assert dummy.metrics_calls[0]["params"]["nodes"] == "gpu-025, gpu-031,gpu-999"
+    assert _order(output) == ["gpu-025", "gpu-031"]
+    assert output.count("gpu-999") == 1
+    assert "Not GPU nodes of this cluster: gpu-999" in output
+
+
+def test_job_scopes_to_its_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _payload(nodes=[_node("gpu-025"), _node("gpu-031")], missing_nodes=["cpu-01"])
+    dummy = _install(monkeypatch, payload)
+
+    result, output = _run("pc_123", "--job", "8421", "--sort", "temp")
+
+    assert result.exit_code == 0, result.output
+    params = dummy.metrics_calls[0]["params"]
+    assert params["slurm_job_id"] == 8421 and "nodes" not in params
+    assert "research-h100 · Slurm job 8421 · 2 nodes, 16 GPUs · hottest first" in output
+    assert "Not GPU nodes of this cluster: cpu-01" in output
+
+    result = runner.invoke(
+        app, ["factory", "metrics", "pc_123", "--job", "8421", "--json"], env=TEST_ENV
+    )
+    assert json.loads(result.stdout)["missing_nodes"] == ["cpu-01"]
+
+
+def test_job_is_refused_by_an_older_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _payload())
+
+    result, output = _run("pc_123", "--job", "8421")
+
+    assert result.exit_code == 1
+    assert "does not support --job yet" in " ".join(output.split())
+
+
+@pytest.mark.parametrize(
+    "error, exit_code, message",
+    [
+        (NotFoundError("HTTP 404: Slurm job not found"), 3, "Slurm job 8421 was not found"),
+        (
+            APIError("HTTP 422: The Slurm job holds no nodes"),
+            2,
+            "The server rejected --job 8421: The Slurm job holds no nodes",
+        ),
+        (
+            ServerError("HTTP 503: Slurm could not be reached to look up the job"),
+            1,
+            "Could not look up Slurm job 8421",
+        ),
+        (
+            ServerError("HTTP 503: Service Unavailable"),
+            5,
+            "the metrics store can't be reached",
+        ),
+    ],
+)
+def test_job_errors_are_specific(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, exit_code: int, message: str
+) -> None:
+    _install(monkeypatch, error)
+
+    result, output = _run("pc_123", "--job", "8421")
+
+    assert result.exit_code == exit_code
+    assert message in " ".join(output.split())
+
+
+def test_nodes_404_says_none_matched(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, NotFoundError("HTTP 404: Not Found"))
+
+    result, output = _run("pc_123", "--nodes", "gpu-[900-901]")
+
+    assert result.exit_code == 3
+    assert "None of --nodes 'gpu-[900-901]' is a GPU node" in " ".join(output.split())
+
+
+def test_slurm_reason_shows_in_the_metrics_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    node = _node("gpu-075", state="draining")
+    node["slurm_reason"] = "DC fan"
+    _install(monkeypatch, _payload(nodes=[node]))
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    assert "draining" in _rows(output)["gpu-075"]
+    assert _state_notes(output, "gpu-075") == '"DC fan"'
+
+
+def test_errors_sort_trusts_zero_window_seconds_over_percents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calm = _node("gpu-01")
+    calm["window"] = {"gpu_power_violation_seconds": 0.0, "gpu_thermal_violation_seconds": 0.0}
+    calm["current"]["gpu_power_violation_percent"] = 80.0
+    braked = _node("gpu-02")
+    braked["window"] = {"gpu_power_violation_seconds": 30.0}
+    _install(monkeypatch, _payload(nodes=[calm, braked]))
+
+    result, output = _run("pc_123", "--sort", "errors")
+
+    assert result.exit_code == 0, result.output
+    assert _order(output) == ["gpu-02", "gpu-01"]
+
+
+def test_node_with_a_silent_gpu_exporter_does_not_say_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = _node("gpu-02")
+    node["reporting"] = "host_only"
+    _install(monkeypatch, _payload(nodes=[node]))
+
+    result, output = _run("pc_123", "--node", "gpu-02")
+
+    assert result.exit_code == 0, result.output
+    assert "retry" not in output
+    assert "GPU exporter is silent, so there is no per-GPU breakdown" in " ".join(output.split())

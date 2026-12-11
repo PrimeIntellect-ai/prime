@@ -21,14 +21,17 @@ from ..api.factory_metrics import (
     Coverage,
     FactoryMetricsClient,
     GpuMetrics,
+    IbPortEvent,
     IbPortMetrics,
     MetricPoint,
     MetricValues,
     NodeMetrics,
+    WindowStats,
+    XidError,
 )
 from ..client import APIClient, APIError, ServerError
 from ..core import Config
-from ..core.client import NotFoundError, UnauthorizedError
+from ..core.client import NotFoundError, UnauthorizedError, ValidationError
 from ..utils import get_console, human_age, is_plain_mode, json_output_help, output_data_as_json
 
 # `cluster_metrics` is registered on the factory app itself (factory.py), not
@@ -38,21 +41,41 @@ console = get_console()
 
 METRICS_JSON_HELP = json_output_help(
     ". = {schema_version, cluster_id, cluster_display_name, window, step_seconds,",
-    "     as_of, available, unavailable_reason, unavailable_code, nodes[]}",
-    ".nodes[] = {name, gpu_type, gpu_count, state, current, current_age_seconds,",
-    "            coverage, series, gpus[], ib_ports[], xid_errors[], health}",
-    ".health = ok | gpu_error | null (no XID gauge); tables show gpu_error as `GPU error`",
-    ".xid_errors[] = {gpu, code, meaning, first_seen, last_seen, active}, newest first",
-    ".gpus[] = {index, current, current_age_seconds, series} — filled only with --node",
+    "     as_of, available, unavailable_reason, unavailable_code, missing_nodes, nodes[]}",
+    ".missing_nodes = names from --nodes or the --job's nodes that are not GPU nodes",
+    "                 of the cluster (tables warn about them)",
+    ".nodes[] = {name, gpu_type, gpu_count, state, slurm_reason, reporting,",
+    "            last_reported_at, current, current_age_seconds, coverage, series,",
+    "            window, gpus[], ib_ports[], ib_events[], xid_errors[], health}",
+    ".reporting = reporting | gpu_only | host_only | not_reporting | null; tables add",
+    "             `not reporting (last 3h ago)`, `GPU exporter silent` or",
+    "             `host exporter silent` to STATE",
+    ".slurm_reason = Slurm's node reason, shown quoted after STATE",
+    ".health = ok | gpu_error | null (the GPUs report nothing); tables show gpu_error as",
+    "          `GPU error` (older servers: null whenever no GPU has an XID gauge)",
+    ".xid_errors[] = {gpu, code, meaning, first_seen, last_seen, active, category}",
+    "  category = hardware | application; hardware first, each newest first. Tables",
+    "  count application XIDs apart (`+3 app`) and list them only with --node",
+    ".gpus[] = {index, current, current_age_seconds, series, window} — only with --node",
+    ".window = {gpu_power_violation_seconds, gpu_thermal_violation_seconds,",
+    "           gpu_temperature_max_celsius} over the whole window (worst GPU on a node);",
+    "          tables show `(power brake 56s)` / `(thermal 2min)` beside POWER / TEMP",
     ".ib_ports[] = {device, port, state, physical_state, rate_bytes_per_second,",
     "               symbol_errors, link_downed, receive_errors, current, series}",
     "              (current/series only with --node)",
+    ".ib_events[] = {device, port, counter, first_seen, last_seen, count,",
+    "                resolution_seconds}, newest first; counter = link_downed |",
+    "                symbol_errors | receive_errors; null when the read failed",
     ".current = {gpu_util_percent, gpu_memory_used_bytes, gpu_temperature_celsius,",
     "            gpu_power_watts, gpu_nvlink_bytes_per_second, gpu_sm_clock_mhz,",
     "            gpu_memory_clock_mhz, cpu_util_percent, memory_used_bytes,",
     "            memory_total_bytes, network_rx_bytes_per_second,",
     "            network_tx_bytes_per_second, tcp_retransmits_per_second,",
-    "            ib_rx_bytes_per_second, ib_tx_bytes_per_second}",
+    "            ib_rx_bytes_per_second, ib_tx_bytes_per_second,",
+    "            gpu_sm_clock_min_mhz, gpu_util_min_percent (the node's slowest GPU,",
+    "              shown as `(min N)` beside the mean),",
+    "            gpu_power_violation_percent, gpu_thermal_violation_percent (share of",
+    "              time the worst GPU was throttled; shown when .window is absent)}",
     "          Not yet populated by every server (null until then):",
     "            gpu_memory_total_bytes, ib_errors_per_second",
     ".series = {<metric>: [{timestamp, value}]} keyed by .current field names, on the",
@@ -62,11 +85,15 @@ METRICS_JSON_HELP = json_output_help(
     "  (both optional; tables mark old values `·30s` and partial sums `(4/8)`)",
     "Newer servers may add keys; they are passed through here and not rendered.",
     "--node: the server returns only that node in .nodes[]",
+    "--nodes / --job: the server returns only those nodes (an older server ignores",
+    "  --nodes and the CLI keeps the matching nodes; it refuses --job)",
+    "--sort/--top: .nodes[] is reordered worst first and cut, each node exactly as",
+    "  the server sent it",
     "--current-only: series is dropped from nodes[], gpus[] and ib_ports[]",
     "Errors go to stderr as {error: {code, message}}; code: invalid_argument,",
     "  ambiguous_cluster, not_found, unauthorized, metrics_unavailable, server_error",
     "Exit codes (all output modes): 0 ok, 1 other error, 2 invalid usage,",
-    "  3 cluster/node not found or no access, 4 unauthorized,",
+    "  3 cluster/node/job not found or no access, 4 unauthorized,",
     "  5 metrics store unavailable (HTTP 503)",
 )
 
@@ -114,6 +141,28 @@ WINDOW_LABELS = {
     "24h": "Last 24 hours",
     "7d": "Last 7 days",
 }
+# A node's slowest GPU this far under its mean (fraction), or this many
+# utilization points under it, is worth a second look: a synchronous job runs
+# at the speed of that GPU.
+CLOCK_SPREAD_MATERIAL = 0.2
+UTIL_SPREAD_MATERIAL_POINTS = 20.0
+# Throttling below these is counter noise, not a cooling or power fault.
+VIOLATION_SHOWN_SECONDS = 1.0
+VIOLATION_SHOWN_PERCENT = 1.0
+SORT_KEYS = ("temp", "min-clock", "errors")
+SORT_LABELS = {"temp": "hottest", "min-clock": "slowest SM clock", "errors": "most errors"}
+HOSTLIST_MAX = 10_000
+MISSING_NAMES_SHOWN = 10
+IB_EVENTS_SHOWN = 20
+IB_EVENT_LABELS = {
+    "link_downed": "link down",
+    "symbol_errors": "symbol errors",
+    "receive_errors": "receive errors",
+}
+# Older servers send no XID category. XID 31 (GPU memory page fault) is the
+# application XID that matters there: the gauge holds it until the next XID,
+# so it reads active for days.
+APPLICATION_XIDS = frozenset({31})
 UNAVAILABLE_FALLBACK = {
     "no_cluster_label": "the cluster has not reported its metrics label yet",
     "no_data": "no metrics were reported for this cluster in this window",
@@ -253,26 +302,86 @@ def _state(state: str) -> str:
     return f"[{style}]{label}[/{style}]" if style else label
 
 
-def _node_state(node: NodeMetrics) -> str:
-    """The node's state, with a GPU error in place of "ready" (or after any other state)."""
-    if node.health != "gpu_error":
-        return _state(node.state)
-    error = "GPU error" if is_plain_mode() else "[bold red]GPU error[/bold red]"
-    return error if node.state == "ready" else f"{_state(node.state)}, {error}"
+def _silent(node: NodeMetrics) -> bool:
+    """No exporter is reporting: the server says so, or (older servers) nothing came."""
+    if node.reporting is not None:
+        return node.reporting == "not_reporting"
+    if any(v is not None for v in node.current.model_dump().values()):
+        return False
+    return not any(p.value is not None for points in node.series.values() for p in points)
+
+
+def _reporting_note(node: NodeMetrics) -> Optional[str]:
+    """`not reporting (last 3h ago)`, `GPU exporter silent`, … or None when all report."""
+    if _silent(node):
+        note = "not reporting"
+        if node.last_reported_at is not None:
+            note += f" (last {human_age(node.last_reported_at)} ago)"
+        return note
+    if node.reporting == "host_only":
+        return "GPU exporter silent"
+    if node.reporting == "gpu_only":
+        return "host exporter silent"
+    return None
+
+
+def _silent_line(node: NodeMetrics) -> str:
+    state = "under inspection" if node.state == "cordoned" else escape(node.state.replace("_", " "))
+    if node.last_reported_at is not None:
+        since = f"last reported {human_age(node.last_reported_at)} ago"
+    else:
+        since = "nothing reported in this window"
+    return (
+        f"[yellow]{escape(node.name)} is {state} and not reporting ({since}): "
+        "no GPU or host metrics to show.[/yellow]"
+    )
+
+
+def _short_reason(reason: str) -> str:
+    from .factory import _short_reason as short
+
+    return short(reason)
+
+
+def _node_state(node: NodeMetrics, stacked: bool = False) -> str:
+    """The node's state, with a GPU error in place of "ready" (or after any other state),
+    then Slurm's reason and which exporters are silent; one per line when ``stacked``."""
+    state = _state(node.state)
+    if node.health == "gpu_error":
+        error = "GPU error" if is_plain_mode() else "[bold red]GPU error[/bold red]"
+        state = error if node.state == "ready" else f"{state}, {error}"
+    if node.slurm_reason:
+        reason = escape(_short_reason(node.slurm_reason))
+        reason = reason if is_plain_mode() else f"[yellow]{reason}[/yellow]"
+        state += f"\n{reason}" if stacked else f" {reason}"
+    note = _reporting_note(node)
+    if note:
+        note = note if is_plain_mode() else f"[yellow]{note}[/yellow]"
+        state += f"\n{note}" if stacked else f", {note}"
+    return state
 
 
 def _xid_count(node: NodeMetrics) -> str:
-    """`2 (1 active)`; a dim 0 when the node reports XIDs and has none."""
-    if not node.xid_errors:
+    """`2 (1 active)`; a dim 0 when the node reports XIDs and has none.
+
+    Application XIDs are counted apart (`+3 app`): they say the job faulted,
+    not the GPU, and their gauge reads active until the next XID replaces it.
+    """
+    hardware = _hardware_xids(node)
+    application = len(node.xid_errors) - len(hardware)
+    if not hardware and not application:
         return MISSING if node.health is None else "[dim]0[/dim]"
-    active = sum(1 for x in node.xid_errors if x.active)
-    text = str(len(node.xid_errors))
+    active = sum(1 for x in hardware if x.active)
+    text = str(len(hardware)) if hardware or not application else ""
     if active:
         text += f" [bold red]({active} active)[/bold red]"
+    if application:
+        text = (text + " " if text else "") + f"[dim]+{application} app[/dim]"
     return text
 
 
-def _xid_table(nodes: Sequence[NodeMetrics], show_node: bool) -> Table:
+def _xid_table(nodes: Sequence[NodeMetrics], show_node: bool, application: bool = True) -> Table:
+    """One row per XID, newest first per node; ``application=False`` leaves app XIDs out."""
     table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
     if show_node:
         table.add_column("NODE", style="bold", no_wrap=True)
@@ -282,17 +391,91 @@ def _xid_table(nodes: Sequence[NodeMetrics], show_node: bool) -> Table:
     table.add_column("LAST SEEN", justify="right", no_wrap=True)
     table.add_column("STATUS", no_wrap=True)
     for node in nodes:
-        for xid in node.xid_errors:
+        for xid in node.xid_errors if application else _hardware_xids(node):
             row = [escape(node.name)] if show_node else []
+            if _application_xid(xid):
+                status = "[dim]application[/dim]"
+            else:
+                status = "[bold red]active[/bold red]" if xid.active else "[dim]recent[/dim]"
             row += [
                 str(xid.gpu),
                 str(xid.code),
                 escape(xid.meaning) if xid.meaning else MISSING,
                 f"{human_age(xid.last_seen)} ago" if xid.last_seen else MISSING,
-                "[bold red]active[/bold red]" if xid.active else "[dim]recent[/dim]",
+                status,
             ]
-            table.add_row(*row)
+            table.add_row(*row, style="dim" if _application_xid(xid) else None)
     return table
+
+
+def _utc_minute(stamp: Optional[datetime]) -> str:
+    return MISSING if stamp is None else stamp.astimezone(timezone.utc).strftime("%m-%d %H:%M")
+
+
+def _ib_event_label(event: IbPortEvent) -> str:
+    label = escape(IB_EVENT_LABELS.get(event.counter, event.counter.replace("_", " ")))
+    if is_plain_mode():
+        return label
+    return f"[bold red]{label}[/bold red]" if event.counter == "link_downed" else label
+
+
+def _ib_events(nodes: Sequence[NodeMetrics], show_node: bool, limit: int) -> List[RenderableType]:
+    """IB error runs, newest first, with UTC times to line up with training stalls."""
+    events = [(n, e) for n in nodes for e in n.ib_events or []]
+    if not events:
+        return []
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    events.sort(key=lambda pair: pair[1].last_seen or oldest, reverse=True)
+    table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
+    if show_node:
+        table.add_column("NODE", style="bold", no_wrap=True)
+    table.add_column("IB PORT", no_wrap=True)
+    table.add_column("IB EVENT", no_wrap=True)
+    table.add_column("COUNT", justify="right")
+    table.add_column("FROM (UTC)", no_wrap=True)
+    table.add_column("TO (UTC)", no_wrap=True)
+    table.add_column("LAST SEEN", justify="right", no_wrap=True)
+    for node, event in events[:limit]:
+        row = [escape(node.name)] if show_node else []
+        row += [
+            escape(f"{event.device}/{event.port}"),
+            _ib_event_label(event),
+            MISSING if event.count is None else f"~{event.count}",
+            _utc_minute(event.first_seen),
+            _utc_minute(event.last_seen),
+            f"{human_age(event.last_seen)} ago" if event.last_seen else MISSING,
+        ]
+        table.add_row(*row)
+    out: List[RenderableType] = [Text(), table]
+    notes = []
+    resolution = max((e.resolution_seconds or 0 for _, e in events[:limit]), default=0)
+    if resolution:
+        notes.append(f"times are step ends, {_duration(resolution)} resolution")
+    if len(events) > limit:
+        notes.append(f"{len(events) - limit} older not shown; --node <name> or --json lists them")
+    if notes:
+        out.append(Text.from_markup(f"[dim]IB events: {escape('; '.join(notes))}[/dim]"))
+    return out
+
+
+def _ib_events_failed(node: NodeMetrics) -> bool:
+    """The server sent ``ib_events: null``: it tried and the read failed (absent = older server)."""
+    return "ib_events" in node.model_fields_set and node.ib_events is None
+
+
+def _application_xid_note(nodes: Sequence[NodeMetrics]) -> Optional[str]:
+    """`134 application XIDs (31) on 37 nodes not listed …`, or None without any."""
+    affected = [n for n in nodes if len(_hardware_xids(n)) < len(n.xid_errors)]
+    if not affected:
+        return None
+    count = sum(len(n.xid_errors) - len(_hardware_xids(n)) for n in affected)
+    codes = sorted({x.code for n in affected for x in n.xid_errors if _application_xid(x)})
+    return (
+        f"[dim]{count} application XID{'s' if count != 1 else ''} "
+        f"({', '.join(map(str, codes))}) on {len(affected)} "
+        f"node{'s' if len(affected) != 1 else ''} "
+        "not listed: the job faulted, not the GPU. --node <name> or --json lists them.[/dim]"
+    )
 
 
 def _used_of_total(used: Optional[float], total: Optional[float], bar: bool = True) -> str:
@@ -356,6 +539,85 @@ def _per_second(value: Optional[float]) -> str:
     if value is None:
         return MISSING
     return f"{value:.1f}/s" if value < 10 else f"{value:,.0f}/s"
+
+
+def _with_min(cell: str, minimum: Optional[float], material: bool) -> str:
+    """``cell (min N)``: the slowest GPU next to the node's mean, loud only when it matters."""
+    if minimum is None:
+        return cell
+    note = f"(min {minimum:.0f})"
+    if is_plain_mode():
+        return f"{cell} {note}"
+    return f"{cell} [bold yellow]{note}[/bold yellow]" if material else f"{cell} [dim]{note}[/dim]"
+
+
+def _clock_spread_material(mean: Optional[float], minimum: Optional[float]) -> bool:
+    """One GPU clocked 20% under the node mean is throttling or idle in a busy node."""
+    if mean is None or minimum is None or mean <= 0:
+        return False
+    return minimum <= mean * (1 - CLOCK_SPREAD_MATERIAL)
+
+
+def _util_spread_material(mean: Optional[float], minimum: Optional[float]) -> bool:
+    if mean is None or minimum is None:
+        return False
+    return mean - minimum >= UTIL_SPREAD_MATERIAL_POINTS
+
+
+def _throttle_note(seconds: Optional[float], percent: Optional[float], label: str) -> str:
+    """`(power brake 56s)` from the window's seconds, else `(power brake 12%)` from the
+    current share; empty below the noise floor or without either value."""
+    if seconds is not None:
+        if seconds < VIOLATION_SHOWN_SECONDS:
+            return ""
+        note = f"({label} {_age(seconds)})"
+    elif percent is not None and percent >= VIOLATION_SHOWN_PERCENT:
+        note = f"({label} {percent:.0f}%)"
+    else:
+        return ""
+    return f" {note}" if is_plain_mode() else f" [bold red]{note}[/bold red]"
+
+
+def _temp(values: MetricValues, window: Optional[WindowStats], peak: bool = False) -> str:
+    """Temperature with thermal throttling; ``peak`` adds the window's hottest reading."""
+    cell = _num(values.gpu_temperature_celsius, "°C")
+    high = window.gpu_temperature_max_celsius if window else None
+    current = values.gpu_temperature_celsius
+    if peak and high is not None and (current is None or round(high) > round(current)):
+        cell += (
+            f" [dim](peak {high:.0f}°C)[/dim]" if not is_plain_mode() else f" (peak {high:.0f}°C)"
+        )
+    return cell + _throttle_note(
+        window.gpu_thermal_violation_seconds if window else None,
+        values.gpu_thermal_violation_percent,
+        "thermal",
+    )
+
+
+def _power(values: MetricValues, window: Optional[WindowStats]) -> str:
+    return _num(values.gpu_power_watts, " W") + _throttle_note(
+        window.gpu_power_violation_seconds if window else None,
+        values.gpu_power_violation_percent,
+        "power brake",
+    )
+
+
+def _throttled_seconds(window: Optional[WindowStats]) -> float:
+    if window is None:
+        return 0.0
+    return (window.gpu_thermal_violation_seconds or 0) + (window.gpu_power_violation_seconds or 0)
+
+
+def _sm_clock(values: MetricValues) -> str:
+    mean, minimum = values.gpu_sm_clock_mhz, values.gpu_sm_clock_min_mhz
+    if mean is None:
+        return MISSING if minimum is None else _with_min(MISSING, minimum, False)
+    return _with_min(_num(mean, " MHz"), minimum, _clock_spread_material(mean, minimum))
+
+
+def _gpu_util(values: MetricValues) -> str:
+    mean, minimum = values.gpu_util_percent, values.gpu_util_min_percent
+    return _with_min(_bar(mean), minimum, _util_spread_material(mean, minimum))
 
 
 def _clocks(sm: Optional[float], memory: Optional[float]) -> str:
@@ -470,7 +732,10 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
     # Narrow terminals leave these to the --node view.
     room = _wide() or is_plain_mode()
     has_nvlink = room and any(c.values.gpu_nvlink_bytes_per_second is not None for c in latest)
-    has_sm_clock = room and any(c.values.gpu_sm_clock_mhz is not None for c in latest)
+    has_sm_clock = room and any(
+        c.values.gpu_sm_clock_mhz is not None or c.values.gpu_sm_clock_min_mhz is not None
+        for c in latest
+    )
     has_tcp = room and any(c.values.tcp_retransmits_per_second is not None for c in latest)
     if has_nvlink:
         table.add_column("NVLINK", justify="right", no_wrap=True)
@@ -485,16 +750,16 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
         gpu_mem = _pct(v.gpu_memory_used_bytes, v.gpu_memory_total_bytes)
         row = [
             escape(node.name),
-            _node_state(node),
-            _bar(v.gpu_util_percent) + cur.note("gpu_util_percent"),
+            _node_state(node, stacked=True),
+            _gpu_util(v) + cur.note("gpu_util_percent", "gpu_util_min_percent"),
             (
                 _used_of_total(v.gpu_memory_used_bytes, v.gpu_memory_total_bytes, bar=False)
                 if room or gpu_mem is None
                 else _bar(gpu_mem)
             )
             + cur.note("gpu_memory_used_bytes", "gpu_memory_total_bytes"),
-            _num(v.gpu_temperature_celsius, "°C") + cur.note("gpu_temperature_celsius"),
-            _num(v.gpu_power_watts, " W") + cur.note("gpu_power_watts"),
+            _temp(v, node.window) + cur.note("gpu_temperature_celsius"),
+            _power(v, node.window) + cur.note("gpu_power_watts"),
             _bar(v.cpu_util_percent) + cur.note("cpu_util_percent"),
             _bar(_pct(v.memory_used_bytes, v.memory_total_bytes))
             + cur.note("memory_used_bytes", "memory_total_bytes"),
@@ -512,7 +777,7 @@ def _nodes_table(metrics: ClusterNodeMetrics, trends: bool) -> Table:
                 _rate(v.gpu_nvlink_bytes_per_second) + cur.note("gpu_nvlink_bytes_per_second")
             )
         if has_sm_clock:
-            row.append(_num(v.gpu_sm_clock_mhz, " MHz") + cur.note("gpu_sm_clock_mhz"))
+            row.append(_sm_clock(v) + cur.note("gpu_sm_clock_mhz", "gpu_sm_clock_min_mhz"))
         if has_tcp:
             row.append(
                 _per_second(v.tcp_retransmits_per_second) + cur.note("tcp_retransmits_per_second")
@@ -537,6 +802,12 @@ def _node_summary(node: NodeMetrics, step: int, trends: bool) -> Table:
         rows.append(("XIDS", _xid_count(node), None, False))
     rows += [
         ("CPU", _bar(cur.cpu_util_percent), "cpu_util_percent", True),
+    ]
+    if cur.gpu_util_min_percent is not None:
+        rows.append(
+            ("GPU UTIL", _gpu_util(cur), ("gpu_util_percent", "gpu_util_min_percent"), True)
+        )
+    rows += [
         (
             "MEMORY",
             _used_of_total(cur.memory_used_bytes, cur.memory_total_bytes),
@@ -550,8 +821,12 @@ def _node_summary(node: NodeMetrics, step: int, trends: bool) -> Table:
             False,
         ),
     ]
-    if cur.gpu_power_watts is not None:
-        rows.append(("GPU POWER", _num(cur.gpu_power_watts, " W"), "gpu_power_watts", False))
+    if cur.gpu_power_watts is not None or _power(cur, node.window) != MISSING:
+        rows.append(("GPU POWER", _power(cur, node.window), "gpu_power_watts", False))
+    if cur.gpu_temperature_celsius is not None or node.window is not None:
+        rows.append(
+            ("GPU TEMP", _temp(cur, node.window, peak=True), "gpu_temperature_celsius", False)
+        )
     if cur.gpu_nvlink_bytes_per_second is not None:
         rows.append(
             (
@@ -561,8 +836,10 @@ def _node_summary(node: NodeMetrics, step: int, trends: bool) -> Table:
                 False,
             )
         )
-    if cur.gpu_sm_clock_mhz is not None:
-        rows.append(("SM CLOCK", _num(cur.gpu_sm_clock_mhz, " MHz"), "gpu_sm_clock_mhz", False))
+    if cur.gpu_sm_clock_mhz is not None or cur.gpu_sm_clock_min_mhz is not None:
+        rows.append(
+            ("SM CLOCK", _sm_clock(cur), ("gpu_sm_clock_mhz", "gpu_sm_clock_min_mhz"), False)
+        )
     rows += [
         ("NET IN", _rate(cur.network_rx_bytes_per_second), "network_rx_bytes_per_second", False),
         ("NET OUT", _rate(cur.network_tx_bytes_per_second), "network_tx_bytes_per_second", False),
@@ -628,8 +905,8 @@ def _gpus_table(node: NodeMetrics, step: int, trends: bool) -> Table:
             _bar(cur.gpu_util_percent) + note("gpu_util_percent"),
             _used_of_total(cur.gpu_memory_used_bytes, cur.gpu_memory_total_bytes)
             + note("gpu_memory_used_bytes", "gpu_memory_total_bytes"),
-            _num(cur.gpu_temperature_celsius, "°C") + note("gpu_temperature_celsius"),
-            _num(cur.gpu_power_watts, " W") + note("gpu_power_watts"),
+            _temp(cur, gpu.window) + note("gpu_temperature_celsius"),
+            _power(cur, gpu.window) + note("gpu_power_watts"),
         ]
         if has_nvlink:
             row.append(_rate(cur.gpu_nvlink_bytes_per_second) + note("gpu_nvlink_bytes_per_second"))
@@ -703,10 +980,17 @@ def _duration(seconds: int) -> str:
 
 
 def _header(
-    metrics: ClusterNodeMetrics, node: Optional[NodeMetrics], node_name: Optional[str]
+    metrics: ClusterNodeMetrics,
+    node: Optional[NodeMetrics],
+    node_name: Optional[str],
+    total: Optional[int] = None,
+    order: Optional[str] = None,
+    job: Optional[int] = None,
 ) -> str:
     name = escape(metrics.cluster_display_name)
     parts = [f"[bold]{name}[/bold]"]
+    if job is not None:
+        parts.append(f"Slurm job {job}")
     if node is not None:
         gpus = f"{node.gpu_count}× {node.gpu_type}" if node.gpu_count and node.gpu_type else ""
         parts.append(f"[bold]{escape(node.name)}[/bold]" + (f" {escape(gpus)}" if gpus else ""))
@@ -715,8 +999,11 @@ def _header(
     elif metrics.nodes:
         count = len(metrics.nodes)
         gpus = sum(n.gpu_count or 0 for n in metrics.nodes)
-        summary = f"{count} node{'s' if count != 1 else ''}"
+        of = f" of {total}" if total is not None and total != count else ""
+        summary = f"{count}{of} node{'s' if (total or count) != 1 else ''}"
         parts.append(f"{summary}, {gpus} GPUs" if gpus else summary)
+    if order is not None:
+        parts.append(f"{SORT_LABELS[order]} first")
     window = WINDOW_LABELS.get(metrics.window, escape(metrics.window))
     parts.append(f"{window}, {_duration(metrics.step_seconds)} steps")
     return " · ".join(parts)
@@ -729,11 +1016,31 @@ def _inspection_legend() -> Text:
 
 
 def render_metrics(
-    metrics: ClusterNodeMetrics, node_name: Optional[str], trends: bool = True
+    metrics: ClusterNodeMetrics,
+    node_name: Optional[str],
+    trends: bool = True,
+    total: Optional[int] = None,
+    order: Optional[str] = None,
+    missing: Sequence[str] = (),
+    job: Optional[int] = None,
 ) -> List[RenderableType]:
-    """Everything one refresh prints, as a list so plain mode can print it piecewise."""
+    """Everything one refresh prints, as a list so plain mode can print it piecewise.
+
+    ``total`` is the node count before ``--nodes``/``--top`` cut it down,
+    ``order`` the ``--sort`` key and ``missing`` the ``--nodes`` names the
+    response did not hold.
+    """
     node = next((n for n in metrics.nodes if n.name == node_name), None) if node_name else None
-    out: List[RenderableType] = [Text.from_markup(_header(metrics, node, node_name))]
+    out: List[RenderableType] = [
+        Text.from_markup(_header(metrics, node, node_name, total, order, job))
+    ]
+    if missing and metrics.available:
+        shown = ", ".join(missing[:MISSING_NAMES_SHOWN])
+        if len(missing) > MISSING_NAMES_SHOWN:
+            shown += f", +{len(missing) - MISSING_NAMES_SHOWN} more"
+        out.append(
+            Text.from_markup(f"[yellow]Not GPU nodes of this cluster: {escape(shown)}[/yellow]")
+        )
     if not metrics.available:
         reason = escape(
             metrics.unavailable_reason
@@ -748,19 +1055,31 @@ def render_metrics(
         out.append(_nodes_table(metrics, trends))
         if any(n.state == "cordoned" for n in metrics.nodes):
             out.append(_inspection_legend())
-        if any(n.xid_errors for n in metrics.nodes):
-            out += [Text(), _xid_table(metrics.nodes, show_node=True)]
+        if any(_hardware_xids(n) for n in metrics.nodes):
+            out += [Text(), _xid_table(metrics.nodes, show_node=True, application=False)]
+        note = _application_xid_note(metrics.nodes)
+        if note:
+            out.append(Text.from_markup(note))
+        out += _ib_events(metrics.nodes, show_node=True, limit=IB_EVENTS_SHOWN)
         return out
     if node is None:
-        missing = escape(node_name)
-        out.append(Text.from_markup(f"[yellow]Node '{missing}' is not reporting metrics.[/yellow]"))
+        name = escape(node_name)
+        out.append(Text.from_markup(f"[yellow]Node '{name}' is not reporting metrics.[/yellow]"))
         return out
     out.append(_node_summary(node, metrics.step_seconds, trends))
     if node.state == "cordoned":
         out.append(_inspection_legend())
-    if node.gpus:
+    if _silent(node):
+        out.append(Text.from_markup(_silent_line(node)))
+    elif node.gpus:
         out.append(Text())
         out.append(_gpus_table(node, metrics.step_seconds, trends))
+    elif node.reporting == "host_only":
+        out.append(
+            Text.from_markup(
+                "[dim]The GPU exporter is silent, so there is no per-GPU breakdown.[/dim]"
+            )
+        )
     else:
         out.append(
             Text.from_markup(
@@ -772,6 +1091,9 @@ def render_metrics(
         out.append(_ib_ports_table(node))
     if node.xid_errors:
         out += [Text(), _xid_table([node], show_node=False)]
+    out += _ib_events([node], show_node=False, limit=len(node.ib_events or []))
+    if _ib_events_failed(node):
+        out.append(Text.from_markup("[dim]IB events could not be read this time.[/dim]"))
     return out
 
 
@@ -794,10 +1116,45 @@ def _error_code(error: APIError) -> str:
     return "server_error"
 
 
+def _filter_error(
+    error: APIError, cluster: str, job: Optional[int], nodes: Optional[str]
+) -> Optional[Tuple[str, str]]:
+    """``(code, message)`` for a ``--job``/``--nodes`` rejection, or None for any other error."""
+    if job is None and nodes is None:
+        return None
+    text = str(error)
+    flag = f"--job {job}" if job is not None else f"--nodes '{nodes}'"
+    if isinstance(error, ValidationError) or text.startswith("HTTP 422"):
+        detail = text.removeprefix("HTTP 422: ")
+        return "invalid_argument", f"The server rejected {flag}: {detail}"
+    if job is not None and "Slurm" in text:
+        if isinstance(error, NotFoundError):
+            return "not_found", (
+                f"Slurm job {job} was not found on cluster '{cluster}' "
+                "(live queue and the last 7 days of accounting)."
+            )
+        if isinstance(error, ServerError):
+            return "server_error", f"Could not look up Slurm job {job}: {text}"
+    if nodes is not None and isinstance(error, NotFoundError):
+        return "not_found", (
+            f"None of --nodes '{nodes}' is a GPU node of cluster '{cluster}', or the cluster "
+            "was not found or is not your team's."
+        )
+    return None
+
+
 def _error_message(
-    error: APIError, cluster: str, node: Optional[str], has_team: bool = True
+    error: APIError,
+    cluster: str,
+    node: Optional[str],
+    has_team: bool = True,
+    job: Optional[int] = None,
+    nodes: Optional[str] = None,
 ) -> Tuple[str, str]:
     """``(code, message)`` for a failed metrics request; the message is plain text."""
+    scoped = _filter_error(error, cluster, job, nodes)
+    if scoped is not None:
+        return scoped
     code = _error_code(error)
     if code == "unauthorized":
         return code, f"{error} Cluster metrics need the factory read scope."
@@ -887,6 +1244,143 @@ def _strip_series(raw: Dict[str, Any]) -> Dict[str, Any]:
     return {**raw, "nodes": [drop(node) for node in raw["nodes"]]}
 
 
+def _split_hostlist(spec: str) -> List[str]:
+    """Split on the commas outside ``[...]``: ``a-[1,2],b`` is two patterns."""
+    parts, depth, current = [], 0, ""
+    for char in spec:
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+        if char == "," and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += char
+    parts.append(current)
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _expand_host(pattern: str) -> List[str]:
+    match = re.search(r"\[([^\[\]]*)\]", pattern)
+    if match is None:
+        if "[" in pattern or "]" in pattern:
+            raise ValueError(f"unbalanced brackets in '{pattern}'")
+        return [pattern]
+    head, tail = pattern[: match.start()], pattern[match.end() :]
+    names: List[str] = []
+    for item in match.group(1).split(","):
+        low, dash, high = item.strip().partition("-")
+        if not low.isdigit() or (dash and not high.isdigit()):
+            raise ValueError(f"'{item}' in '{pattern}' is not a number or a range")
+        if not dash:
+            values = [low]
+        else:
+            if int(high) < int(low) or int(high) - int(low) >= HOSTLIST_MAX:
+                raise ValueError(f"range '{item}' in '{pattern}' is reversed or too large")
+            values = [str(i).zfill(len(low)) for i in range(int(low), int(high) + 1)]
+        for value in values:
+            names += _expand_host(head + value + tail)
+            if len(names) > HOSTLIST_MAX:
+                raise ValueError(f"more than {HOSTLIST_MAX} nodes")
+    return names
+
+
+def expand_hostlist(spec: str) -> List[str]:
+    """Node names from a comma list or a Slurm hostlist (``gpu-[001-004,010]``), in order."""
+    names: List[str] = []
+    for pattern in _split_hostlist(spec):
+        names += [name for name in _expand_host(pattern) if name not in names]
+    if not names:
+        raise ValueError("no node names given")
+    return names
+
+
+def _application_xid(xid: XidError) -> bool:
+    if xid.category is not None:
+        return xid.category == "application"
+    return xid.code in APPLICATION_XIDS
+
+
+def _hardware_xids(node: NodeMetrics) -> List[XidError]:
+    return [x for x in node.xid_errors if not _application_xid(x)]
+
+
+def _error_score(node: NodeMetrics, step: int) -> Tuple[float, ...]:
+    """Active hardware XIDs, IB ports not up, IB errors in the window, seconds of
+    thermal or power-brake throttling, then all hardware XIDs."""
+    hardware = _hardware_xids(node)
+    ports_down = sum(
+        1
+        for p in node.ib_ports
+        if p.state is not None and p.state not in ("active", "active_defer")
+    )
+    values = _Latest(node, step).values
+    window = node.window
+    if window is not None and (
+        window.gpu_thermal_violation_seconds is not None
+        or window.gpu_power_violation_seconds is not None
+    ):
+        throttled = _throttled_seconds(window)
+    else:
+        throttled = (values.gpu_thermal_violation_percent or 0) + (
+            values.gpu_power_violation_percent or 0
+        )
+    return (
+        sum(1 for x in hardware if x.active),
+        ports_down,
+        _port_errors(node.ib_ports) or 0,
+        throttled,
+        len(hardware),
+    )
+
+
+def _sort_key(sort: str, node: NodeMetrics, step: int) -> Tuple[Any, ...]:
+    """Worst first; a node without the value sorts after every node with it."""
+    values = _Latest(node, step).values
+    if sort == "temp":
+        temp = values.gpu_temperature_celsius
+        return (temp is None, -(temp or 0), node.name)
+    if sort == "min-clock":
+        clock = values.gpu_sm_clock_min_mhz
+        if clock is None:
+            clock = values.gpu_sm_clock_mhz
+        return (clock is None, clock or 0, node.name)
+    return (tuple(-n for n in _error_score(node, step)), node.name)
+
+
+def _scope(
+    metrics: ClusterNodeMetrics,
+    names: Optional[Sequence[str]],
+    sort: Optional[str],
+    top: Optional[int],
+) -> Tuple[ClusterNodeMetrics, List[str]]:
+    """``metrics`` cut down to ``names``, sorted worst first and cut to ``top``.
+
+    The raw response follows the same selection and order, so ``--json`` keeps
+    every key the server sent for the nodes it keeps. Also returns the asked-for
+    names the response does not hold.
+    """
+    raw_nodes = metrics.raw_response.get("nodes", [])
+    indices = list(range(len(metrics.nodes)))
+    missing: List[str] = []
+    if names is not None:
+        wanted = set(names)
+        indices = [i for i in indices if metrics.nodes[i].name in wanted]
+        present = {metrics.nodes[i].name for i in indices}
+        missing = [name for name in names if name not in present]
+    if sort is not None:
+        indices.sort(key=lambda i: _sort_key(sort, metrics.nodes[i], metrics.step_seconds))
+    if top is not None:
+        indices = indices[:top]
+    scoped = metrics.model_copy(update={"nodes": [metrics.nodes[i] for i in indices]})
+    raw = dict(metrics.raw_response)
+    if len(raw_nodes) == len(metrics.nodes):
+        raw["nodes"] = [raw_nodes[i] for i in indices]
+    scoped._raw_response = raw
+    return scoped, missing
+
+
 def _raise_keyboard_interrupt(signum: int, frame: Any) -> NoReturn:
     raise KeyboardInterrupt
 
@@ -899,17 +1393,35 @@ def _watch_footer(interval: int, error: Optional[str]) -> str:
     return footer
 
 
-def _refresh(fetch: Any, previous: ClusterNodeMetrics, cluster: str, node: Optional[str]):
+def _refresh(fetch: Any, previous: ClusterNodeMetrics, describe: Any):
     """Keep the last good frame on a failed refresh instead of exiting."""
     try:
         return fetch(), None
     except APIError as e:
-        return previous, _error_message(e, cluster, node)[1]
+        return previous, describe(e)[1]
+
+
+def _cluster_selector(argument: Optional[str], option: Optional[str], json_mode: bool) -> str:
+    """The cluster from the positional argument or ``--cluster``, which mean the same."""
+    if argument is not None and option is not None and argument != option:
+        _fail(
+            json_mode,
+            "invalid_argument",
+            f"Two clusters given: '{argument}' and --cluster '{option}'. Pass one.",
+        )
+    selector = argument if argument is not None else option
+    if selector is not None:
+        return selector
+    _fail(json_mode, "invalid_argument", "Missing cluster: pass it as an argument or --cluster.")
 
 
 def cluster_metrics(
-    cluster: str = typer.Argument(
-        ..., help="Cluster id, or display name / 1-based index from `prime factory status`"
+    cluster: Optional[str] = typer.Argument(
+        None,
+        help="Cluster id, or display name / 1-based index from `prime factory status`",
+    ),
+    cluster_option: Optional[str] = typer.Option(
+        None, "--cluster", help="Same as the CLUSTER argument, for symmetry with `nodes`"
     ),
     window: str = typer.Option(
         "1h",
@@ -919,6 +1431,26 @@ def cluster_metrics(
     ),
     node: Optional[str] = typer.Option(
         None, "--node", help="Show the per-GPU breakdown for one node"
+    ),
+    nodes: Optional[str] = typer.Option(
+        None,
+        "--nodes",
+        help="Only these nodes: a comma list or a Slurm hostlist, e.g. gpu-[025,031-033]",
+    ),
+    job: Optional[int] = typer.Option(
+        None,
+        "--job",
+        min=1,
+        help="Only the nodes this Slurm job holds (or held, up to 7 days ago)",
+    ),
+    sort: Optional[str] = typer.Option(
+        None,
+        "--sort",
+        help="Worst nodes first: temp (hottest), min-clock (slowest GPU's SM clock), "
+        "errors (active hardware XIDs, then IB ports down, IB errors, throttled time)",
+    ),
+    top: Optional[int] = typer.Option(
+        None, "--top", min=1, help="Keep only the first N nodes after --sort"
     ),
     json_output: bool = typer.Option(
         False, "--json", help="Print the API response as JSON (same as --output json)"
@@ -955,6 +1487,29 @@ def cluster_metrics(
         )
     if watch and json_mode:
         _fail(json_mode, "invalid_argument", "--watch cannot be combined with JSON output.")
+    selector = _cluster_selector(cluster, cluster_option, json_mode)
+    if sort is not None and sort not in SORT_KEYS:
+        _fail(
+            json_mode,
+            "invalid_argument",
+            f"Invalid --sort '{sort}'. Choose one of: {', '.join(SORT_KEYS)}.",
+        )
+    if top is not None and sort is None:
+        _fail(json_mode, "invalid_argument", f"--top needs --sort {'|'.join(SORT_KEYS)}.")
+    if node is not None and sort is not None:
+        _fail(
+            json_mode,
+            "invalid_argument",
+            "--node shows a single node; it cannot be combined with --sort or --top.",
+        )
+    if sum(option is not None for option in (node, nodes, job)) > 1:
+        _fail(json_mode, "invalid_argument", "Pass only one of --node, --nodes and --job.")
+    node_names: Optional[List[str]] = None
+    if nodes is not None:
+        try:
+            node_names = expand_hostlist(nodes)
+        except ValueError as e:
+            _fail(json_mode, "invalid_argument", f"Invalid --nodes '{nodes}': {e}.")
 
     has_team = bool(team or Config().team_id)
     client = FactoryMetricsClient(APIClient())
@@ -965,11 +1520,21 @@ def cluster_metrics(
     # so spend it only on a selector that cannot already be one. The 404 below
     # is the safety net if the guess is wrong, and it is cheap: the server
     # rejects an unknown id before it queries anything.
-    guessed = bool(CLUSTER_ID.fullmatch(cluster))
-    cluster_id = cluster if guessed else _resolve_cluster_id(cluster, team, json_mode)
+    guessed = bool(CLUSTER_ID.fullmatch(selector))
+    cluster_id = selector if guessed else _resolve_cluster_id(selector, team, json_mode)
 
     def fetch() -> ClusterNodeMetrics:
-        return client.get_node_metrics(cluster_id, window, node, current_only)
+        return client.get_node_metrics(
+            cluster_id,
+            window,
+            node,
+            current_only,
+            nodes=nodes.strip() if nodes is not None else None,
+            slurm_job_id=job,
+        )
+
+    def describe(error: APIError) -> Tuple[str, str]:
+        return _error_message(error, selector, node, has_team, job=job, nodes=nodes)
 
     try:
         metrics = fetch()
@@ -978,24 +1543,51 @@ def cluster_metrics(
         # through the lookup would pay for `/factory/status` twice and surface
         # a resolve error in place of this 404 — which is the real answer when
         # the cluster is resolved and it is the `--node` that does not exist.
-        resolved = _resolve_cluster_id(cluster, team, json_mode) if guessed else cluster_id
+        resolved = _resolve_cluster_id(selector, team, json_mode) if guessed else cluster_id
         if resolved == cluster_id:
-            _fail(json_mode, *_error_message(e, cluster, node, has_team))
+            _fail(json_mode, *describe(e))
         cluster_id = resolved
         try:
             metrics = fetch()
         except APIError as retry:
-            _fail(json_mode, *_error_message(retry, cluster, node, has_team))
+            _fail(json_mode, *describe(retry))
     except APIError as e:
-        _fail(json_mode, *_error_message(e, cluster, node, has_team))
+        _fail(json_mode, *describe(e))
+
+    # Servers that know `slurm_job_id=` always send `missing_nodes`; an older one
+    # ignores the parameter and would return the whole cluster as the job's.
+    if job is not None and "missing_nodes" not in metrics.raw_response:
+        _fail(
+            json_mode,
+            "server_error",
+            "This server does not support --job yet. Use --nodes with the job's nodelist "
+            "from `prime factory workloads` instead.",
+        )
+
+    # --nodes is filtered by the server when it can; an older server returns
+    # every node and the same names are picked out here.
+    scoping = node_names is not None or sort is not None
+
+    def render(full: ClusterNodeMetrics) -> List[RenderableType]:
+        if node is not None:
+            return render_metrics(full, node, trends)
+        scoped, missing = _scope(full, node_names, sort, top) if scoping else (full, [])
+        missing += [name for name in full.missing_nodes if name not in missing]
+        return render_metrics(
+            scoped, None, trends, total=len(full.nodes), order=sort, missing=missing, job=job
+        )
 
     if json_mode:
-        raw = metrics.raw_response
+        raw = (
+            _scope(metrics, node_names, sort, top)[0].raw_response
+            if scoping
+            else metrics.raw_response
+        )
         output_data_as_json(_strip_series(raw) if current_only else raw, console)
         return
 
     if not watch:
-        for item in render_metrics(metrics, node, trends):
+        for item in render(metrics):
             console.print(item)
         return
 
@@ -1006,22 +1598,22 @@ def cluster_metrics(
         # --watch would otherwise write no bytes at all.
         if is_plain_mode() or not console.is_terminal:
             while True:
-                for item in render_metrics(metrics, node, trends):
+                for item in render(metrics):
                     console.print(item)
                 console.print(_watch_footer(interval, error))
                 time.sleep(interval)
-                metrics, error = _refresh(fetch, metrics, cluster, node)
+                metrics, error = _refresh(fetch, metrics, describe)
         else:
             with Live(console=console, auto_refresh=False) as live:
                 while True:
                     frame = [
-                        *render_metrics(metrics, node, trends),
+                        *render(metrics),
                         Text(),
                         Text.from_markup(_watch_footer(interval, error)),
                     ]
                     live.update(Group(*frame), refresh=True)
                     time.sleep(interval)
-                    metrics, error = _refresh(fetch, metrics, cluster, node)
+                    metrics, error = _refresh(fetch, metrics, describe)
     except KeyboardInterrupt:
         return
     finally:

@@ -12,6 +12,7 @@ authors = [
 dependencies = [
     "prime-sandboxes>=0.5.25",
     "prime-evals>=0.2.4",
+    "prime-hub>=0.1.0",
     "prime-traces>=0.0.10",
     "prime-tunnel>=0.1.11",
     "httpx>=0.25.0",
@@ -61,6 +62,7 @@ dev = [
 [tool.uv.sources]
 prime-sandboxes = { workspace = true }
 prime-evals = { workspace = true }
+prime-hub = { workspace = true }
 prime-traces = { workspace = true }
 prime-tunnel = { workspace = true }
 

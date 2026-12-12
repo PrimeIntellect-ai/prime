@@ -1645,6 +1645,26 @@ def create(
             "/read-file operation is active for this many minutes. Disabled by default."
         ),
     ),
+    restart_policy: Optional[str] = typer.Option(
+        None,
+        "--restart-policy",
+        help=(
+            "'always' re-creates the sandbox under the same ID from its newest "
+            "automatic checkpoint after preemption, platform failure, guest crash, "
+            "OOM or an unresponsive guest, and reruns the start command. "
+            "Requires --checkpoint-interval-minutes."
+        ),
+    ),
+    checkpoint_interval_minutes: Optional[int] = typer.Option(
+        None,
+        "--checkpoint-interval-minutes",
+        help="Minutes between automatic filesystem checkpoints (5-1440).",
+    ),
+    checkpoint_retention: Optional[int] = typer.Option(
+        None,
+        "--checkpoint-retention",
+        help="Automatic checkpoints to keep, newest first (1-10, default 2).",
+    ),
     team_id: Optional[str] = typer.Option(
         None, help="Team ID (uses config team_id if not specified)"
     ),
@@ -1801,6 +1821,20 @@ def create(
                     "[yellow]Warning:[/yellow] installed prime-sandboxes SDK "
                     "does not support --idle-timeout-minutes; ignoring."
                 )
+        restart_kwargs = {
+            "restart_policy": restart_policy,
+            "checkpoint_interval_minutes": checkpoint_interval_minutes,
+            "checkpoint_retention": checkpoint_retention,
+        }
+        restart_kwargs = {k: v for k, v in restart_kwargs.items() if v is not None}
+        if restart_kwargs:
+            if "restart_policy" not in CreateSandboxRequest.model_fields:
+                console.print(
+                    "[red]Error:[/red] installed prime-sandboxes SDK does not support "
+                    "--restart-policy."
+                )
+                raise typer.Exit(1)
+            request_kwargs.update(restart_kwargs)
 
         # Reject conflicting flags locally before any API request.
         if network_allow is not None and network_deny is not None:
@@ -1885,6 +1919,11 @@ def create(
         # accepted it; otherwise we'd display a value the backend never sees.
         if idle_timeout_minutes is not None and "idle_timeout_minutes" in request_kwargs:
             console.print(f"Idle Timeout: {idle_timeout_minutes} minutes")
+        if restart_policy:
+            console.print(
+                f"Restart Policy: {restart_policy} "
+                f"(checkpoint every {checkpoint_interval_minutes} min)"
+            )
         # SandboxClient.create auto-populates the request's team from
         # config (env > file) when the flag is absent; mirror it here.
         resolved_team_id = team_id or base_client.config.team_id

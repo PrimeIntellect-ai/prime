@@ -1373,6 +1373,57 @@ def test_sandbox_create_vm_supports_idle_timeout_with_unlimited_lifetime(
     assert captured["request"].idle_timeout_minutes == 10
 
 
+def test_sandbox_create_forwards_restart_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_cli(monkeypatch)
+    captured: dict[str, Any] = {}
+
+    def mock_create(self: Any, request: Any) -> Any:
+        captured["request"] = request
+        return SimpleNamespace(id="sbx-vm-restart")
+
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.create", mock_create)
+
+    result = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "create",
+            "python:3.12",
+            "--restart-policy",
+            "always",
+            "--checkpoint-interval-minutes",
+            "15",
+            "--checkpoint-retention",
+            "3",
+            "--yes",
+        ],
+    )
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 0, result.output
+    assert "Restart Policy: always (checkpoint every 15 min)" in output
+    assert captured["request"].restart_policy == "always"
+    assert captured["request"].checkpoint_interval_minutes == 15
+    assert captured["request"].checkpoint_retention == 3
+
+
+def test_sandbox_create_rejects_restart_policy_without_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_cli(monkeypatch)
+    monkeypatch.setattr(
+        "prime_cli.commands.sandbox.SandboxClient.create",
+        lambda self, request: pytest.fail("create must not be called"),
+    )
+
+    result = runner.invoke(
+        app, ["sandbox", "create", "python:3.12", "--restart-policy", "always", "--yes"]
+    )
+
+    assert result.exit_code == 1
+    assert "checkpoint_interval_minutes" in strip_ansi(result.output)
+
+
 def test_sandbox_delete_by_label_scopes_to_caller(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

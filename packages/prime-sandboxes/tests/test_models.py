@@ -193,6 +193,32 @@ def test_idle_timeout_is_supported():
     assert request.idle_timeout_minutes == 10
 
 
+def test_restart_policy_fields():
+    """restart_policy='always' needs an interval; the checkpoint fields need 'always'."""
+    request = CreateSandboxRequest(
+        name="restartable",
+        docker_image="python:3.11-slim",
+        restart_policy="always",
+        checkpoint_interval_minutes=15,
+        checkpoint_retention=3,
+    )
+    payload = request.model_dump(exclude_none=True)
+    assert payload["restart_policy"] == "always"
+    assert payload["checkpoint_interval_minutes"] == 15
+    assert payload["checkpoint_retention"] == 3
+    assert "restart_policy" not in CreateSandboxRequest(
+        name="plain", docker_image="python:3.11-slim"
+    ).model_dump(exclude_none=True)
+    for bad in (
+        {"restart_policy": "always"},
+        {"checkpoint_interval_minutes": 15},
+        {"restart_policy": "never", "checkpoint_retention": 2},
+        {"restart_policy": "always", "checkpoint_interval_minutes": 1},
+    ):
+        with pytest.raises(ValidationError):
+            CreateSandboxRequest(name="bad", docker_image="python:3.11-slim", **bad)
+
+
 def test_sandbox_status_enum():
     """Test SandboxStatus enum values"""
     assert SandboxStatus.PENDING == "PENDING"

@@ -2,6 +2,12 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _no_telemetry(monkeypatch):
+    """Keep tests from ever sending telemetry; telemetry tests re-enable it."""
+    monkeypatch.setenv("PRIME_DISABLE_TELEMETRY", "1")
+
+
+@pytest.fixture(autouse=True)
 def _auto_detect_terminal(monkeypatch):
     # Rich treats FORCE_COLOR (any value) as a terminal; with TERM=dumb it then
     # fixes the width at 80 and ignores the COLUMNS the tests pass.

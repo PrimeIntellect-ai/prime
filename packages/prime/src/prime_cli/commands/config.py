@@ -124,6 +124,12 @@ def view() -> None:
         opt_out_label = f"{os.environ['PRIME_TRACES_OPT_OUT']} (from env var)"
     table.add_row("Traces Opt Out", opt_out_label)
 
+    # Show telemetry setting (env vars can override the stored value)
+    telemetry_label = str(settings.get("telemetry_enabled", True))
+    if _env_set("DO_NOT_TRACK", "PRIME_DISABLE_TELEMETRY", "PRIME_TELEMETRY_ENABLED"):
+        telemetry_label += " (overridden by env var)"
+    table.add_row("Telemetry", telemetry_label)
+
     console.print(table)
 
 
@@ -447,6 +453,25 @@ def set_traces_opt_out(
 
 
 @app.command(no_args_is_help=True)
+def set_telemetry(
+    enabled: str = typer.Argument(
+        ...,
+        help="Enable anonymous usage telemetry: true or false",
+    ),
+) -> None:
+    """Enable or disable anonymous CLI usage telemetry"""
+    require_persistent_context()
+    value = enabled.lower()
+    if value not in ("true", "false"):
+        console.print("[red]Error: Value must be 'true' or 'false'[/red]")
+        raise typer.Exit(1)
+
+    config = Config()
+    config.set_telemetry_enabled(value == "true")
+    console.print(f"[green]Telemetry set to: {value}[/green]")
+
+
+@app.command(no_args_is_help=True)
 def set_ssh_key_path(
     path: str = typer.Argument(
         ...,
@@ -477,6 +502,7 @@ def reset(
         config.set_traces_url("")
         config.set_ssh_key_path(Config.DEFAULT_SSH_KEY_PATH)
         config.set_traces_opt_out(False)
+        config.set_telemetry_enabled(True)
         config.set_current_environment("production")
         try:
             kube_token_cache.clear_all()

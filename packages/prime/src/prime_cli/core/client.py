@@ -6,6 +6,16 @@ import httpx
 from .config import Config
 
 
+def _record_api_failure(status_code: Optional[int] = None, category: Optional[str] = None) -> None:
+    """Note the failure on the active telemetry invocation; never raises."""
+    try:
+        from ..utils import telemetry
+
+        telemetry.record_api_failure(status_code, category)
+    except Exception:
+        pass
+
+
 def default_user_agent() -> str:
     """Build default User-Agent string for prime-cli"""
     from prime_cli import __version__
@@ -256,11 +266,14 @@ class APIClient:
                 raise APIError("API response was not a dictionary")
             return result
         except httpx.HTTPStatusError as e:
+            _record_api_failure(e.response.status_code)
             key_source = getattr(self.config, "api_key_source", "none")
             raise _build_cli_http_error(e, api_key_source=key_source, base_url=self.base_url) from e
         except httpx.TimeoutException as e:
+            _record_api_failure(category="timeout")
             raise APITimeoutError(f"Request timed out: {e}") from e
         except httpx.RequestError as e:
+            _record_api_failure(category="connection")
             req = getattr(e, "request", None)
             method = getattr(req, "method", "?")
             u = getattr(req, "url", "?")
@@ -386,11 +399,14 @@ class AsyncAPIClient:
                 raise APIError("API response was not a dictionary")
             return result
         except httpx.HTTPStatusError as e:
+            _record_api_failure(e.response.status_code)
             key_source = getattr(self.config, "api_key_source", "none")
             raise _build_cli_http_error(e, api_key_source=key_source, base_url=self.base_url) from e
         except httpx.TimeoutException as e:
+            _record_api_failure(category="timeout")
             raise APITimeoutError(f"Request timed out: {e}") from e
         except httpx.RequestError as e:
+            _record_api_failure(category="connection")
             req = getattr(e, "request", None)
             method = getattr(req, "method", "?")
             u = getattr(req, "url", "?")

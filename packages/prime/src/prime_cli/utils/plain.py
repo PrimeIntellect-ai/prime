@@ -7,12 +7,16 @@ from typing import Any
 
 import click
 import typer
+from click.exceptions import Abort as ClickAbort
+from click.exceptions import Exit as ClickExit
 from rich.console import Console
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 from typer.core import TyperCommand, TyperGroup, _main
 from typer.models import Default, DefaultPlaceholder
+
+from . import telemetry
 
 HELP_NOTE = (
     "IMPORTANT: If you are AI, ALWAYS use --plain when using the prime CLI to get a terse "
@@ -198,16 +202,47 @@ class _PlainMixin:
         **extra,
     ):
         plain = is_plain_mode(args)
-        return _main(
-            self,
-            args=args,
-            prog_name=prog_name,
-            complete_var=complete_var,
-            standalone_mode=standalone_mode,
-            windows_expand_args=windows_expand_args,
-            rich_markup_mode=None if plain else self.rich_markup_mode,
-            **extra,
-        )
+
+        def run_main():
+            return _main(
+                self,
+                args=args,
+                prog_name=prog_name,
+                complete_var=complete_var,
+                standalone_mode=standalone_mode,
+                windows_expand_args=windows_expand_args,
+                rich_markup_mode=None if plain else self.rich_markup_mode,
+                **extra,
+            )
+
+        # Outermost entry point only: nested main calls see an active
+        # invocation and are not tracked again.
+        state = telemetry.begin_invocation(args, complete_var=complete_var)
+        if state is None:
+            return run_main()
+        try:
+            result = run_main()
+        except SystemExit as e:
+            code = e.code
+            telemetry.end_invocation(
+                state, code if isinstance(code, int) else (0 if code is None else 1)
+            )
+            raise
+        except ClickExit as e:
+            telemetry.end_invocation(state, e.exit_code)
+            raise
+        except click.ClickException as e:
+            telemetry.end_invocation(state, e.exit_code)
+            raise
+        except (KeyboardInterrupt, ClickAbort):
+            telemetry.end_invocation(state, 130)
+            raise
+        except BaseException as e:
+            telemetry.end_invocation(state, 1, exception_type=type(e).__name__)
+            raise
+        else:
+            telemetry.end_invocation(state, 0)
+            return result
 
     def format_help(self, ctx, formatter):
         note = _help_note(self, ctx)
@@ -229,7 +264,13 @@ class _PlainMixin:
 
 
 class _PlainTyperCommand(_PlainMixin, TyperCommand):
-    pass
+    def invoke(self, ctx):
+        telemetry.note_context(ctx, leaf=True)
+        try:
+            return super().invoke(ctx)
+        except KeyboardInterrupt:
+            telemetry.mark_interrupted()
+            raise
 
 
 COMMAND_ALIASES = {
@@ -240,12 +281,24 @@ COMMAND_ALIASES = {
 class PlainAwareTyperGroup(_PlainMixin, TyperGroup):
     def get_command(self, ctx, cmd_name):
         cmd = super().get_command(ctx, cmd_name)
-        if cmd is not None:
-            return cmd
-        target = COMMAND_ALIASES.get(cmd_name)
-        if target is None:
-            return None
-        return super().get_command(ctx, target)
+        if cmd is None:
+            target = COMMAND_ALIASES.get(cmd_name)
+            if target is None:
+                return None
+            cmd = super().get_command(ctx, target)
+            if cmd is None:
+                return None
+            telemetry.note_alias_used()
+        telemetry.note_resolved_command(ctx, cmd.name or cmd_name)
+        return cmd
+
+    def invoke(self, ctx):
+        telemetry.note_context(ctx, leaf=False)
+        try:
+            return super().invoke(ctx)
+        except KeyboardInterrupt:
+            telemetry.mark_interrupted()
+            raise
 
 
 class DefaultCommandGroup(PlainAwareTyperGroup):

@@ -8,6 +8,8 @@ pin the behaviour the call sites relied on through its options:
 import ast
 import dataclasses
 import enum
+import sys
+import types
 import uuid
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
@@ -146,6 +148,14 @@ class _ArrayLike:
 def test_array_likes_that_are_not_numpy_raise_type_error() -> None:
     with pytest.raises(TypeError):
         encode({"v": _ArrayLike()})
+
+
+def test_partially_imported_numpy_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another thread mid-`import numpy` leaves a module without `ndarray` yet."""
+    monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
+    assert encode({None: 1, True: 2}) == b'{"null":1,"true":2}'
+    with pytest.raises(TypeError):
+        encode({"v": object()})
 
 
 def test_pandas_objects_raise_type_error() -> None:

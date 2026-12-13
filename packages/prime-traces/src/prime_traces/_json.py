@@ -27,19 +27,21 @@ import msgspec.json
 _NARROW_FLOATS = ("float16", "float32")
 
 
-def _enc_hook(value: Any) -> Any:
+def _numpy_types() -> tuple:
     # Looked up in sys.modules rather than imported: a numpy value cannot exist
     # unless numpy is already loaded, so it stays an optional dependency. The
-    # isinstance check (not duck typing on `dtype`/`tolist`) keeps pandas
-    # objects and tensors raising TypeError, as orjson did.
+    # getattr defaults cover a module another thread is still importing.
     numpy = sys.modules.get("numpy")
-    if numpy is not None and isinstance(value, (numpy.ndarray, numpy.generic)):
-        dtype = value.dtype
-        if dtype.kind == "M":
-            return value.astype("datetime64[us]").tolist()
-        if dtype.name in _NARROW_FLOATS:
-            return value.astype("float32").astype(str).astype("float64").tolist()
-        return value.tolist()
+    if numpy is None:
+        return ()
+    ndarray = getattr(numpy, "ndarray", None)
+    generic = getattr(numpy, "generic", None)
+    if ndarray is None or generic is None:
+        return ()
+    return (ndarray, generic)
+
+
+def _enc_hook(value: Any) -> Any:
     # Only reachable for mapping keys: msgspec encodes all three natively as
     # values, so a None here is a key, and orjson stringified them this way.
     if value is None:
@@ -48,6 +50,16 @@ def _enc_hook(value: Any) -> Any:
         return "true"
     if value is False:
         return "false"
+    # isinstance rather than duck typing on `dtype`/`tolist`, so pandas objects
+    # and tensors keep raising TypeError, as orjson did.
+    numpy_types = _numpy_types()
+    if numpy_types and isinstance(value, numpy_types):
+        dtype = value.dtype
+        if dtype.kind == "M":
+            return value.astype("datetime64[us]").tolist()
+        if dtype.name in _NARROW_FLOATS:
+            return value.astype("float32").astype(str).astype("float64").tolist()
+        return value.tolist()
     raise TypeError(f"Unsupported type: {type(value).__name__}")
 
 

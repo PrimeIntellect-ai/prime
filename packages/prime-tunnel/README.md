@@ -92,7 +92,8 @@ approval page as `prime login`; after approving, the tab continues by itself
 with a 12-hour session for that tunnel. `/__prime_auth/logout` ends it.
 
 A small auth proxy runs in the same process as the tunnel, and frpc forwards to
-it instead of to your port, so the tunnel service needs no changes. Paths under
+it instead of to your port, so the tunnel service needs no changes. Websockets
+are proxied too, with the same checks. Paths under
 `/__prime_auth/` never reach your service. The service gets `X-Prime-User-Id`,
 `X-Prime-User-Name` and `X-Prime-User-Email` for the signed-in user, and never
 sees the proxy's cookies. The approval creates an API key for the visitor, as

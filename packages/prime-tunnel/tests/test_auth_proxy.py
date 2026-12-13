@@ -97,7 +97,16 @@ def upstream_app() -> web.Application:
             headers={"Set-Cookie": "app=1; Path=/"},
         )
 
+    async def ws(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        async for msg in socket:
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                await socket.send_str(f"echo:{msg.data}:{request.headers.get('X-Prime-User-Id')}")
+        return socket
+
     app = web.Application()
+    app.router.add_get("/ws", ws)
     app.router.add_route("*", "/{tail:.*}", echo)
     return app
 
@@ -386,3 +395,20 @@ async def test_protected_tunnel_points_frpc_at_proxy(env, monkeypatch, tmp_path)
         tunnel._tunnel_info = None
         await tunnel._cleanup()
     assert tunnel._proxy is None
+
+
+@pytest.mark.asyncio
+async def test_websocket_is_proxied_with_identity(env):
+    _, proxy, session, _ = env
+    ws_url = url(proxy, "/ws").replace("http", "ws")
+    async with session.ws_connect(ws_url, headers={"X-Prime-Api-Key": OWNER_KEY}) as ws:
+        await ws.send_str("hi")
+        assert (await ws.receive()).data == "echo:hi:u-owner"
+
+
+@pytest.mark.asyncio
+async def test_websocket_without_credentials_is_rejected(env):
+    _, proxy, session, _ = env
+    with pytest.raises(aiohttp.WSServerHandshakeError) as exc:
+        await session.ws_connect(url(proxy, "/ws").replace("http", "ws"))
+    assert exc.value.status == 401

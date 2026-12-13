@@ -65,8 +65,34 @@ def start_tunnel(
             "a strong password is auto-generated and shown once on start."
         ),
     ),
+    protect: bool = typer.Option(
+        False,
+        "--protect",
+        help=(
+            "Require Prime auth. API clients send a Prime API key "
+            "(X-Prime-Api-Key or Authorization: Bearer); browsers are sent to Prime "
+            "sign-in. Allows you and, for team tunnels, team members."
+        ),
+    ),
+    allow: Optional[List[str]] = typer.Option(
+        None,
+        "--allow",
+        help="With --protect: also allow this Prime user (ID or email). Repeatable.",
+    ),
+    allow_all_users: bool = typer.Option(
+        False,
+        "--allow-all-users",
+        help="With --protect: allow any signed-in Prime user.",
+    ),
 ) -> None:
     """Start a tunnel to expose a local port."""
+
+    if protect and auth is not None:
+        console.print("[red]--protect and --auth cannot be combined[/red]", style="bold")
+        raise typer.Exit(1)
+    if (allow or allow_all_users) and not protect:
+        console.print("[red]--allow and --allow-all-users need --protect[/red]", style="bold")
+        raise typer.Exit(1)
 
     http_user: Optional[str] = None
     if auth is not None:
@@ -79,12 +105,20 @@ def start_tunnel(
             raise typer.Exit(1)
 
     async def run_tunnel():
-        from prime_tunnel import Tunnel
+        from prime_tunnel import Config, Tunnel
         from prime_tunnel.exceptions import (
             TunnelConnectionError,
             TunnelLimitReachedError,
             TunnelTimeoutError,
         )
+
+        protect_kwargs: dict[str, Any] = {}
+        if protect:
+            protect_kwargs = {
+                "protect": True,
+                "allowed_users": allow,
+                "allow_all_prime_users": allow_all_users,
+            }
 
         tunnel = Tunnel(
             local_port=port,
@@ -92,6 +126,7 @@ def start_tunnel(
             team_id=team_id,
             labels=labels,
             http_user=http_user,
+            **protect_kwargs,
         )
 
         shutdown_event = asyncio.Event()
@@ -119,6 +154,20 @@ def start_tunnel(
                 console.print(
                     "[yellow]Save this password - it is shown only once and "
                     "cannot be retrieved later[/yellow]"
+                )
+            if protect:
+                if allow_all_users:
+                    who = "any signed-in Prime user"
+                else:
+                    who = "you"
+                    if team_id or Config().team_id:
+                        who += ", your team"
+                    if allow:
+                        who += ", " + ", ".join(allow)
+                console.print(f"[bold]Protected:[/bold] Prime auth required ({who})")
+                console.print(
+                    "[dim]API clients: send 'X-Prime-Api-Key: <key>' or "
+                    "'Authorization: Bearer <key>'. Browsers sign in with Prime.[/dim]"
                 )
             console.print(f"\n[dim]Forwarding to localhost:{port}[/dim]")
             console.print("[dim]Press Ctrl+C to stop the tunnel[/dim]\n")

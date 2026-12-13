@@ -1,0 +1,500 @@
+"""Prime sign-in in front of a tunnel.
+
+The tunnel forwards to this proxy instead of to the service. A browser without a
+session is sent to a sign-in page that uses the same approval flow as
+``prime login``: the visitor approves on the Prime platform, and the proxy sets a
+session cookie for this tunnel's host. Only the tunnel owner is let in.
+
+The proxy's cookies are removed before a request is forwarded. The service gets
+``X-Prime-User-Id``, ``X-Prime-User-Name`` and ``X-Prime-User-Email`` instead.
+
+Needs the ``protect`` extra: ``pip install 'prime-tunnel[protect]'``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import html
+import json
+import logging
+import secrets
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+from urllib.parse import quote, urlsplit
+
+import httpx
+
+from prime_tunnel.exceptions import TunnelAuthError, TunnelError
+
+try:
+    import aiohttp
+    from aiohttp import web
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+except ImportError as e:  # pragma: no cover - exercised only without the extra
+    raise ImportError(
+        "Protected tunnels need extra packages: pip install 'prime-tunnel[protect]'"
+    ) from e
+
+logger = logging.getLogger(__name__)
+
+AUTH_PREFIX = "/__prime_auth"
+SESSION_COOKIE = "__prime_tunnel_session"
+LOGIN_COOKIE = "__prime_tunnel_login"
+PROBE_HEADER = "X-Prime-Tunnel-Probe"
+IDENTITY_HEADERS = ("X-Prime-User-Id", "X-Prime-User-Name", "X-Prime-User-Email")
+
+_HOP_BY_HOP = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+}
+_SESSION_TTL = 12 * 3600
+_LOGIN_TTL = 600.0
+_LOGIN_MAX = 200
+_LOGIN_POLL_MIN_INTERVAL = 2.0
+
+
+@dataclass(frozen=True)
+class PrimeUser:
+    user_id: str
+    name: Optional[str] = None
+    email: Optional[str] = None
+
+
+class ChallengeExpired(Exception):
+    """The platform no longer knows the sign-in challenge."""
+
+
+class PrimeAPI:
+    """The Prime API calls the proxy makes."""
+
+    def __init__(self, base_url: str, timeout: float = 15.0):
+        self.base_url = base_url.rstrip("/")
+        self._client = httpx.AsyncClient(timeout=timeout)
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    async def whoami(self, api_key: str) -> Optional[PrimeUser]:
+        """The user an API key belongs to, or None if the key is not accepted."""
+        r = await self._client.get(
+            f"{self.base_url}/api/v1/user/whoami",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        if r.status_code in (401, 403):
+            return None
+        r.raise_for_status()
+        data = r.json().get("data") or {}
+        if not data.get("id"):
+            return None
+        return PrimeUser(str(data["id"]), data.get("name"), data.get("email"))
+
+    async def create_challenge(self, public_pem: str) -> tuple[str, str]:
+        """Start a sign-in approval. Returns (challenge code, status token)."""
+        r = await self._client.post(
+            f"{self.base_url}/api/v1/auth_challenge/generate",
+            json={"encryptionPublicKey": public_pem},
+        )
+        r.raise_for_status()
+        data = r.json()
+        return data["challenge"], data["status_auth_token"]
+
+    async def challenge_result(self, challenge: str, status_token: str) -> Optional[bytes]:
+        """The encrypted API key once the visitor approved, else None."""
+        r = await self._client.get(
+            f"{self.base_url}/api/v1/auth_challenge/status",
+            params={"challenge": challenge},
+            headers={"Authorization": f"Bearer {status_token}"},
+        )
+        if r.status_code == 404:
+            raise ChallengeExpired()
+        r.raise_for_status()
+        result = r.json().get("result")
+        return base64.b64decode(result) if result else None
+
+
+@dataclass
+class _PendingLogin:
+    private_key: "rsa.RSAPrivateKey"
+    challenge: str
+    status_token: str
+    next_path: str
+    created: float = field(default_factory=time.monotonic)
+    last_poll: float = 0.0
+    user: Optional[PrimeUser] = None
+    denied: bool = False
+    expired: bool = False
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _safe_next(value: Optional[str]) -> str:
+    """Keep redirects on this host: only paths, never another origin."""
+    if not value or not value.startswith("/") or value.startswith("//") or "\\" in value:
+        return "/"
+    parts = urlsplit(value)
+    if parts.scheme or parts.netloc or parts.path.startswith(AUTH_PREFIX):
+        return "/"
+    return value
+
+
+class AuthProxy:
+    """Reverse proxy to ``upstream_host:upstream_port`` that requires Prime sign-in."""
+
+    def __init__(
+        self,
+        upstream_port: int,
+        owner: PrimeUser,
+        api: PrimeAPI,
+        frontend_url: str,
+        upstream_host: str = "127.0.0.1",
+        secure_cookies: bool = True,
+    ):
+        self.upstream_port = upstream_port
+        self.upstream_host = upstream_host
+        self.owner = owner
+        self.api = api
+        self.frontend_url = frontend_url.rstrip("/")
+        self.secure_cookies = secure_cookies
+        self.listen_host = "127.0.0.1"
+        self.port: Optional[int] = None
+        self.probe_token = secrets.token_urlsafe(32)
+        self._secret = secrets.token_bytes(32)
+        self._logins: dict[str, _PendingLogin] = {}
+        self._runner: Optional[web.AppRunner] = None
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    async def start(self) -> int:
+        """Start listening on a free local port. Returns the port."""
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", self._handle)
+        self._session = aiohttp.ClientSession(
+            auto_decompress=False,
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=10),
+            cookie_jar=aiohttp.DummyCookieJar(),
+        )
+        self._runner = web.AppRunner(app, access_log=None, handle_signals=False)
+        await self._runner.setup()
+        await web.TCPSite(self._runner, self.listen_host, 0).start()
+        self.port = self._runner.addresses[0][1]
+        return self.port
+
+    async def stop(self) -> None:
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+        await self.api.close()
+
+    # -- sessions --------------------------------------------------------------
+
+    def _sign(self, payload: bytes) -> str:
+        return _b64(hmac.new(self._secret, payload, hashlib.sha256).digest())
+
+    def _make_session(self, user: PrimeUser) -> str:
+        payload = json.dumps(
+            {
+                "uid": user.user_id,
+                "name": user.name,
+                "email": user.email,
+                "exp": int(time.time() + _SESSION_TTL),
+            },
+            separators=(",", ":"),
+        ).encode()
+        return f"{_b64(payload)}.{self._sign(payload)}"
+
+    def _read_session(self, value: Optional[str]) -> Optional[PrimeUser]:
+        if not value or "." not in value:
+            return None
+        body, sig = value.rsplit(".", 1)
+        try:
+            payload = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+            if not hmac.compare_digest(sig, self._sign(payload)):
+                return None
+            data = json.loads(payload)
+        except ValueError:
+            return None
+        if data.get("exp", 0) < time.time():
+            return None
+        return PrimeUser(data["uid"], data.get("name"), data.get("email"))
+
+    def _set_cookie(self, resp: web.StreamResponse, name: str, value: str, max_age: int) -> None:
+        resp.set_cookie(
+            name,
+            value,
+            max_age=max_age,
+            path="/",
+            httponly=True,
+            secure=self.secure_cookies,
+            samesite="Lax",
+        )
+
+    # -- requests --------------------------------------------------------------
+
+    async def _handle(self, request: web.Request) -> web.StreamResponse:
+        if request.path == AUTH_PREFIX or request.path.startswith(AUTH_PREFIX + "/"):
+            return await self._handle_auth(request)
+        if hmac.compare_digest(request.headers.get(PROBE_HEADER, ""), self.probe_token):
+            return await self._forward(request, None)
+        user = self._read_session(request.cookies.get(SESSION_COOKIE))
+        if user is not None:
+            return await self._forward(request, user)
+        if request.method in ("GET", "HEAD") and "text/html" in request.headers.get("Accept", ""):
+            raise web.HTTPFound(f"{AUTH_PREFIX}/login?next={quote(request.path_qs, safe='')}")
+        return web.json_response({"detail": "Prime sign-in required"}, status=401)
+
+    async def _handle_auth(self, request: web.Request) -> web.StreamResponse:
+        action = request.path[len(AUTH_PREFIX) :].strip("/")
+        if action == "login" and request.method == "GET":
+            return await self._login_page(request)
+        if action == "poll" and request.method == "GET":
+            return await self._poll(request)
+        if action == "logout":
+            resp = web.HTTPFound("/")
+            resp.del_cookie(SESSION_COOKIE, path="/")
+            resp.del_cookie(LOGIN_COOKIE, path="/")
+            raise resp
+        raise web.HTTPNotFound()
+
+    async def _login_page(self, request: web.Request) -> web.StreamResponse:
+        next_path = _safe_next(request.query.get("next"))
+        if self._read_session(request.cookies.get(SESSION_COOKIE)):
+            raise web.HTTPFound(next_path)
+
+        login_id = request.cookies.get(LOGIN_COOKIE, "")
+        login = self._logins.get(login_id)
+        if login is None or login.expired or login.denied:
+            now = time.monotonic()
+            self._logins = {k: v for k, v in self._logins.items() if now - v.created < _LOGIN_TTL}
+            while len(self._logins) >= _LOGIN_MAX:
+                del self._logins[next(iter(self._logins))]
+            private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            public_pem = private_key.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+            try:
+                challenge, status_token = await self.api.create_challenge(public_pem.decode())
+            except (httpx.HTTPError, KeyError, ValueError) as e:
+                logger.warning("Could not start Prime sign-in: %s", e)
+                return _page(503, "Sign-in unavailable", _error_body())
+            login_id = secrets.token_urlsafe(24)
+            login = _PendingLogin(private_key, challenge, status_token, next_path)
+            self._logins[login_id] = login
+        else:
+            login.next_path = next_path
+
+        approve_url = (
+            f"{self.frontend_url}/dashboard/tokens/challenge?code={quote(login.challenge)}"
+        )
+        body = _login_body(approve_url, login.challenge, request.host)
+        resp = _page(200, "Sign in", body, script=_LOGIN_JS)
+        self._set_cookie(resp, LOGIN_COOKIE, login_id, int(_LOGIN_TTL))
+        return resp
+
+    async def _advance_login(self, login: _PendingLogin) -> None:
+        """Ask Prime whether the visitor approved, at most every couple of seconds."""
+        async with login.lock:
+            if login.user is not None or login.expired:
+                return
+            now = time.monotonic()
+            if now - login.last_poll < _LOGIN_POLL_MIN_INTERVAL:
+                return
+            login.last_poll = now
+            try:
+                encrypted = await self.api.challenge_result(login.challenge, login.status_token)
+            except ChallengeExpired:
+                login.expired = True
+                return
+            if encrypted is None:
+                return
+            oaep = padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None
+            )
+            api_key = login.private_key.decrypt(encrypted, oaep).decode()
+            # The key is only needed to learn who approved; it is not kept.
+            user = await self.api.whoami(api_key)
+            if user is None:
+                login.expired = True
+                return
+            login.user = user
+            login.denied = user.user_id != self.owner.user_id
+
+    async def _poll(self, request: web.Request) -> web.StreamResponse:
+        login_id = request.cookies.get(LOGIN_COOKIE, "")
+        login = self._logins.get(login_id)
+        if login is None:
+            return web.json_response({"status": "expired"})
+        try:
+            await self._advance_login(login)
+        except (httpx.HTTPError, ValueError) as e:
+            logger.warning("Checking Prime sign-in failed: %s", e)
+            return web.json_response({"status": "pending"})
+        if login.expired:
+            return web.json_response({"status": "expired"})
+        if login.user is None:
+            return web.json_response({"status": "pending"})
+        if login.denied:
+            who = login.user.email or login.user.name or login.user.user_id
+            return web.json_response({"status": "denied", "user": who})
+        resp = web.json_response({"status": "done", "next": login.next_path})
+        self._set_cookie(resp, SESSION_COOKIE, self._make_session(login.user), _SESSION_TTL)
+        resp.del_cookie(LOGIN_COOKIE, path="/")
+        self._logins.pop(login_id, None)
+        return resp
+
+    # -- forwarding ------------------------------------------------------------
+
+    def _upstream_headers(self, request: web.Request, user: Optional[PrimeUser]) -> dict[str, str]:
+        drop = (
+            _HOP_BY_HOP | {PROBE_HEADER.lower(), "cookie"} | {h.lower() for h in IDENTITY_HEADERS}
+        )
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in drop}
+        cookies = [
+            f"{k}={v}"
+            for k, v in request.cookies.items()
+            if k not in (SESSION_COOKIE, LOGIN_COOKIE)
+        ]
+        if cookies:
+            headers["Cookie"] = "; ".join(cookies)
+        if user is not None:
+            headers["X-Prime-User-Id"] = user.user_id
+            if user.name:
+                headers["X-Prime-User-Name"] = quote(user.name, safe=" @.-_")
+            if user.email:
+                headers["X-Prime-User-Email"] = user.email
+        return headers
+
+    async def _forward(self, request: web.Request, user: Optional[PrimeUser]) -> web.StreamResponse:
+        assert self._session is not None
+        host = f"[{self.upstream_host}]" if ":" in self.upstream_host else self.upstream_host
+        try:
+            upstream = await self._session.request(
+                request.method,
+                f"http://{host}:{self.upstream_port}{request.raw_path}",
+                headers=self._upstream_headers(request, user),
+                data=request.content if request.body_exists else None,
+                allow_redirects=False,
+                skip_auto_headers=("Accept-Encoding", "User-Agent", "Content-Type"),
+            )
+        except aiohttp.ClientError as e:
+            logger.debug("Upstream request failed: %s", e)
+            return web.Response(
+                status=502, text="Bad gateway: the tunneled service is not answering"
+            )
+
+        async with upstream:
+            resp = web.StreamResponse(status=upstream.status, reason=upstream.reason)
+            for name, value in upstream.headers.items():
+                if name.lower() not in _HOP_BY_HOP:
+                    resp.headers.add(name, value)
+            await resp.prepare(request)
+            async for chunk in upstream.content.iter_any():
+                await resp.write(chunk)
+            await resp.write_eof()
+            return resp
+
+
+# -- pages ---------------------------------------------------------------------
+# Styled after the Prime Intellect platform (app.primeintellect.ai).
+
+_ASSETS = Path(__file__).with_name("auth_assets")
+_PAGE_CSS = (_ASSETS / "page.css").read_text()
+_LOGIN_JS = (_ASSETS / "login.js").read_text()
+_LOGO_SVG = (_ASSETS / "prime-logo.svg").read_text()
+_LOCK_ICON = (_ASSETS / "lock.svg").read_text()
+_GLOBE_ICON = (_ASSETS / "globe.svg").read_text()
+_ARROW_ICON = (_ASSETS / "arrow.svg").read_text()
+
+
+def _page(status: int, title: str, body: str, script: str = "") -> web.Response:
+    doc = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{html.escape(title)} · Prime Intellect</title>
+<style>{_PAGE_CSS}</style></head>
+<body><main class="card"><div class="logo">{_LOGO_SVG}</div>{body}</main>
+<footer>Secured by
+<a href="https://www.primeintellect.ai" target="_blank" rel="noopener">Prime Intellect</a>
+</footer>{f"<script>{script}</script>" if script else ""}</body></html>"""
+    resp = web.Response(status=status, text=doc, content_type="text/html")
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+def _eyebrow() -> str:
+    return f'<div class="eyebrow mono">{_LOCK_ICON}Protected tunnel</div>'
+
+
+def _error_body() -> str:
+    return f"""{_eyebrow()}
+<h1>Sign-in unavailable</h1>
+<p>Could not reach Prime Intellect to start sign-in. Try again shortly.</p>
+<button class="btn" type="button" onclick="location.reload()">Try again</button>"""
+
+
+def _login_body(approve_url: str, challenge: str, host: str) -> str:
+    return f"""{_eyebrow()}
+<h1>Sign in to continue</h1>
+<p>This tunnel is protected. Sign in with your Prime Intellect account to access it.</p>
+<div class="host mono" title="{html.escape(host, quote=True)}">{_GLOBE_ICON}
+<span>{html.escape(host)}</span></div>
+<a class="btn" id="go" href="{html.escape(approve_url, quote=True)}" target="prime-auth"
+   rel="opener" data-poll="{AUTH_PREFIX}/poll">Continue with Prime Intellect {_ARROW_ICON}</a>
+<div class="status" id="status" role="status" aria-live="polite"></div>
+<div class="divider"></div>
+<div class="code-label mono">Verification code</div>
+<div class="code mono">{html.escape(challenge)}</div>
+<div class="hint">Check that the approval page shows this code.</div>"""
+
+
+async def start_auth_proxy(
+    upstream_port: int,
+    owner_api_key: str,
+    base_url: str,
+    frontend_url: str,
+    upstream_host: str = "127.0.0.1",
+    secure_cookies: bool = True,
+) -> AuthProxy:
+    """Identify the owner from their API key and start an AuthProxy on a free local port."""
+    api = PrimeAPI(base_url)
+    try:
+        owner = await api.whoami(owner_api_key)
+    except httpx.HTTPError as e:
+        await api.close()
+        raise TunnelError(f"Could not reach Prime to set up tunnel protection: {e}") from e
+    if owner is None:
+        await api.close()
+        raise TunnelAuthError("API key unauthorized. Check PRIME_API_KEY.")
+    proxy = AuthProxy(
+        upstream_port,
+        owner,
+        api,
+        frontend_url,
+        upstream_host=upstream_host,
+        secure_cookies=secure_cookies,
+    )
+    try:
+        await proxy.start()
+    except BaseException:
+        await proxy.stop()
+        raise
+    return proxy

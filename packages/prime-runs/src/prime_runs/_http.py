@@ -21,7 +21,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple, Union
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-import orjson
+from prime_traces._json import encode
 from prime_traces.core.client import AMBIGUOUS_TRANSPORT_ERRORS, raise_for_response, retry_delay
 
 from . import _fork
@@ -73,7 +73,7 @@ def _user_agent() -> str:
 
 def encode_json(value: Any) -> bytes:
     """Compact UTF-8 JSON; NaN and infinity go out as ``null``, never as a bare ``NaN``."""
-    return orjson.dumps(value, option=orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_NON_STR_KEYS)
+    return encode(value)
 
 
 class PlatformClient:

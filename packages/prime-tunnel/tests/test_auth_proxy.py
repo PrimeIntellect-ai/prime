@@ -35,6 +35,7 @@ class FakePrime:
 
     def __init__(self):
         self.challenges = {}
+        self.whoami_calls = 0
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -44,6 +45,7 @@ class FakePrime:
         return app
 
     async def whoami(self, request):
+        self.whoami_calls += 1
         key = request.headers.get("Authorization", "").removeprefix("Bearer ")
         user = USERS.get(key)
         if user is None:
@@ -137,6 +139,46 @@ async def test_request_without_session_is_rejected(env):
     _, proxy, session, _ = env
     async with session.get(url(proxy, "/api")) as r:
         assert r.status == 401
+        assert (await r.json())["detail"] == "Prime authentication required"
+
+
+@pytest.mark.asyncio
+async def test_owner_api_key_is_forwarded_as_identity(env):
+    _, proxy, session, _ = env
+    async with session.post(
+        url(proxy, "/api/run?x=1"), data="hi", headers={"X-Prime-Api-Key": OWNER_KEY}
+    ) as r:
+        assert r.status == 200
+        headers = {k.lower(): v for k, v in (await r.json())["headers"].items()}
+    assert headers["x-prime-user-id"] == "u-owner"
+    assert "x-prime-api-key" not in headers
+
+
+@pytest.mark.asyncio
+async def test_bearer_key_is_stripped_before_forwarding(env):
+    _, proxy, session, _ = env
+    async with session.get(url(proxy), headers={"Authorization": f"Bearer {OWNER_KEY}"}) as r:
+        assert r.status == 200
+        assert "authorization" not in {k.lower() for k in (await r.json())["headers"]}
+
+
+@pytest.mark.asyncio
+async def test_api_key_status_codes(env):
+    _, proxy, session, _ = env
+    async with session.get(url(proxy), headers={"X-Prime-Api-Key": "bogus"}) as r:
+        assert r.status == 401
+    async with session.get(url(proxy), headers={"X-Prime-Api-Key": STRANGER_KEY}) as r:
+        assert r.status == 403
+
+
+@pytest.mark.asyncio
+async def test_key_checks_are_cached(env):
+    fake, proxy, session, _ = env
+    before = fake.whoami_calls
+    for _ in range(3):
+        async with session.get(url(proxy), headers={"X-Prime-Api-Key": OWNER_KEY}) as r:
+            assert r.status == 200
+    assert fake.whoami_calls == before + 1
 
 
 @pytest.mark.asyncio

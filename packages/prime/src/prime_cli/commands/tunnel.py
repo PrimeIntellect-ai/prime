@@ -68,7 +68,10 @@ def start_tunnel(
     protect: bool = typer.Option(
         False,
         "--protect",
-        help="Require Prime sign-in in the browser. Only you (the tunnel owner) are let in.",
+        help=(
+            "Require Prime auth. Browsers sign in with Prime; API clients send a Prime "
+            "API key (X-Prime-Api-Key or Authorization: Bearer). Only you are let in."
+        ),
     ),
 ) -> None:
     """Start a tunnel to expose a local port."""
@@ -132,6 +135,10 @@ def start_tunnel(
                 )
             if protect:
                 console.print("[bold]Protected:[/bold] Prime sign-in required (only you)")
+                console.print(
+                    "[dim]API clients: send 'X-Prime-Api-Key: <key>' or "
+                    "'Authorization: Bearer <key>'.[/dim]"
+                )
             console.print(f"\n[dim]Forwarding to localhost:{port}[/dim]")
             console.print("[dim]Press Ctrl+C to stop the tunnel[/dim]\n")
 

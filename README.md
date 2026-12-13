@@ -44,9 +44,6 @@ prime train rl.toml
 
 # Browse verified environments
 prime env list
-
-# List available GPU resources
-prime availability list
 ```
 
 ## Features
@@ -54,7 +51,6 @@ prime availability list
 - **Hosted Training** - Train models against verifiers environments and inspect runs, logs, metrics, and checkpoints
 - **Environments** - Access hundreds of verified environments on our community hub
 - **Evaluations** - Run hosted evaluations and push and manage results
-- **GPU Resource Management** - Query and filter available GPU resources
 - **Pod Management** - Monitor, SSH into, and terminate existing compute pods
 - **Sandboxes** - Easily run AI-generated code in the cloud
 - **SSH Access** - Direct SSH access to running pods
@@ -193,19 +189,6 @@ prime inference deployments scale <deployment-id> --replicas 2
 
 # Delete a deployment (asks for confirmation; --yes skips it)
 prime inference deployments delete <deployment-id>
-```
-
-### GPU Resources
-
-```bash
-# List all available GPUs
-prime availability list
-
-# Filter by GPU type
-prime availability list --gpu-type H100_80GB
-
-# Show available GPU types
-prime availability gpu-types
 ```
 
 ### Pod Management

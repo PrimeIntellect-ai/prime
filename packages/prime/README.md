@@ -93,9 +93,6 @@ prime train gpus
 # Launch a prime-rl config as a Hosted Training run
 prime train rl.toml
 
-# List available GPUs
-prime availability list
-
 # SSH into an existing pod
 prime pods ssh <pod-id>
 
@@ -190,9 +187,6 @@ Environments provide pre-configured setups for machine learning, data science, a
 Manage existing GPU compute instances:
 
 ```bash
-# Browse available configurations
-prime availability list --gpu-type H100_80GB
-
 # List your pods
 prime pods list
 

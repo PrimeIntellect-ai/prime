@@ -22,3 +22,12 @@ def test_pods_client_removes_create_and_keeps_read_delete_methods() -> None:
     assert not hasattr(pods_api, "PodConfig")
     for method in ("list", "get_status", "get", "delete", "history"):
         assert callable(getattr(PodsClient, method))
+
+
+def test_availability_and_disks_commands_removed() -> None:
+    help_result = runner.invoke(app, ["--help"])
+    assert help_result.exit_code == 0
+    assert "availability" not in help_result.output
+    assert "disks" not in help_result.output
+    assert runner.invoke(app, ["availability"]).exit_code != 0
+    assert runner.invoke(app, ["disks"]).exit_code != 0

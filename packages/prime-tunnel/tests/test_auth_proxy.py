@@ -412,3 +412,28 @@ async def test_websocket_without_credentials_is_rejected(env):
     with pytest.raises(aiohttp.WSServerHandshakeError) as exc:
         await session.ws_connect(url(proxy, "/ws").replace("http", "ws"))
     assert exc.value.status == 401
+
+
+@pytest.mark.asyncio
+async def test_returning_after_approval_completes_sign_in(env):
+    fake, proxy, session, _ = env
+    async with session.get(url(proxy, "/__prime_auth/login?next=/app")) as r:
+        assert r.status == 200
+    fake.approve(next(iter(fake.challenges)), OWNER_KEY)
+    # Back to the tunnel without the sign-in page having polled (e.g. the Back button).
+    html_accept = {"Accept": "text/html"}
+    async with session.get(url(proxy, "/app"), headers=html_accept, allow_redirects=False) as r:
+        assert r.status == 302
+        assert r.headers["Location"] == "/app"
+    async with session.get(url(proxy, "/app"), headers=html_accept) as r:
+        assert r.status == 200
+
+
+@pytest.mark.asyncio
+async def test_me_reports_the_signed_in_user(env):
+    fake, proxy, session, _ = env
+    async with session.get(url(proxy, "/__prime_auth/me")) as r:
+        assert r.status == 401
+    await _sign_in(fake, proxy, session, OWNER_KEY)
+    async with session.get(url(proxy, "/__prime_auth/me")) as r:
+        assert (await r.json())["user_id"] == "u-owner"

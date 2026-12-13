@@ -64,6 +64,13 @@ _HOP_BY_HOP = {
     "transfer-encoding",
     "upgrade",
 }
+_WS_HANDSHAKE = {
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-extensions",
+    "sec-websocket-accept",
+    "sec-websocket-protocol",
+}
 _SESSION_TTL = 12 * 3600
 _LOGIN_TTL = 600.0
 _LOGIN_MAX = 200
@@ -492,12 +499,14 @@ class AuthProxy:
         return headers
 
     async def _forward(self, request: web.Request, user: Optional[PrimeUser]) -> web.StreamResponse:
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            return await self._forward_websocket(request, user)
         assert self._session is not None
-        host = f"[{self.upstream_host}]" if ":" in self.upstream_host else self.upstream_host
+        url = self._upstream_url(request, "http")
         try:
             upstream = await self._session.request(
                 request.method,
-                f"http://{host}:{self.upstream_port}{request.raw_path}",
+                url,
                 headers=self._upstream_headers(request, user),
                 data=request.content if request.body_exists else None,
                 allow_redirects=False,
@@ -519,6 +528,71 @@ class AuthProxy:
                 await resp.write(chunk)
             await resp.write_eof()
             return resp
+
+    def _upstream_url(self, request: web.Request, scheme: str) -> str:
+        host = f"[{self.upstream_host}]" if ":" in self.upstream_host else self.upstream_host
+        return f"{scheme}://{host}:{self.upstream_port}{request.raw_path}"
+
+    async def _forward_websocket(
+        self, request: web.Request, user: Optional[PrimeUser]
+    ) -> web.StreamResponse:
+        """Open the same websocket upstream and pump messages both ways."""
+        assert self._session is not None
+        headers = {
+            k: v
+            for k, v in self._upstream_headers(request, user).items()
+            if k.lower() not in _WS_HANDSHAKE
+        }
+        protocols = [
+            p.strip()
+            for p in request.headers.get("Sec-WebSocket-Protocol", "").split(",")
+            if p.strip()
+        ]
+        try:
+            upstream = await self._session.ws_connect(
+                self._upstream_url(request, "ws"),
+                headers=headers,
+                protocols=protocols,
+                autoping=False,
+                max_msg_size=0,
+            )
+        except (aiohttp.ClientError, aiohttp.WSServerHandshakeError) as e:
+            logger.debug("Upstream websocket failed: %s", e)
+            return web.Response(status=502, text="Bad gateway: the tunneled service refused")
+
+        downstream = web.WebSocketResponse(
+            protocols=[upstream.protocol] if upstream.protocol else (),
+            autoping=False,
+            max_msg_size=0,
+        )
+        await downstream.prepare(request)
+
+        async def pump(src, dst) -> None:
+            async for msg in src:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    await dst.send_str(msg.data)
+                elif msg.type == aiohttp.WSMsgType.BINARY:
+                    await dst.send_bytes(msg.data)
+                elif msg.type == aiohttp.WSMsgType.PING:
+                    await dst.ping(msg.data)
+                elif msg.type == aiohttp.WSMsgType.PONG:
+                    await dst.pong(msg.data)
+                else:
+                    break
+            await dst.close()
+
+        tasks = [
+            asyncio.ensure_future(pump(downstream, upstream)),
+            asyncio.ensure_future(pump(upstream, downstream)),
+        ]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in tasks:
+                t.cancel()
+            await upstream.close()
+            await downstream.close()
+        return downstream
 
 
 # -- pages ---------------------------------------------------------------------

@@ -30,7 +30,7 @@ Prime is the official CLI and Python SDK for [Prime Intellect](https://primeinte
 
 **What can you do with Prime?**
 
-- Deploy GPU pods with H100, A100, and other high-performance GPUs
+- Monitor, SSH into, and terminate existing GPU compute pods
 - Discover and launch Hosted Training runs against verifiers environments
 - Create and manage isolated sandbox environments for running code
 - Access hundreds of pre-configured development environments
@@ -96,10 +96,7 @@ prime train rl.toml
 # List available GPUs
 prime availability list
 
-# Create a GPU pod
-prime pods create --gpu A100 --count 1
-
-# SSH into a pod
+# SSH into an existing pod
 prime pods ssh <pod-id>
 
 # Create a sandbox
@@ -190,14 +187,14 @@ Environments provide pre-configured setups for machine learning, data science, a
 
 ### GPU Pod Management
 
-Deploy and manage GPU compute instances:
+Manage existing GPU compute instances:
 
 ```bash
 # Browse available configurations
 prime availability list --gpu-type H100_80GB
 
-# Create a pod with specific configuration
-prime pods create --id <config-id> --name my-training-pod
+# List your pods
+prime pods list
 
 # Monitor pod status
 prime pods status <pod-id>
@@ -482,18 +479,6 @@ async def main():
         await client.delete(sandbox.id)
 
 asyncio.run(main())
-```
-
-## Use Cases
-
-### Machine Learning Training
-
-```bash
-# Deploy a pod with 8x H100 GPUs
-prime pods create --gpu H100 --count 8 --name ml-training
-
-# SSH and start training
-prime pods ssh <pod-id>
 ```
 
 ## Support & Resources

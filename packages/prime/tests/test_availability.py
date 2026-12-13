@@ -64,8 +64,8 @@ def test_availability_list(mock_api_client: APIClient, capsys: pytest.CaptureFix
     assert "RAM" in result.output
     assert "Disk" in result.output
 
-    # Verify deployment instructions are present
-    assert "To deploy a pod with one of these configurations:" in result.output
+    # Pod creation has been removed; no deployment instructions should be shown
+    assert "prime pods create" not in result.output
 
 
 def test_availability_gpu_types(

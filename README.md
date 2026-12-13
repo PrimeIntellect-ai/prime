@@ -55,7 +55,7 @@ prime availability list
 - **Environments** - Access hundreds of verified environments on our community hub
 - **Evaluations** - Run hosted evaluations and push and manage results
 - **GPU Resource Management** - Query and filter available GPU resources
-- **Pod Management** - Create, monitor, and terminate compute pods
+- **Pod Management** - Monitor, SSH into, and terminate existing compute pods
 - **Sandboxes** - Easily run AI-generated code in the cloud
 - **SSH Access** - Direct SSH access to running pods
 - **Team Support** - Manage resources across team environments
@@ -213,11 +213,6 @@ prime availability gpu-types
 ```bash
 # List your pods
 prime pods list
-
-# Create a pod
-prime pods create
-prime pods create --id <ID>     # With specific GPU config
-prime pods create --name my-pod # With custom name
 
 # Monitor and manage pods
 prime pods status <pod-id>

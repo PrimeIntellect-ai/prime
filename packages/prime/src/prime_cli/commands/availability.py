@@ -293,18 +293,6 @@ def list(
 
             console.print(table)
 
-            # Add deployment instructions
-            console.print(
-                "\n[bold blue]To deploy a pod with one of these configurations:[/bold blue]"
-            )
-            console.print("1. Copy either the ID or Cloud ID of your desired configuration")
-            console.print("2. Run one of the following commands:")
-            console.print("   [green]prime pods create --id <ID>[/green]")
-            console.print(
-                "\nThe command will guide you through an interactive ",
-                "setup process to configure the pod.",
-            )
-
     except APIError as e:
         console.print(f"[red]Error:[/red] {str(e)}")
         raise typer.Exit(1)

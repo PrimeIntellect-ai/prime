@@ -59,18 +59,6 @@ class HostedEvalConfig:
     api_key_var: Optional[str] = None
 
 
-@dataclass
-class HostedEvalResult:
-    evaluation_id: str
-    status: EvalStatus
-    total_samples: int
-    avg_score: Optional[float]
-    min_score: Optional[float]
-    max_score: Optional[float]
-    error_message: Optional[str] = None
-    logs: Optional[str] = None
-
-
 def filter_progress_bars(text: str) -> str:
     lines = text.splitlines()
     filtered: list[str] = []

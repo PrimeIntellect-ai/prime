@@ -9,7 +9,7 @@ from prime_cli.core import (
     UnauthorizedError,
 )
 
-from . import availability, client, disks, inference, pods
+from . import client, inference, pods
 
 __all__ = [
     "APIClient",
@@ -18,9 +18,7 @@ __all__ = [
     "AsyncAPIClient",
     "PaymentRequiredError",
     "UnauthorizedError",
-    "availability",
     "client",
-    "disks",
     "inference",
     "pods",
 ]

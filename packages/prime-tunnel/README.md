@@ -89,7 +89,8 @@ Prime user with `allow_all_prime_users=True` (`--allow-all-users`).
 
 In a browser, visitors see a sign-in page. "Continue with Prime Intellect" opens the same
 approval page as `prime login`; after approving, the tab continues by itself
-with a 12-hour session for that tunnel. `/__prime_auth/logout` ends it.
+with a 12-hour session for that tunnel. `/__prime_auth/logout` ends it, and `/__prime_auth/me` returns the signed-in
+user as JSON.
 
 A small auth proxy runs in the same process as the tunnel, and frpc forwards to
 it instead of to your port, so the tunnel service needs no changes. Websockets

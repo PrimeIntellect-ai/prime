@@ -371,6 +371,7 @@ class AuthProxy:
             )
 
         if request.method in ("GET", "HEAD") and "text/html" in request.headers.get("Accept", ""):
+            await self._finish_pending_login(request)
             raise web.HTTPFound(f"{AUTH_PREFIX}/login?next={quote(request.path_qs, safe='')}")
         resp = web.json_response({"detail": "Prime authentication required"}, status=401)
         resp.headers["WWW-Authenticate"] = 'Bearer realm="prime-tunnel"'
@@ -382,6 +383,13 @@ class AuthProxy:
             return await self._login_page(request)
         if action == "poll" and request.method == "GET":
             return await self._poll(request)
+        if action == "me":
+            user = self._read_session(request.cookies.get(SESSION_COOKIE))
+            if user is None:
+                return web.json_response({"detail": "Not signed in"}, status=401)
+            return web.json_response(
+                {"user_id": user.user_id, "name": user.name, "email": user.email}
+            )
         if action == "logout":
             resp = web.HTTPFound("/")
             resp.del_cookie(SESSION_COOKIE, path="/")
@@ -470,10 +478,33 @@ class AuthProxy:
             who = login.user.email or login.user.name or login.user.user_id
             return web.json_response({"status": "denied", "user": who})
         resp = web.json_response({"status": "done", "next": login.next_path})
+        self._finish_login(resp, login_id, login)
+        return resp
+
+    def _finish_login(self, resp: web.StreamResponse, login_id: str, login: _PendingLogin) -> None:
+        assert login.user is not None
         self._set_cookie(resp, SESSION_COOKIE, self._make_session(login.user), _SESSION_TTL)
         resp.del_cookie(LOGIN_COOKIE, path="/")
         self._logins.pop(login_id, None)
-        return resp
+
+    async def _finish_pending_login(self, request: web.Request) -> None:
+        """Complete a sign-in the visitor approved without the sign-in page polling.
+
+        They may come straight back to the tunnel (e.g. with Back) after approving.
+        """
+        login_id = request.cookies.get(LOGIN_COOKIE, "")
+        login = self._logins.get(login_id)
+        if login is None:
+            return
+        try:
+            await self._advance_login(login)
+        except (httpx.HTTPError, ValueError) as e:
+            logger.warning("Checking Prime sign-in failed: %s", e)
+            return
+        if login.user is not None and not login.denied:
+            resp = web.HTTPFound(request.path_qs)
+            self._finish_login(resp, login_id, login)
+            raise resp
 
     # -- forwarding ------------------------------------------------------------
 

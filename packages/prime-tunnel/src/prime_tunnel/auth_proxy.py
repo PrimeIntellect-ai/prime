@@ -1,12 +1,15 @@
 """Prime sign-in in front of a tunnel.
 
-The tunnel forwards to this proxy instead of to the service. A browser without a
-session is sent to a sign-in page that uses the same approval flow as
+The tunnel forwards to this proxy instead of to the service. API clients send
+their Prime API key, as ``X-Prime-Api-Key: <key>`` or ``Authorization: Bearer
+<key>``, checked with ``/user/whoami``. A browser without a session is sent to a
+sign-in page that uses the same approval flow as
 ``prime login``: the visitor approves on the Prime platform, and the proxy sets a
 session cookie for this tunnel's host. Only the tunnel owner is let in.
 
-The proxy's cookies are removed before a request is forwarded. The service gets
-``X-Prime-User-Id``, ``X-Prime-User-Name`` and ``X-Prime-User-Email`` instead.
+Prime credentials and the proxy's cookies are removed before a request is
+forwarded. The service gets ``X-Prime-User-Id``, ``X-Prime-User-Name`` and
+``X-Prime-User-Email`` instead.
 
 Needs the ``protect`` extra: ``pip install 'prime-tunnel[protect]'``.
 """
@@ -46,6 +49,7 @@ logger = logging.getLogger(__name__)
 AUTH_PREFIX = "/__prime_auth"
 SESSION_COOKIE = "__prime_tunnel_session"
 LOGIN_COOKIE = "__prime_tunnel_login"
+API_KEY_HEADER = "X-Prime-Api-Key"
 PROBE_HEADER = "X-Prime-Tunnel-Probe"
 IDENTITY_HEADERS = ("X-Prime-User-Id", "X-Prime-User-Name", "X-Prime-User-Email")
 
@@ -64,6 +68,9 @@ _SESSION_TTL = 12 * 3600
 _LOGIN_TTL = 600.0
 _LOGIN_MAX = 200
 _LOGIN_POLL_MIN_INTERVAL = 2.0
+_KEY_CACHE_TTL = 60.0
+_KEY_CACHE_DENY_TTL = 10.0
+_KEY_CACHE_MAX = 1000
 
 
 @dataclass(frozen=True)
@@ -176,6 +183,7 @@ class AuthProxy:
         self.probe_token = secrets.token_urlsafe(32)
         self._secret = secrets.token_bytes(32)
         self._logins: dict[str, _PendingLogin] = {}
+        self._key_cache: dict[str, tuple[Optional[PrimeUser], bool, float]] = {}
         self._runner: Optional[web.AppRunner] = None
         self._session: Optional[aiohttp.ClientSession] = None
 
@@ -246,6 +254,28 @@ class AuthProxy:
             samesite="Lax",
         )
 
+    # -- API keys --------------------------------------------------------------
+
+    def _allowed(self, user: PrimeUser) -> bool:
+        return user.user_id == self.owner.user_id
+
+    async def _check_key(self, api_key: str) -> tuple[Optional[PrimeUser], bool]:
+        """(user, allowed) for an API key, cached briefly to spare a whoami per request."""
+        digest = hashlib.sha256(api_key.encode()).hexdigest()
+        now = time.monotonic()
+        cached = self._key_cache.get(digest)
+        if cached and cached[2] > now:
+            return cached[0], cached[1]
+        user = await self.api.whoami(api_key)
+        allowed = user is not None and self._allowed(user)
+        if len(self._key_cache) >= _KEY_CACHE_MAX:
+            self._key_cache = {k: v for k, v in self._key_cache.items() if v[2] > now}
+            if len(self._key_cache) >= _KEY_CACHE_MAX:
+                self._key_cache.clear()
+        ttl = _KEY_CACHE_TTL if allowed else _KEY_CACHE_DENY_TTL
+        self._key_cache[digest] = (user, allowed, now + ttl)
+        return user, allowed
+
     # -- requests --------------------------------------------------------------
 
     async def _handle(self, request: web.Request) -> web.StreamResponse:
@@ -253,12 +283,43 @@ class AuthProxy:
             return await self._handle_auth(request)
         if hmac.compare_digest(request.headers.get(PROBE_HEADER, ""), self.probe_token):
             return await self._forward(request, None)
+
+        api_key = request.headers.get(API_KEY_HEADER, "").strip()
+        if not api_key:
+            auth = request.headers.get("Authorization", "")
+            if auth[:7].lower() == "bearer ":
+                api_key = auth[7:].strip()
+                # The bearer token was for us; don't pass the key on to the service.
+                request["strip_authorization"] = True
+
         user = self._read_session(request.cookies.get(SESSION_COOKIE))
-        if user is not None:
+        if user is not None and not request.headers.get(API_KEY_HEADER):
+            # A browser with a session may send its own Authorization header to the
+            # service; leave that alone.
+            request.pop("strip_authorization", None)
             return await self._forward(request, user)
+
+        if api_key:
+            try:
+                user, allowed = await self._check_key(api_key)
+            except httpx.HTTPError as e:
+                logger.warning("Prime API unreachable while checking a key: %s", e)
+                return web.json_response(
+                    {"detail": "Could not reach Prime to check credentials"}, status=503
+                )
+            if allowed:
+                return await self._forward(request, user)
+            if user is None:
+                return web.json_response({"detail": "Invalid Prime API key"}, status=401)
+            return web.json_response(
+                {"detail": "This Prime user has no access to this tunnel"}, status=403
+            )
+
         if request.method in ("GET", "HEAD") and "text/html" in request.headers.get("Accept", ""):
             raise web.HTTPFound(f"{AUTH_PREFIX}/login?next={quote(request.path_qs, safe='')}")
-        return web.json_response({"detail": "Prime sign-in required"}, status=401)
+        resp = web.json_response({"detail": "Prime authentication required"}, status=401)
+        resp.headers["WWW-Authenticate"] = 'Bearer realm="prime-tunnel"'
+        return resp
 
     async def _handle_auth(self, request: web.Request) -> web.StreamResponse:
         action = request.path[len(AUTH_PREFIX) :].strip("/")
@@ -334,7 +395,7 @@ class AuthProxy:
                 login.expired = True
                 return
             login.user = user
-            login.denied = user.user_id != self.owner.user_id
+            login.denied = not self._allowed(user)
 
     async def _poll(self, request: web.Request) -> web.StreamResponse:
         login_id = request.cookies.get(LOGIN_COOKIE, "")
@@ -362,9 +423,10 @@ class AuthProxy:
     # -- forwarding ------------------------------------------------------------
 
     def _upstream_headers(self, request: web.Request, user: Optional[PrimeUser]) -> dict[str, str]:
-        drop = (
-            _HOP_BY_HOP | {PROBE_HEADER.lower(), "cookie"} | {h.lower() for h in IDENTITY_HEADERS}
-        )
+        drop = _HOP_BY_HOP | {API_KEY_HEADER.lower(), PROBE_HEADER.lower(), "cookie"}
+        drop |= {h.lower() for h in IDENTITY_HEADERS}
+        if request.get("strip_authorization"):
+            drop.add("authorization")
         headers = {k: v for k, v in request.headers.items() if k.lower() not in drop}
         cookies = [
             f"{k}={v}"

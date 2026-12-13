@@ -74,7 +74,16 @@ async with Tunnel(local_port=8765, protect=True) as tunnel:
 prime tunnel start --port 8765 --protect
 ```
 
-Visitors see a sign-in page. "Continue with Prime Intellect" opens the same
+API clients send a Prime API key, as `X-Prime-Api-Key: <key>` or
+`Authorization: Bearer <key>`. Without one they get `401`; a key whose user is
+not allowed gets `403`. The key is removed before the request reaches your
+service.
+
+```bash
+curl -H "X-Prime-Api-Key: $PRIME_API_KEY" https://<tunnel-url>/
+```
+
+In a browser, visitors see a sign-in page. "Continue with Prime Intellect" opens the same
 approval page as `prime login`; after approving, the tab continues by itself
 with a 12-hour session for that tunnel. `/__prime_auth/logout` ends it.
 

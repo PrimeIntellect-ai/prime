@@ -16,6 +16,7 @@ from two spellings that parse to the same values: tz-aware datetimes end in
 ``1e+16``).
 """
 
+import sys
 from typing import Any
 
 import msgspec.json
@@ -27,11 +28,13 @@ _NARROW_FLOATS = ("float16", "float32")
 
 
 def _enc_hook(value: Any) -> Any:
-    # Duck-typed rather than isinstance against numpy: arrays and scalars both
-    # carry `dtype` and `tolist`, so numpy stays an optional dependency and
-    # never has to be imported here.
-    dtype = getattr(value, "dtype", None)
-    if dtype is not None and hasattr(value, "tolist"):
+    # Looked up in sys.modules rather than imported: a numpy value cannot exist
+    # unless numpy is already loaded, so it stays an optional dependency. The
+    # isinstance check (not duck typing on `dtype`/`tolist`) keeps pandas
+    # objects and tensors raising TypeError, as orjson did.
+    numpy = sys.modules.get("numpy")
+    if numpy is not None and isinstance(value, (numpy.ndarray, numpy.generic)):
+        dtype = value.dtype
         if dtype.kind == "M":
             return value.astype("datetime64[us]").tolist()
         if dtype.name in _NARROW_FLOATS:

@@ -134,6 +134,28 @@ def test_numpy_arrays_and_scalars() -> None:
     assert encode({"v": numpy.bool_(True)}) == b'{"v":true}'
 
 
+class _ArrayLike:
+    """Stands in for a tensor: a `dtype` and `tolist` but not a numpy type."""
+
+    dtype = object()
+
+    def tolist(self):
+        return [1, 2]
+
+
+def test_array_likes_that_are_not_numpy_raise_type_error() -> None:
+    with pytest.raises(TypeError):
+        encode({"v": _ArrayLike()})
+
+
+def test_pandas_objects_raise_type_error() -> None:
+    pandas = pytest.importorskip("pandas")
+    with pytest.raises(TypeError):
+        encode({"v": pandas.Series([1, 2], index=["a", "b"])})
+    with pytest.raises(TypeError):
+        encode({"v": pandas.Index([1, 2])})
+
+
 def test_numpy_non_finite_values_become_null() -> None:
     numpy = pytest.importorskip("numpy")
     value = numpy.array([1.5, numpy.nan, numpy.inf])

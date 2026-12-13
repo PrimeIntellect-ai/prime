@@ -24,10 +24,15 @@ from prime_tunnel.exceptions import TunnelAuthError, TunnelError
 
 OWNER_KEY = "key-owner"
 STRANGER_KEY = "key-stranger"
+TEAMMATE_KEY = "key-teammate"
+FRIEND_KEY = "key-friend"
 USERS = {
     OWNER_KEY: {"id": "u-owner", "name": "Owner", "email": "owner@example.com"},
+    TEAMMATE_KEY: {"id": "u-mate", "name": "Mate", "email": "mate@example.com"},
+    FRIEND_KEY: {"id": "u-friend", "name": "Friend", "email": "Friend@Example.com"},
     STRANGER_KEY: {"id": "u-stranger", "name": "Stranger", "email": "s@example.com"},
 }
+TEAMS = {OWNER_KEY: ["team-1"], TEAMMATE_KEY: ["team-1"]}
 
 
 class FakePrime:
@@ -40,6 +45,7 @@ class FakePrime:
     def app(self) -> web.Application:
         app = web.Application()
         app.router.add_get("/api/v1/user/whoami", self.whoami)
+        app.router.add_get("/api/v1/user/teams", self.teams)
         app.router.add_post("/api/v1/auth_challenge/generate", self.generate)
         app.router.add_get("/api/v1/auth_challenge/status", self.status)
         return app
@@ -51,6 +57,12 @@ class FakePrime:
         if user is None:
             return web.json_response({"detail": "unauthorized"}, status=401)
         return web.json_response({"data": user})
+
+    async def teams(self, request):
+        teams = TEAMS.get(request.headers.get("Authorization", "").removeprefix("Bearer "), [])
+        return web.json_response(
+            {"data": [{"teamId": t} for t in teams], "total_count": len(teams)}
+        )
 
     async def generate(self, request):
         body = await request.json()
@@ -99,6 +111,7 @@ async def env(monkeypatch):
     await prime_server.start_server()
     await upstream_server.start_server()
     base = str(prime_server.make_url("")).rstrip("/")
+    fake.base, fake.upstream_port = base, upstream_server.port
     proxy = await start_auth_proxy(
         upstream_port=upstream_server.port,
         owner_api_key=OWNER_KEY,
@@ -179,6 +192,47 @@ async def test_key_checks_are_cached(env):
         async with session.get(url(proxy), headers={"X-Prime-Api-Key": OWNER_KEY}) as r:
             assert r.status == 200
     assert fake.whoami_calls == before + 1
+
+
+async def _status_for(fake, session, keys, **policy):
+    proxy = await start_auth_proxy(
+        upstream_port=fake.upstream_port,
+        owner_api_key=OWNER_KEY,
+        base_url=fake.base,
+        frontend_url="https://app.example.com",
+        secure_cookies=False,
+        **policy,
+    )
+    try:
+        statuses = {}
+        for key in keys:
+            async with session.get(url(proxy), headers={"X-Prime-Api-Key": key}) as r:
+                statuses[key] = r.status
+        return statuses
+    finally:
+        await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_team_members_and_listed_users_are_allowed(env):
+    fake, _, session, _ = env
+    keys = [OWNER_KEY, TEAMMATE_KEY, FRIEND_KEY, STRANGER_KEY]
+    statuses = await _status_for(
+        fake, session, keys, team_id="team-1", allowed_users=["friend@example.com"]
+    )
+    assert statuses == {OWNER_KEY: 200, TEAMMATE_KEY: 200, FRIEND_KEY: 200, STRANGER_KEY: 403}
+
+
+@pytest.mark.asyncio
+async def test_without_team_teammates_are_not_allowed(env):
+    fake, _, session, _ = env
+    assert await _status_for(fake, session, [TEAMMATE_KEY]) == {TEAMMATE_KEY: 403}
+
+
+@pytest.mark.asyncio
+async def test_allow_all_lets_any_prime_user_in(env):
+    fake, _, session, _ = env
+    assert await _status_for(fake, session, [STRANGER_KEY], allow_all=True) == {STRANGER_KEY: 200}
 
 
 @pytest.mark.asyncio
@@ -293,6 +347,8 @@ def test_protect_cannot_be_combined_with_basic_auth():
 
     with pytest.raises(TunnelError):
         Tunnel(local_port=8000, protect=True, http_user="alice")
+    with pytest.raises(TunnelError):
+        Tunnel(local_port=8000, allowed_users=["a@example.com"])
 
 
 @pytest.mark.asyncio
@@ -324,7 +380,7 @@ async def test_protected_tunnel_points_frpc_at_proxy(env, monkeypatch, tmp_path)
         assert f"localPort = {tunnel._proxy.port}" in content
         assert 'localIP = "127.0.0.1"' in content
         assert tunnel._proxy.upstream_port == 8080
-        assert tunnel._proxy.owner.user_id == "u-owner"
+        assert tunnel._proxy.policy.owner_user_id == "u-owner"
         assert tunnel._probe_headers() == {PROBE_HEADER: tunnel._proxy.probe_token}
     finally:
         tunnel._tunnel_info = None

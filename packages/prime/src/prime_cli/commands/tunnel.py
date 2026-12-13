@@ -70,14 +70,28 @@ def start_tunnel(
         "--protect",
         help=(
             "Require Prime auth. Browsers sign in with Prime; API clients send a Prime "
-            "API key (X-Prime-Api-Key or Authorization: Bearer). Only you are let in."
+            "API key (X-Prime-Api-Key or Authorization: Bearer). Allows you and, for "
+            "team tunnels, team members."
         ),
+    ),
+    allow: Optional[List[str]] = typer.Option(
+        None,
+        "--allow",
+        help="With --protect: also allow this Prime user (ID or email). Repeatable.",
+    ),
+    allow_all_users: bool = typer.Option(
+        False,
+        "--allow-all-users",
+        help="With --protect: allow any signed-in Prime user.",
     ),
 ) -> None:
     """Start a tunnel to expose a local port."""
 
     if protect and auth is not None:
         console.print("[red]--protect and --auth cannot be combined[/red]", style="bold")
+        raise typer.Exit(1)
+    if (allow or allow_all_users) and not protect:
+        console.print("[red]--allow and --allow-all-users need --protect[/red]", style="bold")
         raise typer.Exit(1)
 
     http_user: Optional[str] = None
@@ -91,7 +105,7 @@ def start_tunnel(
             raise typer.Exit(1)
 
     async def run_tunnel():
-        from prime_tunnel import Tunnel
+        from prime_tunnel import Config, Tunnel
         from prime_tunnel.exceptions import (
             TunnelConnectionError,
             TunnelLimitReachedError,
@@ -104,7 +118,11 @@ def start_tunnel(
             team_id=team_id,
             labels=labels,
             http_user=http_user,
-            **({"protect": True} if protect else {}),
+            **(
+                {"protect": True, "allowed_users": allow, "allow_all_prime_users": allow_all_users}
+                if protect
+                else {}
+            ),
         )
 
         shutdown_event = asyncio.Event()
@@ -134,7 +152,15 @@ def start_tunnel(
                     "cannot be retrieved later[/yellow]"
                 )
             if protect:
-                console.print("[bold]Protected:[/bold] Prime sign-in required (only you)")
+                if allow_all_users:
+                    who = "any signed-in Prime user"
+                else:
+                    who = "you"
+                    if team_id or Config().team_id:
+                        who += ", your team"
+                    if allow:
+                        who += ", " + ", ".join(allow)
+                console.print(f"[bold]Protected:[/bold] Prime auth required ({who})")
                 console.print(
                     "[dim]API clients: send 'X-Prime-Api-Key: <key>' or "
                     "'Authorization: Bearer <key>'.[/dim]"

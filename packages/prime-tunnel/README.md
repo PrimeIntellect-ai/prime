@@ -58,6 +58,47 @@ If your service itself is down, nothing is restarted. If the tunnel was deleted
 or expired, the task raises `TunnelGoneError`, and you need a new tunnel with a
 new URL. Cancel the task to stop watching.
 
+## Protected tunnels
+
+By default a tunnel URL is open to anyone. With `protect=True`, every request
+needs a Prime identity. It needs the `protect` extra
+(`pip install 'prime-tunnel[protect]'`, already included with the `prime` CLI):
+
+```python
+async with Tunnel(local_port=8765, protect=True) as tunnel:
+    print(tunnel.url)
+```
+
+- **API clients** send a Prime API key, as `X-Prime-Api-Key: <key>` or
+  `Authorization: Bearer <key>`. Without one they get `401`. A key whose user
+  is not allowed gets `403`.
+- **Browsers** are sent to a sign-in page. "Continue with Prime" opens the
+  same approval page as `prime login`: if the visitor is already signed in to
+  the platform they only approve, otherwise they sign in first. The tunnel tab
+  then continues by itself. The session lasts 12 hours, on that tunnel only.
+  `/__prime_auth/logout` ends it.
+
+Allowed: the tunnel owner (the API key the tunnel runs with) and, for a team
+tunnel, the team's members. Add people with `allowed_users=["id-or-email", ...]`,
+or let in every signed-in Prime user with `allow_all_prime_users=True`.
+
+The service behind the tunnel never sees Prime credentials. It gets
+`X-Prime-User-Id`, `X-Prime-User-Name` and `X-Prime-User-Email` for the caller
+instead (any copies the client sent are removed first).
+
+This works without changes to the tunnel service: a small auth proxy runs in
+the same process as the tunnel, and frpc forwards to it instead of to your
+port. Paths under `/__prime_auth/` are used by the proxy and never reach your
+service. A browser sign-in creates an API key for the visitor, as `prime login`
+does. The proxy uses it once to learn who signed in and does not keep it.
+
+```bash
+prime tunnel start --port 8765 --protect
+prime tunnel start --port 8765 --protect --allow alice@example.com
+prime tunnel start --port 8765 --protect --allow-all-users
+curl -H "X-Prime-Api-Key: $PRIME_API_KEY" https://<tunnel-url>/
+```
+
 ## CLI Usage
 
 ```bash

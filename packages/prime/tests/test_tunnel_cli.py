@@ -25,7 +25,7 @@ def test_prime_requires_runtime_sdks_with_cli_feature_support() -> None:
     assert "prime-sandboxes>=0.5.26" in pyproject["project"]["dependencies"]
     assert "prime-evals>=0.2.4" in pyproject["project"]["dependencies"]
     assert "prime-traces>=0.0.10" in pyproject["project"]["dependencies"]
-    assert "prime-tunnel>=0.1.11" in pyproject["project"]["dependencies"]
+    assert "prime-tunnel[protect]>=0.1.19" in pyproject["project"]["dependencies"]
 
 
 def test_tunnel_start_cli_passes_labels_to_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -563,3 +563,58 @@ def test_tunnel_stop_all_requires_current_user_for_only_mine(
 
     assert result.exit_code == 1
     assert "Cannot resolve current user ID" in result.output
+
+
+def test_tunnel_start_cli_passes_protect_to_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
+    captured: dict[str, Any] = {}
+
+    class DoneEvent:
+        def is_set(self) -> bool:
+            return True
+
+        def set(self) -> None:
+            return None
+
+        async def wait(self) -> None:
+            return None
+
+    class FakeTunnel:
+        tunnel_id = "t-test123"
+        is_running = True
+        recent_output: list[str] = []
+        http_password = None
+
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+        async def start(self) -> str:
+            return "https://t-test123.example.com"
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr("prime_cli.commands.tunnel.asyncio.Event", DoneEvent)
+    monkeypatch.setattr("prime_tunnel.Tunnel", FakeTunnel)
+
+    result = runner.invoke(
+        app,
+        ["tunnel", "start", "--port", "8765", "--protect", "--allow", "a@example.com"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Prime auth required" in result.output
+    assert captured["protect"] is True
+    assert captured["allowed_users"] == ["a@example.com"]
+    assert captured["allow_all_prime_users"] is False
+
+
+def test_tunnel_start_cli_rejects_protect_with_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
+    result = runner.invoke(app, ["tunnel", "start", "--protect", "--auth", "alice"])
+    assert result.exit_code == 1
+    assert "cannot be combined" in result.output
+
+    result = runner.invoke(app, ["tunnel", "start", "--allow", "a@example.com"])
+    assert result.exit_code == 1
+    assert "need --protect" in result.output

@@ -75,8 +75,8 @@ ERROR_HINTS = {
     503: "The cluster or the team's tailnet couldn't be reached. Try again shortly.",
 }
 SCOPE_HINT = (
-    "Reservations need an API key with the clusters scope: clusters:read to list them, "
-    "clusters:write to change them."
+    "Reservations need an API key with the clusters scope: read to list them, "
+    "read and write to change them."
 )
 UNSUPPORTED_HINT = (
     "This platform can't list {what} yet, so it can't be picked interactively. Pass {flag} instead."
@@ -423,7 +423,7 @@ def reserve(
     """Reserve nodes of your team's cluster into a Kubernetes pool.
 
     In a terminal, prompts for anything not passed as a flag. Needs team admin
-    rights and an API key with the clusters:write scope.
+    rights and an API key with clusters read and write.
     """
     validate_output_format(output, console)
     err = _err_console(output)
@@ -482,6 +482,12 @@ def reserve(
         )
     existing = existing_entry["pool"] if existing_entry else None
     held: List[str] = list(existing_entry.get("nodeNames") or []) if existing_entry else []
+    if existing is not None and existing.get("releaseRequestedAt"):
+        raise _fail(
+            err,
+            f"'{existing['name']}' on this cluster is being released.",
+            "Wait until it's gone (`prime factory k8s reservations`), or pick another name.",
+        )
     if existing is not None:
         err.print(
             f"[yellow]'{escape(existing['name'])}' already exists on this cluster: "
@@ -708,7 +714,9 @@ def _reserve_command(
             continue
         member = members_by_id.get(user_id, {})
         parts += ["--member", member.get("userEmail") or user_id]
-    if me and me not in member_ids:
+    # Unknown `me`: the members were picked explicitly, so the rerun mustn't
+    # try to add the caller (or refuse because it can't identify them).
+    if not me or me not in member_ids:
         parts.append("--no-self")
     parts += ["--tailscale-credential", credential]
     if dev_operator:
@@ -843,6 +851,7 @@ def scale(
 
     Removed nodes are drained: the reservation's pods on them are evicted. In a
     terminal with no node flags, shows a checklist of the current and free nodes.
+    Needs team admin rights and an API key with clusters read and write.
     """
     validate_output_format(output, console)
     err = _err_console(output)
@@ -936,7 +945,10 @@ def release(
     output: str = OUTPUT_OPTION,
 ) -> None:
     """Release a reservation: its nodes go back to the cluster, and every
-    member's namespace is deleted with everything in it."""
+    member's namespace is deleted with everything in it.
+
+    Needs team admin rights and an API key with clusters read and write.
+    """
     validate_output_format(output, console)
     err = _err_console(output)
     team_id = _resolve_team(team, err)
@@ -980,7 +992,10 @@ def add_members(
     team: Optional[str] = TEAM_OPTION,
     output: str = OUTPUT_OPTION,
 ) -> None:
-    """Grant teammates access to a reservation."""
+    """Grant teammates access to a reservation.
+
+    Needs team admin rights and an API key with clusters read and write.
+    """
     validate_output_format(output, console)
     err = _err_console(output)
     team_id = _resolve_team(team, err)
@@ -1015,7 +1030,11 @@ def remove_member(
     yes: bool = YES_OPTION,
     output: str = OUTPUT_OPTION,
 ) -> None:
-    """Revoke a member's access. Their namespace is deleted with everything in it."""
+    """Revoke a member's access. Their namespace is deleted with everything in it.
+
+    Needs team admin rights, unless it's your own access, and an API key with
+    clusters read and write.
+    """
     validate_output_format(output, console)
     err = _err_console(output)
     team_id = _resolve_team(team, err)

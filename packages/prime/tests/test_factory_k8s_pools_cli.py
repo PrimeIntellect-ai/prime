@@ -361,6 +361,28 @@ def test_reserve_retry_resumes_with_the_reservations_own_nodes_and_tailnet(fake)
     assert call["member_user_ids"] == [ME, CAROL]
 
 
+def test_reserve_refuses_to_resume_a_reservation_being_released(fake):
+    entry = _existing()
+    entry["pool"]["releaseRequestedAt"] = "2026-12-11T00:00:00Z"
+    fake.reservations = [entry]
+    result = _run(["reserve", "exp", "--yes"])
+    assert result.exit_code == 1
+    assert "is being released" in result.clean
+    assert "resuming" not in result.clean
+    assert fake.called("reserve") == []
+
+
+def test_reserve_rerun_command_keeps_no_self_when_you_cant_be_identified(fake, monkeypatch):
+    fake.state["interactive"] = True
+    monkeypatch.setattr(pools, "Config", lambda: SimpleNamespace(team_id="team-1", user_id=None))
+    monkeypatch.setattr(pools, "APIClient", lambda: SimpleNamespace(get=lambda path: {}))
+    # nodes 1; members: carol (2); confirm.
+    result = _run(["reserve", "exp"], input="1\n2\ny\n")
+    assert result.exit_code == 0, result.clean
+    assert fake.called("reserve")[0][1]["member_user_ids"] == [CAROL]
+    assert "--member carol@acme.ai --no-self" in result.clean
+
+
 def test_reserve_retry_interactive_skips_the_node_picker(fake):
     fake.state["interactive"] = True
     fake.reservations = [_existing()]

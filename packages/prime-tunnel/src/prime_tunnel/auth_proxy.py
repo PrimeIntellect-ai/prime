@@ -5,7 +5,7 @@ their Prime API key, as ``X-Prime-Api-Key: <key>`` or ``Authorization: Bearer
 <key>``, checked with ``/user/whoami``. A browser without a session is sent to a
 sign-in page that uses the same approval flow as
 ``prime login``: the visitor approves on the Prime platform, and the proxy sets a
-session cookie for this tunnel's host. Only the tunnel owner is let in.
+session cookie for this tunnel's host. Who is let in is an ``AccessPolicy``.
 
 Prime credentials and the proxy's cookies are removed before a request is
 forwarded. The service gets ``X-Prime-User-Id``, ``X-Prime-User-Name`` and
@@ -27,7 +27,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -80,6 +80,37 @@ class PrimeUser:
     email: Optional[str] = None
 
 
+class AccessPolicy:
+    """Who may use a protected tunnel.
+
+    Allowed: the owner, anyone listed in ``allowed_users`` (user IDs or emails),
+    members of ``team_id``, or every Prime user when ``allow_all`` is set.
+    """
+
+    def __init__(
+        self,
+        owner_user_id: str,
+        team_id: Optional[str] = None,
+        allowed_users: Optional[Iterable[str]] = None,
+        allow_all: bool = False,
+    ):
+        self.owner_user_id = owner_user_id
+        self.team_id = team_id
+        self.allowed_users = {u.strip().lower() for u in (allowed_users or []) if u.strip()}
+        self.allow_all = allow_all
+
+    async def permits(self, user: PrimeUser, api: "PrimeAPI", api_key: str) -> bool:
+        if self.allow_all or user.user_id == self.owner_user_id:
+            return True
+        if user.user_id.lower() in self.allowed_users:
+            return True
+        if user.email and user.email.lower() in self.allowed_users:
+            return True
+        if self.team_id:
+            return self.team_id in await api.team_ids(api_key)
+        return False
+
+
 class ChallengeExpired(Exception):
     """The platform no longer knows the sign-in challenge."""
 
@@ -107,6 +138,26 @@ class PrimeAPI:
         if not data.get("id"):
             return None
         return PrimeUser(str(data["id"]), data.get("name"), data.get("email"))
+
+    async def team_ids(self, api_key: str) -> set[str]:
+        """IDs of the teams the key's user belongs to."""
+        ids: set[str] = set()
+        offset, limit = 0, 100
+        while True:
+            r = await self._client.get(
+                f"{self.base_url}/api/v1/user/teams",
+                params={"offset": offset, "limit": limit},
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            if r.status_code in (401, 403):
+                return ids
+            r.raise_for_status()
+            body = r.json()
+            batch = body.get("data") or []
+            ids.update(str(t["teamId"]) for t in batch if t.get("teamId"))
+            offset += limit
+            if not batch or offset >= body.get("total_count", 0):
+                return ids
 
     async def create_challenge(self, public_pem: str) -> tuple[str, str]:
         """Start a sign-in approval. Returns (challenge code, status token)."""
@@ -166,7 +217,7 @@ class AuthProxy:
     def __init__(
         self,
         upstream_port: int,
-        owner: PrimeUser,
+        policy: AccessPolicy,
         api: PrimeAPI,
         frontend_url: str,
         upstream_host: str = "127.0.0.1",
@@ -174,7 +225,7 @@ class AuthProxy:
     ):
         self.upstream_port = upstream_port
         self.upstream_host = upstream_host
-        self.owner = owner
+        self.policy = policy
         self.api = api
         self.frontend_url = frontend_url.rstrip("/")
         self.secure_cookies = secure_cookies
@@ -256,9 +307,6 @@ class AuthProxy:
 
     # -- API keys --------------------------------------------------------------
 
-    def _allowed(self, user: PrimeUser) -> bool:
-        return user.user_id == self.owner.user_id
-
     async def _check_key(self, api_key: str) -> tuple[Optional[PrimeUser], bool]:
         """(user, allowed) for an API key, cached briefly to spare a whoami per request."""
         digest = hashlib.sha256(api_key.encode()).hexdigest()
@@ -267,7 +315,7 @@ class AuthProxy:
         if cached and cached[2] > now:
             return cached[0], cached[1]
         user = await self.api.whoami(api_key)
-        allowed = user is not None and self._allowed(user)
+        allowed = user is not None and await self.policy.permits(user, self.api, api_key)
         if len(self._key_cache) >= _KEY_CACHE_MAX:
             self._key_cache = {k: v for k, v in self._key_cache.items() if v[2] > now}
             if len(self._key_cache) >= _KEY_CACHE_MAX:
@@ -395,7 +443,7 @@ class AuthProxy:
                 login.expired = True
                 return
             login.user = user
-            login.denied = not self._allowed(user)
+            login.denied = not await self.policy.permits(user, self.api, api_key)
 
     async def _poll(self, request: web.Request) -> web.StreamResponse:
         login_id = request.cookies.get(LOGIN_COOKIE, "")
@@ -534,6 +582,9 @@ async def start_auth_proxy(
     base_url: str,
     frontend_url: str,
     upstream_host: str = "127.0.0.1",
+    team_id: Optional[str] = None,
+    allowed_users: Optional[Iterable[str]] = None,
+    allow_all: bool = False,
     secure_cookies: bool = True,
 ) -> AuthProxy:
     """Identify the owner from their API key and start an AuthProxy on a free local port."""
@@ -546,9 +597,10 @@ async def start_auth_proxy(
     if owner is None:
         await api.close()
         raise TunnelAuthError("API key unauthorized. Check PRIME_API_KEY.")
+    policy = AccessPolicy(owner.user_id, team_id, allowed_users, allow_all)
     proxy = AuthProxy(
         upstream_port,
-        owner,
+        policy,
         api,
         frontend_url,
         upstream_host=upstream_host,

@@ -60,9 +60,8 @@ new URL. Cancel the task to stop watching.
 
 ## Protected tunnels
 
-By default a tunnel URL is open to anyone. With `protect=True`, visitors must
-sign in with Prime Intellect, and only the tunnel owner (the account whose API
-key runs the tunnel) is let in. It needs the `protect` extra
+By default a tunnel URL is open to anyone. With `protect=True`, every request
+needs a Prime identity. It needs the `protect` extra
 (`pip install 'prime-tunnel[protect]'`, already included with the `prime` CLI):
 
 ```python
@@ -82,6 +81,11 @@ service.
 ```bash
 curl -H "X-Prime-Api-Key: $PRIME_API_KEY" https://<tunnel-url>/
 ```
+
+Allowed: the tunnel owner (the account whose API key runs the tunnel) and, for
+a team tunnel, the team's members. Add people with
+`allowed_users=["id-or-email", ...]` (`--allow`), or let in every signed-in
+Prime user with `allow_all_prime_users=True` (`--allow-all-users`).
 
 In a browser, visitors see a sign-in page. "Continue with Prime Intellect" opens the same
 approval page as `prime login`; after approving, the tab continues by itself

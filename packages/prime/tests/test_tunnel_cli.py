@@ -597,11 +597,17 @@ def test_tunnel_start_cli_passes_protect_to_sdk(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("prime_cli.commands.tunnel.asyncio.Event", DoneEvent)
     monkeypatch.setattr("prime_tunnel.Tunnel", FakeTunnel)
 
-    result = runner.invoke(app, ["tunnel", "start", "--port", "8765", "--protect"])
+    result = runner.invoke(
+        app,
+        ["tunnel", "start", "--port", "8765", "--protect", "--allow", "a@example.com"],
+    )
 
     assert result.exit_code == 0, result.output
-    assert "Prime sign-in required" in result.output
+    assert "Prime auth required" in result.output
+    assert "a@example.com" in result.output
     assert captured["protect"] is True
+    assert captured["allowed_users"] == ["a@example.com"]
+    assert captured["allow_all_prime_users"] is False
 
 
 def test_tunnel_start_cli_rejects_protect_with_auth(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -609,3 +615,7 @@ def test_tunnel_start_cli_rejects_protect_with_auth(monkeypatch: pytest.MonkeyPa
     result = runner.invoke(app, ["tunnel", "start", "--protect", "--auth", "alice"])
     assert result.exit_code == 1
     assert "cannot be combined" in result.output
+
+    result = runner.invoke(app, ["tunnel", "start", "--allow", "a@example.com"])
+    assert result.exit_code == 1
+    assert "need --protect" in result.output

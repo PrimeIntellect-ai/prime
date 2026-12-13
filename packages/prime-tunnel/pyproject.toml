@@ -33,7 +33,14 @@ Documentation = "https://github.com/PrimeIntellect-ai/prime/tree/main/packages/p
 Repository = "https://github.com/PrimeIntellect-ai/prime.git"
 
 [project.optional-dependencies]
+# Auth proxy for protected tunnels (Tunnel(protect=True), `prime tunnel start --protect`)
+protect = [
+    "aiohttp>=3.9.0",
+    "cryptography>=42.0.0",
+]
 dev = [
+    "aiohttp>=3.9.0",
+    "cryptography>=42.0.0",
     "pytest>=7.0.0",
     "pytest-xdist>=3.0.0",
     "pytest-asyncio>=0.23.0",

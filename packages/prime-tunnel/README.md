@@ -58,6 +58,34 @@ If your service itself is down, nothing is restarted. If the tunnel was deleted
 or expired, the task raises `TunnelGoneError`, and you need a new tunnel with a
 new URL. Cancel the task to stop watching.
 
+## Protected tunnels
+
+By default a tunnel URL is open to anyone. With `protect=True`, visitors must
+sign in with Prime Intellect, and only the tunnel owner (the account whose API
+key runs the tunnel) is let in. It needs the `protect` extra
+(`pip install 'prime-tunnel[protect]'`, already included with the `prime` CLI):
+
+```python
+async with Tunnel(local_port=8765, protect=True) as tunnel:
+    print(tunnel.url)
+```
+
+```bash
+prime tunnel start --port 8765 --protect
+```
+
+Visitors see a sign-in page. "Continue with Prime Intellect" opens the same
+approval page as `prime login`; after approving, the tab continues by itself
+with a 12-hour session for that tunnel. `/__prime_auth/logout` ends it.
+
+A small auth proxy runs in the same process as the tunnel, and frpc forwards to
+it instead of to your port, so the tunnel service needs no changes. Paths under
+`/__prime_auth/` never reach your service. The service gets `X-Prime-User-Id`,
+`X-Prime-User-Name` and `X-Prime-User-Email` for the signed-in user, and never
+sees the proxy's cookies. The approval creates an API key for the visitor, as
+`prime login` does; the proxy uses it once to learn who signed in and does not
+keep it.
+
 ## CLI Usage
 
 ```bash

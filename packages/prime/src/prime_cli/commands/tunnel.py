@@ -65,8 +65,17 @@ def start_tunnel(
             "a strong password is auto-generated and shown once on start."
         ),
     ),
+    protect: bool = typer.Option(
+        False,
+        "--protect",
+        help="Require Prime sign-in in the browser. Only you (the tunnel owner) are let in.",
+    ),
 ) -> None:
     """Start a tunnel to expose a local port."""
+
+    if protect and auth is not None:
+        console.print("[red]--protect and --auth cannot be combined[/red]", style="bold")
+        raise typer.Exit(1)
 
     http_user: Optional[str] = None
     if auth is not None:
@@ -92,6 +101,7 @@ def start_tunnel(
             team_id=team_id,
             labels=labels,
             http_user=http_user,
+            **({"protect": True} if protect else {}),
         )
 
         shutdown_event = asyncio.Event()
@@ -120,6 +130,8 @@ def start_tunnel(
                     "[yellow]Save this password - it is shown only once and "
                     "cannot be retrieved later[/yellow]"
                 )
+            if protect:
+                console.print("[bold]Protected:[/bold] Prime sign-in required (only you)")
             console.print(f"\n[dim]Forwarding to localhost:{port}[/dim]")
             console.print("[dim]Press Ctrl+C to stop the tunnel[/dim]\n")
 

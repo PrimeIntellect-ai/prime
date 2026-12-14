@@ -37,7 +37,14 @@ def write_osc52(text: str, stream: Optional[TextIO] = None) -> bool:
     return True
 
 
+def is_ssh_session() -> bool:
+    return any(os.environ.get(name) for name in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"))
+
+
 def local_clipboard_commands() -> List[List[str]]:
+    # Over SSH these tools fill the remote host's clipboard, not the user's.
+    if is_ssh_session():
+        return []
     candidates: List[List[str]] = []
     if sys.platform == "darwin":
         candidates.append(["pbcopy"])

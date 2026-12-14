@@ -1,9 +1,10 @@
 import base64
 import io
 import os
+import signal
 import subprocess
 import sys
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, Iterator, List, TextIO, Tuple
 
 import pytest
 from prime_cli.commands import login as login_cmd
@@ -21,6 +22,15 @@ TEST_ENV = {
     "PRIME_DISABLE_VERSION_CHECK": "1",
 }
 URL = "https://app.primeintellect.ai/dashboard/tokens/challenge?code=abc"
+
+
+SSH_VARS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+
+
+@pytest.fixture(autouse=True)
+def no_ssh(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in SSH_VARS:
+        monkeypatch.delenv(name, raising=False)
 
 
 class FakeStream(io.StringIO):
@@ -100,6 +110,23 @@ def test_local_clipboard_commands_skips_missing_tools(monkeypatch: pytest.Monkey
     )
 
     assert clipboard.local_clipboard_commands() == [["xsel", "--clipboard", "--input"]]
+
+
+@pytest.mark.parametrize("ssh_var", SSH_VARS)
+def test_ssh_session_uses_terminal_clipboard_only(
+    monkeypatch: pytest.MonkeyPatch, ssh_var: str
+) -> None:
+    monkeypatch.setattr(clipboard.sys, "platform", "darwin")
+    monkeypatch.setenv(ssh_var, "10.0.0.1 22 10.0.0.2 22")
+    monkeypatch.setattr(clipboard.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        clipboard.subprocess, "run", lambda *_a, **_kw: pytest.fail("ran a host tool over SSH")
+    )
+    stream = FakeStream(tty=True)
+
+    assert clipboard.local_clipboard_commands() == []
+    assert clipboard.copy_to_clipboard(URL, stream) is CopyResult.TERMINAL
+    assert stream.getvalue() == clipboard.osc52_sequence(URL)
 
 
 def _fake_run(outcomes: Dict[str, Any], calls: List[Dict[str, Any]]) -> Callable[..., Any]:
@@ -216,6 +243,99 @@ def test_key_listener_reads_keys_from_tty_and_restores_mode() -> None:
         stdin.close()
         os.close(slave)
         os.close(master)
+
+
+@pytest.fixture
+def pty_stdin() -> Iterator[Tuple[int, int, TextIO]]:
+    if sys.platform == "win32":
+        pytest.skip("uses a POSIX pseudo-terminal")
+    import pty
+
+    master, slave = pty.openpty()
+    stdin = os.fdopen(slave, "r", closefd=False)
+    try:
+        yield master, slave, stdin
+    finally:
+        stdin.close()
+        os.close(slave)
+        os.close(master)
+
+
+def test_key_listener_discards_unread_keys_on_stop(pty_stdin: Tuple[int, int, TextIO]) -> None:
+    import select
+
+    master, slave, stdin = pty_stdin
+    listener = KeyListener(stdin=stdin, stdout=stdin)
+    assert listener.start() is True
+
+    os.write(master, b"c")
+    listener.stop()
+
+    assert select.select([slave], [], [], 0.1)[0] == []
+
+
+def test_key_listener_retries_interrupted_restore(
+    pty_stdin: Tuple[int, int, TextIO], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import termios
+
+    _master, slave, stdin = pty_stdin
+    original = termios.tcgetattr(slave)
+    listener = KeyListener(stdin=stdin, stdout=stdin)
+    assert listener.start() is True
+
+    real_tcsetattr = termios.tcsetattr
+    calls: List[int] = []
+
+    def interrupted_once(fd: int, when: int, mode: Any) -> None:
+        calls.append(fd)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        real_tcsetattr(fd, when, mode)
+
+    monkeypatch.setattr(keys.termios, "tcsetattr", interrupted_once)
+    with pytest.raises(KeyboardInterrupt):
+        listener.stop()
+    assert listener.active is True
+
+    listener.stop()
+
+    assert listener.active is False
+    assert termios.tcgetattr(slave) == original
+
+
+def test_key_listener_restores_mode_on_sigterm(pty_stdin: Tuple[int, int, TextIO]) -> None:
+    import termios
+
+    _master, slave, stdin = pty_stdin
+    original = termios.tcgetattr(slave)
+    received: List[int] = []
+    previous = signal.signal(signal.SIGTERM, lambda signum, _frame: received.append(signum))
+    try:
+        listener = KeyListener(stdin=stdin, stdout=stdin)
+        assert listener.start() is True
+        assert signal.getsignal(signal.SIGTERM) == listener._restore_and_reraise
+
+        os.kill(os.getpid(), signal.SIGTERM)
+
+        assert received == [signal.SIGTERM]
+        assert listener.active is False
+        assert termios.tcgetattr(slave) == original
+        assert signal.getsignal(signal.SIGTERM) != listener._restore_and_reraise
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def test_key_listener_leaves_ignored_signals_alone(pty_stdin: Tuple[int, int, TextIO]) -> None:
+    _master, _slave, stdin = pty_stdin
+    previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        listener = KeyListener(stdin=stdin, stdout=stdin)
+        with listener:
+            assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, previous)
 
 
 # --- login integration -----------------------------------------------------

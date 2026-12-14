@@ -1,9 +1,11 @@
 """Read single keypresses without blocking while a command waits on something else."""
 
 import os
+import signal
 import sys
 import time
-from typing import Callable, List, Optional, TextIO
+from types import FrameType
+from typing import Any, Callable, Dict, List, Optional, TextIO
 
 if sys.platform == "win32":
     import msvcrt
@@ -13,6 +15,8 @@ else:
     import tty
 
 WINDOWS_POLL_SECONDS = 0.05
+# Signals that end the process without running `finally`, so cbreak mode would outlive it.
+RESTORE_ON_SIGNALS = ("SIGTERM", "SIGHUP")
 
 
 def is_interactive(stdin: Optional[TextIO] = None, stdout: Optional[TextIO] = None) -> bool:
@@ -36,6 +40,7 @@ class KeyListener:
         self._fd: Optional[int] = None
         self._saved_mode: Optional[List] = None
         self._eof = False
+        self._previous_handlers: Dict[int, Any] = {}
         self.active = False
 
     def start(self) -> bool:
@@ -52,6 +57,7 @@ class KeyListener:
                 return False
             self._fd = fd
             self._saved_mode = saved_mode
+            self._install_signal_handlers()
         self._eof = False
         self.active = True
         return True
@@ -59,14 +65,52 @@ class KeyListener:
     def stop(self) -> None:
         if not self.active:
             return
-        self.active = False
-        if sys.platform != "win32" and self._fd is not None and self._saved_mode is not None:
+        # Stays active until the restore succeeds, so an interrupted restore (a second
+        # Ctrl+C) is retried by the caller's next stop().
+        if sys.platform == "win32":
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        elif self._fd is not None and self._saved_mode is not None:
             try:
-                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._saved_mode)
+                # TCSAFLUSH discards unread keys so they don't leak into the next prompt.
+                termios.tcsetattr(self._fd, termios.TCSAFLUSH, self._saved_mode)
             except (OSError, termios.error):
                 pass
+        self._restore_signal_handlers()
         self._fd = None
         self._saved_mode = None
+        self.active = False
+
+    def _install_signal_handlers(self) -> None:
+        for name in RESTORE_ON_SIGNALS:
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            try:
+                previous = signal.getsignal(signum)
+                if previous == signal.SIG_IGN:
+                    continue
+                signal.signal(signum, self._restore_and_reraise)
+            except (ValueError, OSError):
+                # signal.signal only works on the main thread.
+                continue
+            self._previous_handlers[signum] = previous if previous is not None else signal.SIG_DFL
+
+    def _restore_signal_handlers(self) -> None:
+        for signum, previous in self._previous_handlers.items():
+            try:
+                signal.signal(signum, previous)
+            except (ValueError, OSError, TypeError):
+                pass
+        self._previous_handlers = {}
+
+    def _restore_and_reraise(self, signum: int, frame: Optional[FrameType]) -> None:
+        previous = self._previous_handlers.get(signum, signal.SIG_DFL)
+        self.stop()
+        if callable(previous):
+            previous(signum, frame)
+        else:
+            os.kill(os.getpid(), signum)
 
     def __enter__(self) -> "KeyListener":
         self.start()

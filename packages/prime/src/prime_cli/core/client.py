@@ -219,8 +219,10 @@ class APIClient:
         params: Optional[Dict[str, Any]] = None,
         json: Optional[Dict[str, Any]] = None,
         timeout: Optional[Union[float, httpx.Timeout]] = None,
-    ) -> Dict[str, Any]:
-        """Make a request to the API"""
+        allow_list: bool = False,
+    ) -> Any:
+        """Make a request to the API. The response must be a JSON object, or
+        also a JSON array with `allow_list`."""
         self._check_auth_required()
 
         # Ensure endpoint starts with /api/v1/
@@ -252,7 +254,7 @@ class APIClient:
                     f"Expected JSON response (HTTP {response.status_code}): "
                     f"{(response.text or '').strip()[:200]}"
                 ) from e
-            if not isinstance(result, dict):
+            if not isinstance(result, dict) and not (allow_list and isinstance(result, list)):
                 raise APIError("API response was not a dictionary")
             return result
         except httpx.HTTPStatusError as e:
@@ -271,8 +273,11 @@ class APIClient:
         endpoint: str,
         params: Optional[Dict[str, Any]] = None,
         timeout: Optional[Union[float, httpx.Timeout]] = None,
-    ) -> Dict[str, Any]:
+        allow_list: bool = False,
+    ) -> Any:
         """Make a GET request to the API"""
+        if allow_list:
+            return self.request("GET", endpoint, params=params, timeout=timeout, allow_list=True)
         return self.request("GET", endpoint, params=params, timeout=timeout)
 
     def post(

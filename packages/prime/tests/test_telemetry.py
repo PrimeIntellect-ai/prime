@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import stat
@@ -412,3 +413,264 @@ class TestBackgroundDispatch:
         result = runner.invoke(app, ["config", "view"])
         assert result.exit_code == 0, result.output
         assert "Telemetry" in result.output
+
+
+class TestHelpInvocations:
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["config", "view", "--help"],
+            ["config", "view", "-h"],
+            ["sandbox", "list", "--help"],
+            ["rl", "list", "--help"],
+            ["eval", "run", "--help"],
+            # DefaultCommandGroup inserts `run` before unknown first args.
+            ["eval", "nonexistent-env", "--help"],
+            ["volumes", "ls", "--help"],
+        ],
+    )
+    def test_subcommand_help_sends_nothing(self, telemetry_home, sent, args) -> None:
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        assert sent == []
+
+    def test_group_without_args_sends_nothing(self, telemetry_home, sent) -> None:
+        runner.invoke(app, ["config"])
+        runner.invoke(app, ["volumes"])
+        assert sent == []
+
+
+class TestVersionFlag:
+    def test_context_flag_with_version(self, telemetry_home, sent, monkeypatch) -> None:
+        monkeypatch.delenv("PRIME_TELEMETRY_URL", raising=False)
+        monkeypatch.setenv("PRIME_TELEMETRY_ENABLED", "1")
+        env_dir = telemetry_home / ".prime" / "environments"
+        env_dir.mkdir(parents=True, exist_ok=True)
+        (env_dir / "staging.json").write_text(
+            json.dumps({"api_key": "staging-key", "base_url": "https://api.staging.example"})
+        )
+
+        result = runner.invoke(app, ["-c", "staging", "--version"])
+        assert result.exit_code == 0, result.output
+        assert "Prime CLI version" in result.output
+        assert "PRIME_CONTEXT" not in os.environ
+
+        url, api_key, _ = sent[0]
+        assert url == "https://api.staging.example/api/v1/cli-analytics/events"
+        assert api_key == "staging-key"
+        props = props_of(sent)
+        assert props["command_group"] == "version"
+        assert props["context_overridden"] is True
+
+    def test_unknown_command_with_v_is_not_version(self, telemetry_home, sent) -> None:
+        result = runner.invoke(app, ["nonexistent", "-v"])
+        assert result.exit_code == 2
+        assert sent == []
+
+    def test_help_with_v_is_not_version(self, telemetry_home, sent) -> None:
+        result = runner.invoke(app, ["--help", "-v"])
+        assert result.exit_code == 0
+        assert sent == []
+
+
+class TestPostCommandSnapshot:
+    def test_set_telemetry_false_sends_nothing(self, telemetry_home, sent) -> None:
+        result = runner.invoke(app, ["config", "set-telemetry", "false"])
+        assert result.exit_code == 0, result.output
+        assert sent == []
+        assert not (telemetry_home / ".prime" / "telemetry.json").exists()
+
+    def test_login_event_carries_new_api_key(
+        self, telemetry_home, sent, mock_api, monkeypatch
+    ) -> None:
+        from prime_cli.commands import login as login_mod
+
+        class FakeResponse:
+            def __init__(self, payload):
+                self.status_code = 200
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        monkeypatch.setattr(
+            login_mod.httpx,
+            "post",
+            lambda *a, **k: FakeResponse({"challenge": "c1", "status_auth_token": "t1"}),
+        )
+        monkeypatch.setattr(
+            login_mod.httpx,
+            "get",
+            lambda *a, **k: FakeResponse({"result": base64.b64encode(b"x").decode()}),
+        )
+        monkeypatch.setattr(login_mod, "decrypt_challenge_response", lambda key, data: b"fresh-key")
+        mock_api["handler"] = lambda request: httpx.Response(
+            200, json={"data": [], "total_count": 0}
+        )
+
+        result = runner.invoke(app, ["login", "--headless"])
+        assert result.exit_code == 0, result.output
+
+        _, api_key, _ = sent[0]
+        assert api_key == "fresh-key"
+        props = props_of(sent)
+        assert props["command_group"] == "login"
+        assert props["has_auth"] is True
+        assert props["auth_source"] == "config_file"
+
+    def test_logout_does_not_send_revoked_key(self, telemetry_home, sent) -> None:
+        Config().set_api_key("old-key")
+        result = runner.invoke(app, ["logout", "--yes"])
+        assert result.exit_code == 0, result.output
+
+        _, api_key, _ = sent[0]
+        assert api_key is None
+        props = props_of(sent)
+        assert props["command_group"] == "logout"
+        assert props["has_auth"] is False
+
+
+class TestCommandNames:
+    def test_volumes_ls_is_a_real_command_not_an_alias(
+        self, telemetry_home, sent, mock_api, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("PRIME_API_KEY", "test-key")
+        mock_api["handler"] = lambda request: httpx.Response(500, json={"detail": "boom"})
+
+        result = runner.invoke(app, ["volumes", "ls", "vol-1"])
+        assert result.exit_code != 0
+        props = props_of(sent)
+        assert props["command_group"] == "volumes"
+        assert props["subcommand"] == "ls"
+        assert props["used_alias"] is False
+
+    def test_volumes_list_stays_list(self, telemetry_home, sent, mock_api, monkeypatch) -> None:
+        monkeypatch.setenv("PRIME_API_KEY", "test-key")
+        mock_api["handler"] = lambda request: httpx.Response(500, json={"detail": "boom"})
+
+        result = runner.invoke(app, ["volumes", "list"])
+        assert result.exit_code != 0
+        props = props_of(sent)
+        assert props["subcommand"] == "list"
+        assert props["used_alias"] is False
+
+    def test_three_level_subcommand_is_preserved(self, telemetry_home, sent) -> None:
+        result = runner.invoke(app, ["sandbox", "checkpoint", "list", "--checkpoint-id", "ckpt-1"])
+        assert result.exit_code == 1, result.output
+        props = props_of(sent)
+        assert props["command_group"] == "sandbox"
+        assert props["subcommand"] == "checkpoint list"
+
+    def test_rl_group_alias_canonicalizes_to_train(
+        self, telemetry_home, sent, mock_api, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("PRIME_API_KEY", "test-key")
+        mock_api["handler"] = lambda request: httpx.Response(500, json={"detail": "boom"})
+
+        result = runner.invoke(app, ["rl", "list"])
+        assert result.exit_code != 0
+        props = props_of(sent)
+        assert props["command_group"] == "train"
+        assert props["subcommand"] == "list"
+        assert props["used_alias"] is True
+
+    def test_update_group_alias_canonicalizes_to_upgrade(
+        self, telemetry_home, sent, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(
+            "prime_cli.commands.upgrade.get_latest_pypi_version", lambda: __version__
+        )
+        result = runner.invoke(app, ["update"])
+        assert result.exit_code == 0, result.output
+        props = props_of(sent)
+        assert props["command_group"] == "upgrade"
+        assert "subcommand" not in props
+        assert props["used_alias"] is True
+
+    def test_kubernetes_group_alias_canonicalizes_to_k8s(self, telemetry_home, sent) -> None:
+        result = runner.invoke(app, ["factory", "kubernetes", "does-not-exist"])
+        assert result.exit_code == 2
+        props = props_of(sent)
+        assert props["command_group"] == "factory"
+        assert props["subcommand"] == "k8s"
+        assert props["used_alias"] is True
+
+    def test_default_command_group_tracks_inserted_run(
+        self, telemetry_home, sent, mock_api, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("PRIME_API_KEY", "test-key")
+        mock_api["handler"] = lambda request: httpx.Response(500, json={"detail": "boom"})
+
+        result = runner.invoke(app, ["eval", "nonexistent-env", "--hosted"])
+        assert result.exit_code != 0
+        props = props_of(sent)
+        assert props["command_group"] == "eval"
+        assert props["subcommand"] == "run"
+        assert props["used_alias"] is False
+
+
+class TestErrorReporting:
+    def test_caught_error_is_dropped_on_exit_zero(
+        self, telemetry_home, sent, mock_api, monkeypatch
+    ) -> None:
+        # set-api-key swallows the whoami 404 and still succeeds; the handled
+        # failure must not poison the success event.
+        mock_api["handler"] = lambda request: httpx.Response(404, json={"detail": "nope"})
+
+        result = runner.invoke(app, ["config", "set-api-key", "tok-404"])
+        assert result.exit_code == 0, result.output
+        props = props_of(sent)
+        assert props["success"] is True
+        assert "http_status_code" not in props
+        assert "error_category" not in props
+
+    def test_two_xx_response_clears_recorded_failure(self) -> None:
+        state = telemetry.begin_invocation([])
+        assert state is not None
+        inv, _ = state
+        telemetry.record_api_failure(404)
+        assert inv.http_status_code == 404
+        assert inv.error_category == "not_found"
+        telemetry.record_api_success()
+        assert inv.http_status_code is None
+        assert inv.error_category is None
+        telemetry.end_invocation(state, 0)
+
+
+class TestConfigViewTelemetry:
+    def test_effective_do_not_track(self, telemetry_home, sent, monkeypatch) -> None:
+        monkeypatch.setenv("DO_NOT_TRACK", "1")
+        result = runner.invoke(app, ["config", "view", "--plain"])
+        assert result.exit_code == 0, result.output
+        assert "False (DO_NOT_TRACK)" in result.output
+        assert sent == []
+
+    def test_ignored_env_value_is_not_an_override(self, telemetry_home, monkeypatch) -> None:
+        monkeypatch.setenv("DO_NOT_TRACK", "0")
+        result = runner.invoke(app, ["config", "view", "--plain"])
+        assert result.exit_code == 0, result.output
+        assert "DO_NOT_TRACK" not in result.output
+        assert "Telemetry" in result.output
+
+    def test_effective_disable_telemetry(self, telemetry_home, sent, monkeypatch) -> None:
+        monkeypatch.setenv("PRIME_DISABLE_TELEMETRY", "true")
+        result = runner.invoke(app, ["config", "view", "--plain"])
+        assert result.exit_code == 0, result.output
+        assert "False (PRIME_DISABLE_TELEMETRY)" in result.output
+        assert sent == []
+
+
+class TestSkipListPerformance:
+    def test_skip_listed_command_reads_no_config(self, telemetry_home, sent, monkeypatch) -> None:
+        reads: list = []
+        original_init = Config.__init__
+
+        def counting_init(self, *args, **kwargs):
+            reads.append(1)
+            original_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(Config, "__init__", counting_init)
+        runner.invoke(app, ["auth", "k8s-token", "--help"])
+        runner.invoke(app, ["auth", "k8s-token"])  # parse error: missing --cluster
+        assert sent == []
+        assert reads == []

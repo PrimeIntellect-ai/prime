@@ -234,7 +234,7 @@ class _PlainMixin:
         except click.ClickException as e:
             telemetry.end_invocation(state, e.exit_code)
             raise
-        except (KeyboardInterrupt, ClickAbort):
+        except (KeyboardInterrupt, ClickAbort, EOFError):
             telemetry.end_invocation(state, 130)
             raise
         except BaseException as e:
@@ -245,6 +245,8 @@ class _PlainMixin:
             return result
 
     def format_help(self, ctx, formatter):
+        # Help output means the command itself did not run; no event is sent.
+        telemetry.note_help_shown()
         note = _help_note(self, ctx)
         if not is_plain_mode():
             if note:
@@ -268,7 +270,7 @@ class _PlainTyperCommand(_PlainMixin, TyperCommand):
         telemetry.note_context(ctx, leaf=True)
         try:
             return super().invoke(ctx)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, EOFError, ClickAbort):
             telemetry.mark_interrupted()
             raise
 
@@ -288,7 +290,7 @@ class PlainAwareTyperGroup(_PlainMixin, TyperGroup):
             cmd = super().get_command(ctx, target)
             if cmd is None:
                 return None
-            telemetry.note_alias_used()
+            telemetry.note_alias_resolved(ctx, cmd_name, target)
         telemetry.note_resolved_command(ctx, cmd.name or cmd_name)
         return cmd
 
@@ -296,7 +298,7 @@ class PlainAwareTyperGroup(_PlainMixin, TyperGroup):
         telemetry.note_context(ctx, leaf=False)
         try:
             return super().invoke(ctx)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, EOFError, ClickAbort):
             telemetry.mark_interrupted()
             raise
 

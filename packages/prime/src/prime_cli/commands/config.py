@@ -11,6 +11,7 @@ from prime_cli.core import Config
 
 from ..client import APIClient, APIError
 from ..utils import PlainTyper, get_console, kube_token_cache, require_persistent_context
+from ..utils.telemetry import telemetry_env_override
 from .teams import fetch_teams
 
 app = PlainTyper(help="Configure the CLI", no_args_is_help=True)
@@ -124,10 +125,14 @@ def view() -> None:
         opt_out_label = f"{os.environ['PRIME_TRACES_OPT_OUT']} (from env var)"
     table.add_row("Traces Opt Out", opt_out_label)
 
-    # Show telemetry setting (env vars can override the stored value)
-    telemetry_label = str(settings.get("telemetry_enabled", True))
-    if _env_set("DO_NOT_TRACK", "PRIME_DISABLE_TELEMETRY", "PRIME_TELEMETRY_ENABLED"):
-        telemetry_label += " (overridden by env var)"
+    # Show the effective telemetry state; an env var only counts as an
+    # override when it actually takes effect (e.g. DO_NOT_TRACK=0 is ignored).
+    override = telemetry_env_override()
+    if override is not None:
+        value, source = override
+        telemetry_label = f"{value} ({source})"
+    else:
+        telemetry_label = str(settings.get("telemetry_enabled", True))
     table.add_row("Telemetry", telemetry_label)
 
     console.print(table)
@@ -456,10 +461,14 @@ def set_traces_opt_out(
 def set_telemetry(
     enabled: str = typer.Argument(
         ...,
-        help="Enable anonymous usage telemetry: true or false",
+        help="Enable CLI usage telemetry: true or false",
     ),
 ) -> None:
-    """Enable or disable anonymous CLI usage telemetry"""
+    """Enable or disable CLI usage telemetry.
+
+    Events are anonymous before login; once logged in, telemetry requests
+    authenticate with your API key and link to your account.
+    """
     require_persistent_context()
     value = enabled.lower()
     if value not in ("true", "false"):

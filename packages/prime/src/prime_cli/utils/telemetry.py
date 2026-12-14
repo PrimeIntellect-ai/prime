@@ -1,9 +1,11 @@
-"""Anonymous usage telemetry for the Prime CLI.
+"""Usage telemetry for the Prime CLI.
 
 One allowlisted `cli_command_executed` event is sent per CLI invocation to the
-platform's cli-analytics endpoint (agent_analytics schema v2). Telemetry never
-blocks the CLI, never changes its exit code or output, and swallows every
-error silently. Only structural, non-identifying properties are captured:
+platform's cli-analytics endpoint (agent_analytics schema v2). Events are
+anonymous before login (a random installation UUID only); once logged in, the
+request authenticates with the API key, which links events to the account.
+Telemetry never blocks the CLI, never changes its exit code or output, and
+swallows every error silently. Only structural properties are captured:
 no prompts, queries, paths, secrets, or custom URLs.
 """
 
@@ -33,6 +35,14 @@ _FALSY = {"0", "false", "no", "off"}
 # Commands that never emit telemetry: kubectl credential-plugin calls happen
 # on every kubectl request, and the volumes proxy is a long-running server.
 SKIP_COMMANDS = {("auth", "k8s-token"), ("volumes", "proxy")}
+
+# Typer groups that are registered a second time under an alias name,
+# canonicalized for analytics; keys are full typed command paths.
+GROUP_ALIASES: dict[tuple[str, ...], str] = {
+    ("rl",): "train",
+    ("update",): "upgrade",
+    ("factory", "kubernetes"): "k8s",
+}
 
 # Structural bool/int/float params captured per command group. Values of any
 # other type (strings, paths, names, prompts) are never captured.
@@ -118,8 +128,6 @@ ENRICHERS: dict[str, frozenset[str]] = {
     ),
     "factory": frozenset({"limit", "verbose", "yes"}),
 }
-ENRICHERS["rl"] = ENRICHERS["train"]
-
 _SDK_DISTRIBUTIONS = ("prime-sandboxes", "prime-evals", "prime-traces", "prime-tunnel")
 
 _HTTP_TIMEOUT = httpx.Timeout(1.5, connect=0.5)
@@ -134,6 +142,10 @@ class _Invocation:
         self.argv = argv
         self.command_parts: list[str] = []
         self.used_alias = False
+        self.alias_targets: dict[tuple[str, ...], str] = {}
+        self.help_shown = False
+        self.version_requested = False
+        self.post_snapshot_registered = False
         self.plain_mode = False
         self.output_format: Optional[str] = None
         self.params: dict[str, Any] = {}
@@ -160,15 +172,23 @@ def _flag(value: Optional[str]) -> Optional[bool]:
     return None
 
 
-def telemetry_enabled(config: Optional[Config] = None) -> bool:
-    """Effective opt-out decision; env vars beat the persisted config."""
+def telemetry_env_override() -> Optional[tuple[bool, str]]:
+    """The (value, env var name) that decides telemetry, if one takes effect."""
     if _flag(os.getenv("DO_NOT_TRACK")) is True:
-        return False
+        return False, "DO_NOT_TRACK"
     if _flag(os.getenv("PRIME_DISABLE_TELEMETRY")) is True:
-        return False
+        return False, "PRIME_DISABLE_TELEMETRY"
     explicit = _flag(os.getenv("PRIME_TELEMETRY_ENABLED"))
     if explicit is not None:
-        return explicit
+        return explicit, "PRIME_TELEMETRY_ENABLED"
+    return None
+
+
+def telemetry_enabled(config: Optional[Config] = None) -> bool:
+    """Effective opt-out decision; env vars beat the persisted config."""
+    override = telemetry_env_override()
+    if override is not None:
+        return override[0]
     # Test runs stay silent unless a test points telemetry at its own server.
     if os.getenv("PYTEST_CURRENT_TEST") and not os.getenv("PRIME_TELEMETRY_URL"):
         return False
@@ -270,11 +290,13 @@ def note_context(ctx: Any, *, leaf: bool) -> None:
         parts = str(ctx.command_path).split()[1:]
         if len(parts) >= len(inv.command_parts):
             inv.command_parts = parts
-        # Deeper contexts run after the root callback applied --context, so
-        # the latest snapshot reflects the selected context.
-        snapshot = _snapshot_config()
-        if snapshot is not None:
-            inv.config_snapshot = snapshot
+        if parts and not inv.post_snapshot_registered:
+            # Snapshot when this context closes: the command has finished by
+            # then (login/logout/set-telemetry state is final), and any
+            # --context override is still applied because the root context
+            # restores PRIME_CONTEXT only when it closes later.
+            inv.post_snapshot_registered = True
+            ctx.call_on_close(_refresh_snapshot)
         if not leaf:
             return
         from .plain import is_plain_mode
@@ -305,10 +327,51 @@ def note_resolved_command(ctx: Any, name: str) -> None:
         pass
 
 
-def note_alias_used() -> None:
+def _refresh_snapshot() -> None:
+    """Capture the post-command config state; skipped invocations do no I/O."""
+    inv = _invocation.get(None)
+    if inv is None or inv.skip or inv.help_shown:
+        return
+    try:
+        snapshot = _snapshot_config()
+        if snapshot is not None:
+            inv.config_snapshot = snapshot
+    except Exception:
+        pass
+
+
+def note_alias_resolved(ctx: Any, typed_name: str, canonical_name: str) -> None:
+    """Record a COMMAND_ALIASES resolution at its exact command path."""
+    inv = _invocation.get(None)
+    if inv is None:
+        return
+    try:
+        inv.used_alias = True
+        path = tuple(str(ctx.command_path).split()[1:]) + (typed_name,)
+        inv.alias_targets[path] = canonical_name
+    except Exception:
+        pass
+
+
+def note_help_shown() -> None:
+    """Help text was rendered: the command did not run, so send nothing."""
     inv = _invocation.get(None)
     if inv is not None:
-        inv.used_alias = True
+        inv.help_shown = True
+
+
+def note_version() -> None:
+    """The root --version flag handled this invocation."""
+    inv = _invocation.get(None)
+    if inv is None:
+        return
+    try:
+        inv.version_requested = True
+        snapshot = _snapshot_config()
+        if snapshot is not None:
+            inv.config_snapshot = snapshot
+    except Exception:
+        pass
 
 
 def mark_interrupted() -> None:
@@ -326,6 +389,15 @@ def record_api_failure(
         return
     inv.http_status_code = http_status_code
     inv.error_category = category or _category_for_status(http_status_code)
+
+
+def record_api_success() -> None:
+    """A later request succeeded: drop failures the command already handled."""
+    inv = _invocation.get(None)
+    if inv is None:
+        return
+    inv.http_status_code = None
+    inv.error_category = None
 
 
 def _category_for_status(status_code: Optional[int]) -> Optional[str]:
@@ -348,21 +420,24 @@ def _category_for_status(status_code: Optional[int]) -> Optional[str]:
 
 
 def _finalize(inv: _Invocation, exit_code: int, exception_type: Optional[str]) -> None:
-    if inv.skip:
+    if inv.skip or inv.help_shown:
         return
     if inv.interrupted:
         exit_code = 130
     if inv.command_parts:
-        from .plain import COMMAND_ALIASES
-
-        group = inv.command_parts[0]
-        subcommand = inv.command_parts[1] if len(inv.command_parts) > 1 else None
-        if subcommand is not None:
-            subcommand = COMMAND_ALIASES.get(subcommand, subcommand)
-    elif "--version" in inv.argv or "-v" in inv.argv:
+        typed = tuple(inv.command_parts)
+        parts = list(typed)
+        for i in range(len(parts)):
+            target = inv.alias_targets.get(typed[: i + 1]) or GROUP_ALIASES.get(typed[: i + 1])
+            if target is not None and target != parts[i]:
+                parts[i] = target
+                inv.used_alias = True
+        group = parts[0]
+        subcommand = " ".join(parts[1:]) or None
+    elif inv.version_requested:
         group, subcommand = "version", None
     else:
-        # Bare `prime`, `--help`, or a parse that never reached a command.
+        # Bare `prime` or a parse that never reached a command.
         return
     if (group, subcommand) in SKIP_COMMANDS:
         return
@@ -424,8 +499,8 @@ def _build_properties(
         "account_scope": snapshot["account_scope"],
         "api_target": snapshot["api_target"],
         "context_overridden": snapshot["context_overridden"],
-        "error_category": inv.error_category,
-        "http_status_code": inv.http_status_code,
+        "error_category": inv.error_category if exit_code != 0 else None,
+        "http_status_code": inv.http_status_code if exit_code != 0 else None,
         "exception_type": exception_type,
     }
 

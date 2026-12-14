@@ -16,6 +16,16 @@ def _record_api_failure(status_code: Optional[int] = None, category: Optional[st
         pass
 
 
+def _record_api_success() -> None:
+    """Clear an earlier recorded failure that the command recovered from."""
+    try:
+        from ..utils import telemetry
+
+        telemetry.record_api_success()
+    except Exception:
+        pass
+
+
 def default_user_agent() -> str:
     """Build default User-Agent string for prime-cli"""
     from prime_cli import __version__
@@ -251,6 +261,7 @@ class APIClient:
         try:
             response = self.client.request(method, url, **request_kwargs)
             response.raise_for_status()
+            _record_api_success()
 
             if response.status_code == 204 and not response.content:
                 return {}
@@ -384,6 +395,7 @@ class AsyncAPIClient:
             )
 
             response.raise_for_status()
+            _record_api_success()
 
             if response.status_code == 204 and not response.content:
                 return {}

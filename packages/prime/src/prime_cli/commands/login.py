@@ -1,6 +1,5 @@
 import base64
 import os
-import time
 import webbrowser
 from typing import Optional
 
@@ -15,6 +14,8 @@ from prime_cli.core import Config
 
 from ..client import APIClient, APIError
 from ..utils import PlainTyper, get_console, require_persistent_context
+from ..utils.clipboard import CopyResult, copy_to_clipboard
+from ..utils.keys import KeyListener
 from .teams import fetch_teams
 
 app = PlainTyper(help="Login to Prime Intellect")
@@ -137,6 +138,17 @@ def decrypt_challenge_response(
         return None
 
 
+def print_copy_result(result: CopyResult) -> None:
+    if result is CopyResult.LOCAL:
+        console.print("[green]Copied to clipboard[/green]")
+    elif result is CopyResult.TERMINAL:
+        console.print(
+            "[green]Copied to clipboard[/green] [dim](via terminal; or select the URL above)[/dim]"
+        )
+    else:
+        console.print("[yellow]Couldn't copy to clipboard. Select the URL above.[/yellow]")
+
+
 @app.callback(invoke_without_command=True)
 def login(
     headless: bool = typer.Option(False, "--headless", help="Don't attempt to open browser"),
@@ -209,6 +221,7 @@ def login(
         raise typer.Exit(1)
 
     private_key = None
+    key_listener = KeyListener()
     try:
         # Generate secure keypair
         private_key, public_pem = generate_ephemeral_keypair()
@@ -235,6 +248,12 @@ def login(
             f"{settings['frontend_url']}/dashboard/tokens/challenge?code={challenge_code}"
         )
 
+        copy_enabled = key_listener.start()
+
+        def on_key(key: str) -> None:
+            if key.lower() == "c":
+                print_copy_result(copy_to_clipboard(challenge_url))
+
         console.print("\n[bold blue]🔐 Login Required[/bold blue]")
         console.print("\n[bold]Follow these steps to authenticate:[/bold]\n")
 
@@ -242,6 +261,8 @@ def login(
             f"[bold yellow]1.[/bold yellow] Open the following link in your browser:\n"
             f"[link={challenge_url}]{challenge_url}[/link]"
         )
+        if copy_enabled:
+            console.print("[dim]Press c to copy the URL[/dim]")
         console.print(
             f"[bold yellow]2.[/bold yellow] Your code should be pre-filled. Code:\n\n"
             f"[bold green]{challenge_code}[/bold green]\n"
@@ -270,6 +291,8 @@ def login(
 
                 status_data = status_response.json()
                 if status_data.get("result"):
+                    # Team selection prompts for a line of input, which needs cooked mode back.
+                    key_listener.stop()
                     # Decrypt the result
                     encrypted_result = base64.b64decode(status_data["result"])
                     decrypted_result = decrypt_challenge_response(private_key, encrypted_result)
@@ -310,18 +333,20 @@ def login(
                         console.print("[red]Failed to decrypt authentication token[/red]")
                     break
 
-                time.sleep(5)
+                key_listener.wait(5, on_key)
             except httpx.RequestError:
                 console.print("[red]Failed to connect to server. Retrying...[/red]")
-                time.sleep(5)
+                key_listener.wait(5, on_key)
                 continue
 
     except KeyboardInterrupt:
+        key_listener.stop()
         console.print("\n[yellow]Login cancelled by user[/yellow]")
         raise typer.Exit(1)
     except Exception:
         raise typer.Exit(1)
     finally:
+        key_listener.stop()
         # Ensure private key is securely wiped
         if private_key:
             del private_key

@@ -185,13 +185,8 @@ def _rsync_command(transport: SandboxSshTransport, path: Path) -> List[str]:
             *transport.identity_args(),
             "-o",
             f"ProxyCommand={transport.proxy_command}",
-            # The sandbox API returns no host key to pin for a session, and the
-            # ProxyCommand reaches the gateway over TLS, which authorizes this
-            # session's key. LogLevel hides the "Permanently added" notice.
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
+            *transport.host_key_args(),
+            # Hides the "Permanently added" notice when no host key is pinned.
             "-o",
             "LogLevel=ERROR",
         ]

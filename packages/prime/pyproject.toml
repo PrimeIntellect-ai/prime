@@ -65,7 +65,7 @@ prime-traces = { workspace = true }
 prime-tunnel = { workspace = true }
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.metadata]

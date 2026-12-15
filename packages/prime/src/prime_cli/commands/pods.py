@@ -609,28 +609,31 @@ def connect(pod_id: str) -> None:
         else:
             connection_str = connections[0]
 
-        connection_parts = connection_str.split(" -p ")
-        host = connection_parts[0]
-        port = connection_parts[1] if len(connection_parts) > 1 else "22"
+        connection_parts = connection_str.split(" -p ", maxsplit=1)
+        host = connection_parts[0].strip()
+        port = connection_parts[1].strip() if len(connection_parts) > 1 else "22"
+
+        if not host or not port.isdigit():
+            console.print(f"[red]Invalid SSH connection string: {connection_str}[/red]")
+            raise typer.Exit(1)
 
         ssh_command = [
             "ssh",
             "-i",
             ssh_key_path,
-            "-o",
-            "StrictHostKeyChecking=no",
             "-p",
             port,
+            "--",
             host,
         ]
 
         # Execute SSH command
-        try:
-            subprocess.run(ssh_command)
-        except subprocess.CalledProcessError as e:
-            console.print(f"[red]SSH connection failed: {str(e)}[/red]")
-            raise typer.Exit(1)
+        result = subprocess.run(ssh_command)
+        if result.returncode != 0:
+            raise typer.Exit(result.returncode)
 
+    except typer.Exit:
+        raise
     except typer.Abort:
         console.print("\n[yellow]Operation cancelled[/yellow]")
         raise typer.Exit(0)

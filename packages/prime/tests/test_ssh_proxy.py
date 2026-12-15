@@ -70,3 +70,43 @@ def test_ssh_command_authorizes_key_and_uses_session_proxy(monkeypatch, tmp_path
     key_path = Path(commands[0][commands[0].index("-i") + 1])
     assert key_path.parent == tmp_path
     assert any("prime_cli.ssh_proxy" in arg for arg in commands[0])
+    # A sandbox that reports no host key keeps the rolled-out options until
+    # every sandbox reports one; the pin below is what secure sessions use.
+    assert "StrictHostKeyChecking=no" in commands[0]
+    assert "UserKnownHostsFile=/dev/null" in commands[0]
+
+
+def test_ssh_command_pins_reported_host_key(monkeypatch, tmp_path):
+    host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyForTest"
+    client = SimpleNamespace(
+        get=lambda _sandbox_id: SimpleNamespace(status="RUNNING"),
+        create_ssh_session=lambda _sandbox_id, _public_key: SimpleNamespace(
+            session_id="session-1",
+            host="ssh.example.com",
+            port=2222,
+            host_public_key=host_key,
+        ),
+        close_ssh_session=lambda _sandbox_id, _session_id: None,
+    )
+    commands = []
+    known_hosts_read = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        known_hosts_read.append(Path(tmp_path / "known_hosts").read_text())
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(sandbox, "APIClient", lambda: object())
+    monkeypatch.setattr(sandbox, "SandboxClient", lambda _api: client)
+    monkeypatch.setattr(sandbox_ssh.shutil, "which", lambda _command: "/usr/bin/tool")
+    monkeypatch.setattr(sandbox_ssh.tempfile, "mkdtemp", lambda **_kwargs: str(tmp_path))
+    monkeypatch.setattr(sandbox.subprocess, "run", run)
+
+    with pytest.raises(typer.Exit):
+        sandbox.ssh_connect("sbx-1", None, None)
+
+    command = commands[0]
+    assert f"UserKnownHostsFile={tmp_path / 'known_hosts'}" in command
+    assert "StrictHostKeyChecking=yes" in command
+    assert "StrictHostKeyChecking=no" not in command
+    assert known_hosts_read == [f"[ssh.example.com]:2222 {host_key}\n"]

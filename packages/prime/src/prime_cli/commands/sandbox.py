@@ -3046,10 +3046,7 @@ def ssh_connect(
                 *transport.identity_args(),
                 "-o",
                 f"ProxyCommand={transport.proxy_command}",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
+                *transport.host_key_args(),
             ]
             if shell:
                 command.append("-t")

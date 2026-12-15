@@ -1725,3 +1725,49 @@ def test_volume_sync_surfaces_api_errors(monkeypatch: pytest.MonkeyPatch, tmp_pa
         result = runner.invoke(app, ["sandbox", "volumes", "sync", "data", "--sandbox", "sbx-1"])
         assert result.exit_code == 1, result.output
         assert message in strip_ansi(result.output)
+
+
+def test_rsync_command_pins_reported_host_key(monkeypatch, tmp_path):
+    from prime_cli.commands.sandbox_ssh import SandboxSshTransport
+    from prime_cli.commands.sandbox_volumes import _rsync_command
+
+    monkeypatch.setattr(
+        "prime_cli.commands.sandbox_volumes.subprocess.run",
+        lambda command, **kwargs: SimpleNamespace(stdout="--info=progress2", stderr=""),
+    )
+    known_hosts = tmp_path / "known_hosts"
+    transport = SandboxSshTransport(
+        user="sess-1",
+        host="gw.example.com",
+        port=2022,
+        key_path="/tmp/sess-1/id_ed25519",
+        proxy_command="prime_cli.ssh_proxy gw.example.com 2022 sess-1",
+        known_hosts_path=str(known_hosts),
+    )
+    command = _rsync_command(transport, tmp_path)
+    remote_shell = command[command.index("-e") + 1]
+    assert f"UserKnownHostsFile={known_hosts}" in remote_shell
+    assert "-o StrictHostKeyChecking=yes" in remote_shell
+    assert "StrictHostKeyChecking=no" not in remote_shell
+    assert "UserKnownHostsFile=/dev/null" not in remote_shell
+
+
+def test_rsync_command_falls_back_without_reported_host_key(monkeypatch, tmp_path):
+    from prime_cli.commands.sandbox_ssh import SandboxSshTransport
+    from prime_cli.commands.sandbox_volumes import _rsync_command
+
+    monkeypatch.setattr(
+        "prime_cli.commands.sandbox_volumes.subprocess.run",
+        lambda command, **kwargs: SimpleNamespace(stdout="--info=progress2", stderr=""),
+    )
+    transport = SandboxSshTransport(
+        user="sess-1",
+        host="gw.example.com",
+        port=2022,
+        key_path="/tmp/sess-1/id_ed25519",
+        proxy_command="prime_cli.ssh_proxy gw.example.com 2022 sess-1",
+    )
+    command = _rsync_command(transport, tmp_path)
+    remote_shell = command[command.index("-e") + 1]
+    assert "-o StrictHostKeyChecking=no" in remote_shell
+    assert "-o UserKnownHostsFile=/dev/null" in remote_shell

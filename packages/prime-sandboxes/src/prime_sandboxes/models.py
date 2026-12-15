@@ -518,6 +518,10 @@ class SSHSession(BaseModel):
     port: int
     expires_at: datetime
     ttl_seconds: int
+    # The sandbox SSH server's host key in authorized_keys format, to pin in
+    # known_hosts with StrictHostKeyChecking=yes. None for sandboxes whose
+    # sandboxd predates reporting it.
+    host_public_key: Optional[str] = None
 
 
 class AdvancedConfigs(BaseModel):

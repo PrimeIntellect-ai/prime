@@ -231,10 +231,6 @@ def test_supervised_online_evals_build_components_without_their_sources(fake_sch
     ("config", "message"),
     [
         ({"clean": True}, "clean = true is unsupported for hosted runs"),
-        (
-            {"inference": {"deployment": {"type": "disaggregated"}}},
-            'inference.deployment type = "disaggregated" is unsupported',
-        ),
     ],
 )
 def test_unsupported_hosted_rl_settings_are_rejected_locally(fake_schema, config, message):
@@ -242,6 +238,185 @@ def test_unsupported_hosted_rl_settings_are_rejected_locally(fake_schema, config
 
     with pytest.raises(ValueError, match=message):
         worker.normalize({"config": config, "mode": "rl", "schema_commit": "a" * 40})
+
+
+def _disaggregated_rl_schema():
+    from pydantic import BaseModel, Field
+
+    class Deployment(BaseModel):
+        type: str = "multi_node"
+        gpus_per_node: int = 8
+        num_train_nodes: int = 1
+        num_infer_nodes: int | None = 3
+        num_infer_replicas: int = 1
+
+    class Offload(BaseModel):
+        type: str
+
+    class InferenceDeployment(BaseModel):
+        type: str = "disaggregated"
+        num_prefill_replicas: int = 1
+        prefill_nodes_per_replica: int = 1
+        num_decode_replicas: int = 1
+        decode_nodes_per_replica: int = 2
+        prefill_port: int = 8100
+        decode_port: int = 8200
+        prefill_kv_cache_offload: Offload | str | None = "inherit"
+        decode_kv_cache_offload: Offload | str | None = "inherit"
+
+    class Router(BaseModel):
+        type: str = "vllm-router"
+
+    class Inference(BaseModel):
+        deployment: InferenceDeployment = Field(default_factory=InferenceDeployment)
+        vllm: dict = Field(
+            default_factory=lambda: {"model": "owner/model", "tensor_parallel_size": 1}
+        )
+        router: Router | None = Field(default_factory=Router)
+        kv_cache_offload: Offload | None = None
+
+    class Component(BaseModel):
+        output_dir: str = "/data/outputs/run"
+
+    class RL(BaseModel):
+        deployment: Deployment = Field(default_factory=Deployment)
+        trainer: Component = Field(default_factory=Component)
+        orchestrator: Component = Field(default_factory=Component)
+        inference: Inference | None = Field(default_factory=Inference)
+        slurm: dict | None = None
+        clean: bool = False
+
+        def resolved_inference(self):
+            assert self.inference is not None
+            return self.inference.model_copy(
+                update={"vllm": {**self.inference.vllm, "enable_lora": True}}
+            )
+
+    return RL
+
+
+def test_disaggregated_rl_maps_prefill_decode_and_resolved_inference(fake_schema):
+    from prime_cli.utils import training_schema_worker as worker
+
+    sys.modules["prime_rl.configs.rl"].RLConfig = _disaggregated_rl_schema()
+    fake_schema.dump_resolved_config = lambda section: section.model_dump(mode="json")
+    fake_schema.dump_components = lambda config: {
+        "trainer": {"output_dir": "/data/outputs/run"},
+        "orchestrator": {"output_dir": "/data/outputs/run"},
+        "engine-prefill": {
+            "server": {"port": 8100},
+            "vllm": {"model": "owner/model", "all2all_backend": "deepep_high_throughput"},
+            "pd_kv_transfer": {"bidirectional": None},
+        },
+        "engine-decode": {
+            "server": {"port": 8200},
+            "vllm": {"model": "owner/model", "all2all_backend": "deepep_low_latency"},
+            "pd_kv_transfer": {"bidirectional": None},
+        },
+        "router": {"port": 8000, "router": {"type": "vllm-router"}},
+    }
+
+    artifact = worker.normalize({"config": {}, "mode": "rl", "schema_commit": "a" * 40})
+
+    components = artifact["components"]
+    assert set(components) == {
+        "trainer",
+        "orchestrator",
+        "inference",
+        "prefill",
+        "decode",
+        "router",
+    }
+    assert components["inference"]["deployment"]["type"] == "disaggregated"
+    assert components["inference"]["deployment"]["decode_nodes_per_replica"] == 2
+    assert components["inference"]["vllm"] == {
+        "model": "owner/model",
+        "tensor_parallel_size": 1,
+        "enable_lora": True,
+    }
+    assert components["prefill"]["server"]["port"] == 8100
+    assert components["decode"]["server"]["port"] == 8200
+    assert components["router"] == {"port": 8000, "router": {"type": "vllm-router"}}
+
+
+def test_disaggregated_rl_supports_pre_4909_dump_pd_components(fake_schema):
+    from prime_cli.utils import training_schema_worker as worker
+
+    sys.modules["prime_rl.configs.rl"].RLConfig = _disaggregated_rl_schema()
+    fake_schema.dump_rl_components = lambda config: {
+        "trainer": {"output_dir": "/data/outputs/run"},
+        "orchestrator": {"output_dir": "/data/outputs/run"},
+        "inference": {"stale": True},
+    }
+    fake_schema.dump_pd_components = lambda inference: {
+        "prefill": {"server": {"port": 8100}, "router": None},
+        "decode": {"server": {"port": 8200}, "router": None},
+    }
+
+    artifact = worker.normalize({"config": {}, "mode": "rl", "schema_commit": "a" * 40})
+
+    components = artifact["components"]
+    assert set(components) == {"trainer", "orchestrator", "inference", "prefill", "decode"}
+    assert components["inference"]["deployment"]["type"] == "disaggregated"
+    assert components["prefill"] == {"server": {"port": 8100}, "router": None}
+    assert components["decode"] == {"server": {"port": 8200}, "router": None}
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        (
+            {"deployment": {"type": "single_node"}},
+            'requires deployment.type = "multi_node"',
+        ),
+        (
+            {"deployment": {"num_infer_replicas": 2}},
+            "deployment.num_infer_replicas = 1",
+        ),
+        (
+            {"deployment": {"num_infer_nodes": 0}},
+            "need inference nodes",
+        ),
+        (
+            {"inference": {"router": {"type": "llm-d"}}},
+            'inference.router.type = "llm-d" is unsupported with disaggregated inference',
+        ),
+        (
+            {"inference": {"kv_cache_offload": {"type": "mooncake"}}},
+            "Mooncake KV cache offload",
+        ),
+        (
+            {"inference": {"deployment": {"prefill_kv_cache_offload": {"type": "mooncake"}}}},
+            "Mooncake KV cache offload",
+        ),
+        (
+            {"inference": {"deployment": {"decode_kv_cache_offload": {"type": "mooncake"}}}},
+            "Mooncake KV cache offload",
+        ),
+    ],
+)
+def test_disaggregated_rl_rejects_unsupported_hosted_settings(fake_schema, config, message):
+    from prime_cli.utils import training_schema_worker as worker
+
+    sys.modules["prime_rl.configs.rl"].RLConfig = _disaggregated_rl_schema()
+
+    with pytest.raises(ValueError, match=message):
+        worker.normalize({"config": config, "mode": "rl", "schema_commit": "a" * 40})
+
+
+@pytest.mark.parametrize("has_dump_components", [False, True])
+def test_disaggregated_rl_requires_pd_capable_prime_rl_build(fake_schema, has_dump_components):
+    from prime_cli.utils import training_schema_worker as worker
+
+    sys.modules["prime_rl.configs.rl"].RLConfig = _disaggregated_rl_schema()
+    if has_dump_components:
+        fake_schema.dump_components = lambda config: {
+            "trainer": {},
+            "orchestrator": {},
+        }
+
+    with pytest.raises(ValueError, match="pick a newer image with --image-tag"):
+        worker.normalize({"config": {}, "mode": "rl", "schema_commit": "a" * 40})
 
 
 @pytest.mark.parametrize(

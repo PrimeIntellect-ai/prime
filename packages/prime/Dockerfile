@@ -21,7 +21,9 @@ RUN apt-get update \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+# uv comes from the digest-pinned official image instead of the live installer
+# script, so a compromised installer or delivery cannot run in this image.
+COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 /uv /uvx /usr/local/bin/
 
 COPY dist/ /tmp/dist/
 RUN pip install --no-cache-dir /tmp/dist/*.whl \

@@ -186,7 +186,7 @@ def _rsync_command(transport: SandboxSshTransport, path: Path) -> List[str]:
             "-o",
             f"ProxyCommand={transport.proxy_command}",
             *transport.host_key_args(),
-            # LogLevel hides ssh's host-key notices.
+            # Hides the "Permanently added" notice when no host key is pinned.
             "-o",
             "LogLevel=ERROR",
         ]

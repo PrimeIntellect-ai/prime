@@ -81,8 +81,14 @@ jobs:
       - name: Get version from input
         if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
         id: manual_version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          VERSION=${{ inputs.tag }}
+          VERSION="$INPUT_TAG"
+          if ! [[ $VERSION =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error title=Invalid release tag::The tag input must be a version tag like v1.2.3."
+            exit 1
+          fi
           VERSION=${VERSION#v}
           echo "VERSION=$VERSION"
           echo "version=$VERSION" >> $GITHUB_OUTPUT
@@ -90,10 +96,20 @@ jobs:
       # Combine versions and verify
       - name: Set final version
         id: version
+        env:
+          AUTO_VERSION: ${{ steps.auto_version.outputs.version }}
+          MANUAL_VERSION: ${{ steps.manual_version.outputs.version }}
         run: |
-          VERSION="${{ steps.auto_version.outputs.version || steps.manual_version.outputs.version }}"
+          VERSION="$AUTO_VERSION"
+          if [ -z "$VERSION" ]; then
+            VERSION="$MANUAL_VERSION"
+          fi
           if [ -z "$VERSION" ]; then
             echo "Error: No version found"
+            exit 1
+          fi
+          if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error title=Invalid version::The resolved version must be X.Y.Z."
             exit 1
           fi
           echo "VERSION=$VERSION"
@@ -110,6 +126,14 @@ jobs:
           else
             echo "exists=false" >> $GITHUB_OUTPUT
           fi
+
+      - name: Refuse untagged releases outside main
+        if: github.event_name == 'workflow_dispatch' && steps.check_tag.outputs.exists != 'true' && github.ref != 'refs/heads/main'
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          echo "::error title=Invalid release ref::New prime releases must be dispatched from main, not $REF."
+          exit 1
 
       # Create new tag if it doesn't exist
       - name: Create tag

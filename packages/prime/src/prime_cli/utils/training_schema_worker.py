@@ -43,6 +43,17 @@ def resolved_inference_section(config):
     return config.inference
 
 
+def dump_resolved(section, serialization):
+    if hasattr(serialization, "dump_resolved_config"):
+        return serialization.dump_resolved_config(section)
+    return section.model_dump(mode="json")
+
+
+def is_disaggregated_inference(config):
+    inference = getattr(config, "inference", None)
+    return getattr(getattr(inference, "deployment", None), "type", None) == "disaggregated"
+
+
 def legacy_inference(config):
     """The inference component of pre-v0.12 builds, served with `--router None`."""
     section = resolved_inference_section(config)
@@ -52,6 +63,29 @@ def legacy_inference(config):
     if config.deployment.type == "multi_node":
         inference["router"] = None
     return inference
+
+
+def disaggregated_components(config, serialization, built=None):
+    """The `inference`, `prefill`, and `decode` components of a disaggregated P/D RL run."""
+    if built is not None and "engine-prefill" in built and "engine-decode" in built:
+        return {
+            "inference": dump_resolved(resolved_inference_section(config), serialization),
+            "prefill": built["engine-prefill"],
+            "decode": built["engine-decode"],
+        }
+    if hasattr(serialization, "dump_pd_components"):
+        section = resolved_inference_section(config)
+        pd = serialization.dump_pd_components(section)
+        if "prefill" in pd and "decode" in pd:
+            return {
+                "inference": dump_resolved(section, serialization),
+                "prefill": pd["prefill"],
+                "decode": pd["decode"],
+            }
+    raise ValueError(
+        "This prime-rl build cannot serialize disaggregated prefill/decode engine configs: "
+        "pick a newer image with --image-tag."
+    )
 
 
 def inherit_group_defaults(model, orch, saved):
@@ -138,15 +172,44 @@ def format_errors(errors):
 def reject_unsupported_hosted_settings(config):
     if config.clean:
         raise ValueError("clean = true is unsupported for hosted runs: start a new run instead.")
-    inference_deployment = getattr(config.inference, "deployment", None)
-    if getattr(inference_deployment, "type", None) == "disaggregated":
-        raise ValueError(
-            'inference.deployment type = "disaggregated" is unsupported for hosted runs.'
+    deployment = config.deployment
+    if is_disaggregated_inference(config):
+        if deployment.type != "multi_node":
+            raise ValueError(
+                'Disaggregated inference (inference.deployment.type = "disaggregated") '
+                'requires deployment.type = "multi_node" for hosted runs.'
+            )
+        if getattr(deployment, "num_infer_replicas", 1) != 1:
+            raise ValueError(
+                "Disaggregated hosted RL runs support a single inference replica "
+                "(deployment.num_infer_replicas = 1): scale prefill and decode via "
+                "inference.deployment.num_prefill_replicas and num_decode_replicas."
+            )
+        if not getattr(deployment, "num_infer_nodes", None):
+            raise ValueError(
+                "Disaggregated hosted RL runs need inference nodes: set "
+                "deployment.num_infer_nodes to match the prefill and decode node count."
+            )
+        router = getattr(config.inference, "router", None)
+        if getattr(router, "type", None) == "llm-d":
+            raise ValueError(
+                'inference.router.type = "llm-d" is unsupported with disaggregated inference '
+                'for hosted runs: use type = "vllm-router".'
+            )
+    if config.inference is not None:
+        offloads = [getattr(config.inference, "kv_cache_offload", None)]
+        infer_dep = getattr(config.inference, "deployment", None)
+        offloads.extend(
+            getattr(infer_dep, attr, None)
+            for attr in ("prefill_kv_cache_offload", "decode_kv_cache_offload")
         )
+        if any(getattr(offload, "type", None) == "mooncake" for offload in offloads):
+            raise ValueError(
+                'Mooncake KV cache offload (type = "mooncake") is unsupported for hosted runs.'
+            )
     # Hosted runs start the orchestrator only alongside their own inference pods, so a
     # single-node run without inference GPUs is trainer-only, as multi-node runs with
     # num_infer_nodes = 0 are in prime-rl.
-    deployment = config.deployment
     trainer_only = deployment.type == "single_node" and (
         config.inference is None or deployment.num_infer_gpus == 0
     )
@@ -396,23 +459,30 @@ def normalize(request):
         config = model.model_validate(data)
         reject_unsupported_hosted_settings(config)
         check_deferred_settings(model, data, deferred, mode)
+        disaggregated = is_disaggregated_inference(config)
         if hasattr(serialization, "dump_components"):
             built = serialization.dump_components(config)
             components = {
                 key: built[key] for key in ("trainer", "orchestrator", "router") if key in built
             }
-            if "engine" in built:
+            if disaggregated:
+                components.update(disaggregated_components(config, serialization, built))
+            elif "engine" in built:
                 components["inference"] = built["engine"]
             elif config.inference is not None:
                 components["inference"] = legacy_inference(config)
         elif hasattr(serialization, "dump_rl_components"):
             components = serialization.dump_rl_components(config)
+            if disaggregated:
+                components.update(disaggregated_components(config, serialization))
         else:
             components = {
                 "trainer": config.trainer.model_dump(mode="json"),
                 "orchestrator": config.orchestrator.model_dump(mode="json"),
             }
-            if config.inference is not None:
+            if disaggregated:
+                components.update(disaggregated_components(config, serialization))
+            elif config.inference is not None:
                 components["inference"] = legacy_inference(config)
         inherit_group_defaults(model, data.get("orchestrator") or {}, deferred)
         if "orchestrator" in components:

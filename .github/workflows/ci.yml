@@ -78,6 +78,14 @@ jobs:
       with:
         version-file: "uv.lock"
 
+  check-build-pins:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+    - name: Assert build-system requirements are pinned with ==
+      run: python3 .github/scripts/check_build_pins.py
+
   lock-check:
     # Advisory check: warns (does not fail) if uv.lock has drifted from
     # pyproject.toml or has been hand-edited. Surfaces stale locks early

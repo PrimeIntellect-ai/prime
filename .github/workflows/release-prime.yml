@@ -137,7 +137,7 @@ jobs:
         if: steps.check_tag.outputs.exists != 'true'
         working-directory: packages/prime
         run: |
-          uv build --out-dir dist
+          uv build --build-constraint ${{ github.workspace }}/build-constraints.txt --require-hashes --out-dir dist
 
       - name: Upload build artifacts
         if: steps.check_tag.outputs.exists != 'true'

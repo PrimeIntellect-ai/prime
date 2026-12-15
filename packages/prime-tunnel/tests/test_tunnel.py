@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -777,6 +778,113 @@ def test_frpc_config_disables_login_fail_exit(monkeypatch, tmp_path):
     content = config_file.read_text()
     assert "loginFailExit = false" in content
     assert 'auth.token = "tok"' in content
+
+
+def _fake_ca_bundle(monkeypatch, tmp_path):
+    ca_file = tmp_path / "ca-bundle.pem"
+    ca_file.write_text("-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n")
+    monkeypatch.setattr("prime_tunnel.tunnel._system_ca_bundle", lambda: str(ca_file))
+    return ca_file
+
+
+def test_frpc_config_verifies_server_tls_certificate(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    ca_file = _fake_ca_bundle(monkeypatch, tmp_path)
+    tunnel = _make_started_tunnel()
+    config_file = tunnel._write_frpc_config()
+    content = config_file.read_text()
+    client_settings, _proxy = content.split("[[proxies]]")
+    assert "transport.tls.enable = true" in client_settings
+    assert 'transport.tls.serverName = "frp.example.com"' in client_settings
+    assert f'transport.tls.trustedCaFile = "{ca_file}"' in client_settings
+
+
+def test_frpc_config_fails_closed_without_a_ca_bundle(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("prime_tunnel.tunnel._system_ca_bundle", lambda: None)
+    tunnel = _make_started_tunnel()
+    with pytest.raises(TunnelError, match="CA bundle"):
+        tunnel._write_frpc_config()
+
+
+def test_frpc_config_pins_backend_returned_ca(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("prime_tunnel.tunnel._system_ca_bundle", lambda: None)
+    tunnel = _make_started_tunnel()
+    tunnel._tunnel_info.ca_cert_pem = (
+        "-----BEGIN CERTIFICATE-----\npinned\n-----END CERTIFICATE-----\n"
+    )
+    config_file = tunnel._write_frpc_config()
+    content = config_file.read_text()
+    ca_file = config_file.parent / "t-test123.ca.pem"
+    assert ca_file.exists()
+    assert f'transport.tls.trustedCaFile = "{ca_file}"' in content
+    assert "BEGIN CERTIFICATE" in ca_file.read_text()
+
+
+def test_frpc_config_rejects_backend_ca_that_is_not_pem(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    tunnel = _make_started_tunnel()
+    tunnel._tunnel_info.ca_cert_pem = "not-a-certificate"
+    with pytest.raises(TunnelError, match="PEM"):
+        tunnel._write_frpc_config()
+
+
+def test_pinned_ca_file_is_written_0600(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    tunnel = _make_started_tunnel()
+    tunnel._tunnel_info.ca_cert_pem = (
+        "-----BEGIN CERTIFICATE-----\npinned\n-----END CERTIFICATE-----\n"
+    )
+    config_file = tunnel._write_frpc_config()
+    ca_file = config_file.parent / "t-test123.ca.pem"
+    assert stat.S_IMODE(ca_file.stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+async def test_cleanup_keeps_the_system_ca_bundle(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    ca_file = _fake_ca_bundle(monkeypatch, tmp_path)
+    before = ca_file.read_text()
+    tunnel = _make_started_tunnel()
+    tunnel._write_frpc_config()
+    assert tunnel._ca_file is None
+    await tunnel._cleanup()
+    assert ca_file.read_text() == before
+    assert tunnel._ca_file is None
+
+
+@pytest.mark.asyncio
+async def test_cleanup_removes_the_pinned_ca_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("prime_tunnel.tunnel._system_ca_bundle", lambda: None)
+    tunnel = _make_started_tunnel()
+    tunnel._tunnel_info.ca_cert_pem = (
+        "-----BEGIN CERTIFICATE-----\npinned\n-----END CERTIFICATE-----\n"
+    )
+    config_file = tunnel._write_frpc_config()
+    ca_file = config_file.parent / "t-test123.ca.pem"
+    assert ca_file.exists()
+    await tunnel._cleanup()
+    assert not ca_file.exists()
+    assert tunnel._ca_file is None
+
+
+def test_sync_stop_removes_the_pinned_ca_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("prime_tunnel.tunnel._system_ca_bundle", lambda: None)
+    tunnel = _make_started_tunnel()
+    tunnel._tunnel_info.ca_cert_pem = (
+        "-----BEGIN CERTIFICATE-----\npinned\n-----END CERTIFICATE-----\n"
+    )
+    config_file = tunnel._write_frpc_config()
+    ca_file = config_file.parent / "t-test123.ca.pem"
+
+    with patch("prime_tunnel.tunnel.httpx.delete") as mock_delete:
+        tunnel.sync_stop()
+
+    assert not ca_file.exists()
+    mock_delete.assert_called_once()
 
 
 def _make_fake_frpc(lines: list[str]):

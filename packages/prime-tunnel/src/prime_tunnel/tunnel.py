@@ -1,7 +1,9 @@
 import asyncio
+import json
 import logging
 import os
 import random
+import ssl
 import subprocess
 import time
 from pathlib import Path
@@ -57,6 +59,40 @@ async def _answers(client: httpx.AsyncClient, url: str, **kwargs) -> bool:
         return False
 
 
+def _system_ca_bundle() -> Optional[str]:
+    """First existing CA bundle file on this machine, or None."""
+    candidates: list[str] = []
+    try:
+        cafile = ssl.get_default_verify_paths().cafile
+        if cafile:
+            candidates.append(cafile)
+    except (OSError, ValueError):
+        pass
+    try:
+        import certifi
+
+        candidates.append(certifi.where())
+    except ImportError:
+        pass
+    candidates.extend(
+        [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/pki/tls/cacert.pem",
+            "/etc/ssl/cert.pem",
+            "/usr/local/share/certs/ca-root-nss.crt",
+        ]
+    )
+    for path in candidates:
+        try:
+            if path and os.path.isfile(path) and os.path.getsize(path) > 0:
+                return path
+        except OSError:
+            continue
+    return None
+
+
 class Tunnel:
     """Tunnel interface for exposing local services."""
 
@@ -102,6 +138,7 @@ class Tunnel:
         self._process: Optional[subprocess.Popen] = None
         self._tunnel_info: Optional[TunnelInfo] = None
         self._config_file: Optional[Path] = None
+        self._ca_file: Optional[Path] = None
         self._started = False
         self._stopping = False
         self._gone = False
@@ -492,6 +529,15 @@ class Tunnel:
             finally:
                 self._config_file = None
 
+        if self._ca_file is not None:
+            try:
+                if self._ca_file.exists():
+                    self._ca_file.unlink()
+            except Exception:
+                pass
+            finally:
+                self._ca_file = None
+
         self._started = False
 
     async def _cleanup(self) -> None:
@@ -519,6 +565,16 @@ class Tunnel:
                 pass
             finally:
                 self._config_file = None
+
+        # Clean up the tunnel server CA file, if the backend pinned one
+        if self._ca_file is not None:
+            try:
+                if self._ca_file.exists():
+                    self._ca_file.unlink()
+            except Exception:
+                pass
+            finally:
+                self._ca_file = None
 
         # Close HTTP client
         try:
@@ -551,6 +607,32 @@ class Tunnel:
             min_level=forward_level(self.log_level),
         )
 
+    def _server_ca_file(self) -> Path:
+        """CA file frpc must trust to verify the tunnel server's TLS certificate."""
+        pinned = self._tunnel_info.ca_cert_pem if self._tunnel_info is not None else None
+        if pinned:
+            if "BEGIN CERTIFICATE" not in pinned:
+                raise TunnelError("Tunnel server CA from the backend is not a PEM certificate")
+            config_dir = Path.home() / ".prime" / "tunnels"
+            config_dir.mkdir(parents=True, exist_ok=True)
+            config_dir.chmod(0o700)
+            ca_file = config_dir / f"{self._tunnel_info.tunnel_id}.ca.pem"
+            fd = os.open(str(ca_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, pinned.encode())
+            finally:
+                os.close(fd)
+            # This tunnel owns the pinned file; the system bundle is never tracked.
+            self._ca_file = ca_file
+            return ca_file
+        self._ca_file = None
+        bundle = _system_ca_bundle()
+        if bundle is None:
+            raise TunnelError(
+                "No system CA bundle found; cannot verify the tunnel server's TLS certificate"
+            )
+        return Path(bundle)
+
     def _write_frpc_config(self) -> Path:
         """Generate and write frpc configuration file."""
         if self._tunnel_info is None:
@@ -558,6 +640,7 @@ class Tunnel:
 
         server_host = self._tunnel_info.server_host
         server_port = self._tunnel_info.server_port
+        ca_file = self._server_ca_file()
 
         # Generate config content
         config = f"""# Prime Tunnel frpc configuration
@@ -578,6 +661,11 @@ loginFailExit = false
 metadatas.binding_secret = "{self._tunnel_info.binding_secret}"
 
 # Transport settings
+# frpc speaks TLS to frps by default but skips certificate verification
+# unless a trusted CA is configured; verify the server against it.
+transport.tls.enable = true
+transport.tls.serverName = {json.dumps(server_host)}
+transport.tls.trustedCaFile = {json.dumps(str(ca_file))}
 transport.tcpMux = true
 transport.tcpMuxKeepaliveInterval = 30
 transport.poolCount = 10

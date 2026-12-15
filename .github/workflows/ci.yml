@@ -138,7 +138,7 @@ jobs:
     - name: Verify wheel dependency and protobuf compatibility
       working-directory: packages/prime-sandboxes
       run: |
-        uv build --wheel --out-dir dist
+        uv build --wheel --build-constraint ${{ github.workspace }}/build-constraints.txt --require-hashes --out-dir dist
         uv venv --python "${{ matrix.python-version }}" .wheel-venv
         uv pip install --python .wheel-venv/bin/python dist/*.whl
         .wheel-venv/bin/python tests/connectrpc_install_smoke.py

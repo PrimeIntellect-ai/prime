@@ -56,6 +56,30 @@ def api(monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
     return calls
 
 
+def test_board_commands_pass_through_unknown_methods_and_json(api: Dict[str, Any]) -> None:
+    path = "/pipelines/runs/run1/board"
+    listed = runner.invoke(app, ["pipelines", "calls", "run1"], env=TEST_ENV)
+    assert json.loads(listed.stdout) == RUN and api["get"] == path + "/calls"
+    described = runner.invoke(app, ["pipelines", "describe", "run1", "futureMethod"], env=TEST_ENV)
+    assert json.loads(described.stdout) == RUN
+    assert api["post"] == (path + "/call", {"method": "describe", "args": ["futureMethod"]})
+    args = ["012", None, True, {"nested": [1, "[red]literal[/red]"]}]
+    cmd = ["pipelines", "call", "run1", "futureMethod", "--args"]
+    for value in (json.dumps(args), "-"):
+        result = runner.invoke(app, cmd + [value], input=json.dumps(args), env=TEST_ENV)
+        assert json.loads(result.stdout) == RUN
+        assert api["post"] == (path + "/call", {"method": "futureMethod", "args": args})
+
+
+def test_board_rejects_non_array_and_non_finite_arguments_locally(api: Dict[str, Any]) -> None:
+    for args in ("{}", "[NaN]", "[1e999]", "bad"):
+        result = runner.invoke(
+            app, ["pipelines", "call", "run1", "jobs", "--args", args], env=TEST_ENV
+        )
+        assert result.exit_code == 1 and json.loads(result.stderr)["error"]
+        assert not api
+
+
 def test_run_submits_the_package_with_the_secrets_it_names(api: Dict[str, Any]) -> None:
     env = {**TEST_ENV, "GITHUB_TOKEN": "gh"}
     result = runner.invoke(
@@ -356,29 +380,16 @@ def test_the_group_is_these_commands(api: Dict[str, Any]) -> None:
 
     assert [command.name for command in pipelines.registered_commands] == [
         "push",
-        "up",
         "run",
-        "fork",
         "list",
         "runs",
         "get",
-        "inspect",
+        "calls",
+        "describe",
         "call",
         "reply",
-        "steer",
-        "apply",
-        "pools",
-        "set",
-        "relaunch",
-        "drain",
-        "restore",
         "launch",
-        "snapshot",
-        "diff",
-        "pull",
-        "publish",
         "outputs",
-        "traces",
         "stop",
         "delete",
     ]
@@ -760,7 +771,7 @@ def test_stop_with_drain_lets_running_work_finish(review: Dict[str, Any]) -> Non
     assert "get" not in review
 
 
-@pytest.mark.parametrize("gone", ["status", "cards", "refresh"])
+@pytest.mark.parametrize("gone", ["status", "cards", "drain", "refresh"])
 def test_the_commands_folded_away_are_gone(review: Dict[str, Any], gone) -> None:
     result = runner.invoke(app, ["pipelines", gone, "run1"], env=TEST_ENV)
     assert result.exit_code == 2 and review["posts"] == [] and "get" not in review

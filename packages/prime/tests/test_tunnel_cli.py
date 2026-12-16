@@ -13,6 +13,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
 import pytest
 from prime_cli.commands.tunnel import _format_tunnel_for_output
 from prime_cli.main import app
+from prime_cli.utils import strip_ansi
 from typer.testing import CliRunner
 
 runner = CliRunner()
@@ -163,7 +164,7 @@ def test_tunnel_start_cli_rejects_conflicting_or_unknown_auth(
     assert "Cannot combine --prime-auth and --auth" in conflict.output
     invalid = runner.invoke(app, ["tunnel", "start", "--prime-auth", "everyone"])
     assert invalid.exit_code == 2
-    assert "--prime-auth" in invalid.output
+    assert "--prime-auth" in strip_ansi(invalid.output)
 
 
 def test_tunnel_start_cli_requires_a_team_for_sharing(monkeypatch: pytest.MonkeyPatch) -> None:

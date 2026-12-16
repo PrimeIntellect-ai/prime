@@ -203,3 +203,102 @@ def prompt_for_value(
         return value
     except KeyboardInterrupt:
         return None
+
+
+def parse_selection(text: str, count: int) -> List[int]:
+    """Parse `1,3-5` or `all` into sorted 0-based indexes into `count` items.
+
+    Raises ValueError with a user-facing message on anything else.
+    """
+    text = text.strip().lower()
+    if text == "all":
+        return list(range(count))
+    picked = set()
+    for part in text.replace(" ", ",").split(","):
+        if not part:
+            continue
+        lo_text, sep, hi_text = part.partition("-")
+        try:
+            lo = int(lo_text)
+            hi = int(hi_text) if sep else lo
+        except ValueError:
+            raise ValueError(f"'{part}' is not a number or a range like 3-5") from None
+        if lo > hi:
+            lo, hi = hi, lo
+        if lo < 1 or hi > count:
+            raise ValueError(f"'{part}' is outside 1-{count}")
+        picked.update(range(lo - 1, hi))
+    return sorted(picked)
+
+
+def select_many_interactive(
+    items: List[Dict[str, Any]],
+    item_type: str = "item",
+    display_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+    preselected: Optional[List[int]] = None,
+    min_count: int = 0,
+    max_count: Optional[int] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Let the user pick several items by number, ranges or `all`.
+
+    Items in `preselected` (0-based) are marked and kept when the user just
+    presses enter. Returns the chosen items in list order, or None when the
+    user cancels with `q` or Ctrl-C.
+    """
+    formatter = display_fn or _default_display_fn
+    chosen = sorted(set(preselected or []))
+
+    console.print(f"\n[bold]Select {item_type}s:[/bold]\n")
+    width = len(str(len(items)))
+    for i, item in enumerate(items):
+        mark = "[green]x[/green]" if i in chosen else " "
+        console.print(f"  \\[{mark}] {i + 1:>{width}}. {formatter(item)}")
+    console.print()
+    hint = "numbers or ranges like 1,3-5, or all"
+    if chosen:
+        hint += "; enter keeps the marked ones"
+    console.print(f"[dim]{escape(hint)}; q cancels[/dim]")
+
+    while True:
+        try:
+            answer = typer.prompt("Select", default="", show_default=False).strip()
+        except (KeyboardInterrupt, typer.Abort):
+            return None
+        if answer.lower() == "q":
+            return None
+        if answer:
+            try:
+                picked = parse_selection(answer, len(items))
+            except ValueError as e:
+                console.print(f"[red]{escape(str(e))}[/red]")
+                continue
+        else:
+            picked = chosen
+        if len(picked) < min_count:
+            console.print(f"[red]Pick at least {min_count} {item_type}(s)[/red]")
+            continue
+        if max_count is not None and len(picked) > max_count:
+            console.print(f"[red]Pick at most {max_count} {item_type}s[/red]")
+            continue
+        return [items[i] for i in picked]
+
+
+def prompt_validated(
+    prompt_text: str,
+    validate: Callable[[str], Optional[str]],
+    default: str = "",
+) -> Optional[str]:
+    """Prompt until `validate` returns None (it returns the error otherwise).
+
+    Returns the value, or None when the user cancels with Ctrl-C.
+    """
+    while True:
+        try:
+            value = typer.prompt(prompt_text, default=default, show_default=bool(default))
+        except (KeyboardInterrupt, typer.Abort):
+            return None
+        value = value.strip()
+        error = validate(value)
+        if error is None:
+            return value
+        console.print(f"[red]{escape(error)}[/red]")

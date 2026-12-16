@@ -114,10 +114,6 @@ def view() -> None:
         ssh_label += " (from env var)"
     table.add_row("SSH Key Path", ssh_label)
 
-    # Show share resources with team
-    share_label = str(settings.get("share_resources_with_team", False))
-    table.add_row("Share Resources With Team", share_label)
-
     # Show whether runs opt out of Prime Traces (samples go to the legacy tables)
     opt_out_label = str(settings.get("traces_opt_out", False))
     if _env_set("PRIME_TRACES_OPT_OUT"):
@@ -406,25 +402,6 @@ def _delete_environment(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(1)
-
-
-@app.command(no_args_is_help=True)
-def set_share_resources_with_team(
-    enabled: str = typer.Argument(
-        ...,
-        help="Enable or disable auto-sharing with team: true or false",
-    ),
-) -> None:
-    """Set whether to automatically share new resources with all team members"""
-    require_persistent_context()
-    value = enabled.lower()
-    if value not in ("true", "false"):
-        console.print("[red]Error: Value must be 'true' or 'false'[/red]")
-        raise typer.Exit(1)
-
-    config = Config()
-    config.set_share_resources_with_team(value == "true")
-    console.print(f"[green]Share resources with team set to: {value}[/green]")
 
 
 @app.command(no_args_is_help=True)

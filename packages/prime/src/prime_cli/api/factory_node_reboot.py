@@ -35,7 +35,6 @@ from prime_cli.core.client import UnauthorizedError
 NODE_NAME = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
 MAX_NODE_NAME = 253
 
-_HTTP_PREFIX = re.compile(r"HTTP (\d{3})\b")
 # The server's own `detail` is a short sentence written for customers; anything
 # longer or multi-line is not passed through.
 _MAX_DETAIL = 300
@@ -56,8 +55,7 @@ class NodeRebootRequestError(APIError):
     def __init__(
         self, message: str, status_code: Optional[int], api_message: Optional[str]
     ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
+        super().__init__(message, status_code)
         self.api_message = api_message
 
 
@@ -75,8 +73,7 @@ def _http_failure(error: APIError) -> Tuple[Optional[int], Optional[str]]:
             if text and len(text) <= _MAX_DETAIL and "\n" not in text:
                 detail = text
         return cause.response.status_code, detail
-    match = _HTTP_PREFIX.match(str(error))
-    return (int(match.group(1)) if match else None), None
+    return error.status_code, None
 
 
 class FactoryNodeRebootClient:

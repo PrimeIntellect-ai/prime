@@ -284,7 +284,7 @@ def test_slurm_resize_handles_403_error_with_context(monkeypatch: pytest.MonkeyP
     _install(monkeypatch, _clusters_payload())
 
     with patch.object(FactorySlurmClient, "resize_cluster") as mock_resize:
-        mock_resize.side_effect = APIError("HTTP 403: Forbidden")
+        mock_resize.side_effect = APIError("Forbidden", status_code=403)
 
         result = runner.invoke(
             app, ["factory", "slurm", "resize", "job-123", "--nodes", "4", "--yes"], env=TEST_ENV
@@ -301,7 +301,7 @@ def test_slurm_resize_lookup_403_mentions_read_scope(monkeypatch: pytest.MonkeyP
     _install(monkeypatch, _clusters_payload())
 
     with patch.object(FactorySlurmClient, "list_clusters") as mock_list:
-        mock_list.side_effect = APIError("HTTP 403: Forbidden")
+        mock_list.side_effect = APIError("Forbidden", status_code=403)
 
         result = runner.invoke(app, [*RESIZE_ARGS, "--yes"], env=TEST_ENV)
 
@@ -313,7 +313,7 @@ def test_slurm_resize_handles_503_error_with_retry_hint(monkeypatch: pytest.Monk
     _install(monkeypatch, _clusters_payload())
 
     with patch.object(FactorySlurmClient, "resize_cluster") as mock_resize:
-        mock_resize.side_effect = APIError("HTTP 503: Service Unavailable")
+        mock_resize.side_effect = APIError("Service Unavailable", status_code=503)
 
         result = runner.invoke(
             app, ["factory", "slurm", "resize", "job-123", "--nodes", "4", "--yes"], env=TEST_ENV
@@ -329,7 +329,7 @@ def test_slurm_resize_handles_409_error(monkeypatch: pytest.MonkeyPatch) -> None
     _install(monkeypatch, _clusters_payload())
 
     with patch.object(FactorySlurmClient, "resize_cluster") as mock_resize:
-        mock_resize.side_effect = APIError("HTTP 409: Conflict")
+        mock_resize.side_effect = APIError("Conflict", status_code=409)
 
         result = runner.invoke(
             app, ["factory", "slurm", "resize", "job-123", "--nodes", "4", "--yes"], env=TEST_ENV

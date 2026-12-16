@@ -35,17 +35,14 @@ uv tool install prime
 # Authenticate
 prime login
 
-# See available Hosted Training models, capacity, and pricing
-prime train models
+# See GPU types with rates and availability
+prime train gpus
 
 # Launch a prime-rl config as a Hosted Training run
 prime train rl.toml
 
 # Browse verified environments
 prime env list
-
-# List available GPU resources
-prime availability list
 ```
 
 ## Features
@@ -53,10 +50,8 @@ prime availability list
 - **Hosted Training** - Train models against verifiers environments and inspect runs, logs, metrics, and checkpoints
 - **Environments** - Access hundreds of verified environments on our community hub
 - **Evaluations** - Run hosted evaluations and push and manage results
-- **GPU Resource Management** - Query and filter available GPU resources
-- **Pod Management** - Create, monitor, and terminate compute pods
+- **Pod Management** - Monitor and terminate existing compute pods
 - **Sandboxes** - Easily run AI-generated code in the cloud
-- **SSH Access** - Direct SSH access to running pods
 - **Team Support** - Manage resources across team environments
 
 ## Installation
@@ -111,7 +106,7 @@ export PRIME_API_KEY="your-api-key-here"
 #### Other Configuration
 
 ```bash
-# Configure SSH key for pod access
+# Configure SSH key path
 prime config set-ssh-key-path
 
 # View current configuration
@@ -143,11 +138,12 @@ prime env push my-environment
 
 ### Hosted Training
 
-Build and evaluate environments with [verifiers](https://github.com/PrimeIntellect-ai/verifiers) (`uv add verifiers`). Use `prime train models` to choose a Hosted Training model with current capacity and pricing. Hosted Training runs take [prime-rl](https://github.com/PrimeIntellect-ai/prime-rl) configs as-is; its [`examples/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples) are good starting points.
+Build and evaluate environments with [verifiers](https://github.com/PrimeIntellect-ai/verifiers) (`uv add verifiers`). Use `prime train gpus` to choose a GPU type by rate and availability. Hosted Training runs take [prime-rl](https://github.com/PrimeIntellect-ai/prime-rl) configs as-is; its [`examples/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples) are good starting points.
 
 ```bash
-# List cached models and on-demand GPU capacity and pricing
-prime train models
+# List GPU types with on-demand rates and availability, plus your team's
+# dedicated clusters (if any) that --cluster-id can pin a run to
+prime train gpus
 
 # Launch a prime-rl config on a dedicated cluster; its top-level `mode`
 # ("rl", "sft" or "pretrain") picks the run kind
@@ -159,6 +155,11 @@ prime train list --all-users  # Include teammates' runs
 prime train logs <run-id> -f
 prime train metrics <run-id>
 prime train checkpoints <run-id>
+
+# Download a checkpoint to ./<run-id>/step_<N> (resumable; rerun to continue).
+# Full-finetune checkpoints are raw torch DCP shards for prime-rl; no Hugging
+# Face conversion is included. Omit --step for the latest READY step.
+prime train checkpoints download <run-id> --step <N> [--out <dir>]
 
 # Serve a checkpoint as an OpenAI-compatible endpoint
 prime train deploy <run-id> --step <N> --wait
@@ -185,34 +186,15 @@ prime inference deployments scale <deployment-id> --replicas 2
 prime inference deployments delete <deployment-id>
 ```
 
-### GPU Resources
-
-```bash
-# List all available GPUs
-prime availability list
-
-# Filter by GPU type
-prime availability list --gpu-type H100_80GB
-
-# Show available GPU types
-prime availability gpu-types
-```
-
 ### Pod Management
 
 ```bash
 # List your pods
 prime pods list
 
-# Create a pod
-prime pods create
-prime pods create --id <ID>     # With specific GPU config
-prime pods create --name my-pod # With custom name
-
 # Monitor and manage pods
 prime pods status <pod-id>
 prime pods terminate <pod-id>
-prime pods ssh <pod-id>
 ```
 
 ### Evaluations

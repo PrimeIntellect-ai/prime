@@ -236,7 +236,6 @@ def _format_sandbox_for_list(sandbox: Sandbox) -> Dict[str, Any]:
         "termination_reason": getattr(sandbox, "termination_reason", None),
         "exit_code": getattr(sandbox, "exit_code", None),
         "resources": format_resources(sandbox.cpu_cores, sandbox.memory_gb, sandbox.gpu_count),
-        "region": getattr(sandbox, "region", None),
         "labels": ", ".join(sandbox.labels) if sandbox.labels else "-",  # For table output
         "labels_list": sandbox.labels,  # For JSON output
         "created_at": iso_timestamp(sandbox.created_at),  # For JSON output
@@ -244,6 +243,7 @@ def _format_sandbox_for_list(sandbox: Sandbox) -> Dict[str, Any]:
         "expires": _format_sandbox_expiry(sandbox),  # For table output
         "timeout_minutes": sandbox.timeout_minutes,  # For JSON output
         "expires_at": iso_timestamp(deadline) if deadline else None,  # For JSON output
+        "resume_at": iso_timestamp(sandbox.resume_at) if sandbox.resume_at else None,
     }
 
 
@@ -298,9 +298,10 @@ def _format_sandbox_for_details(sandbox: Sandbox) -> Dict[str, Any]:
         "created_at": iso_timestamp(sandbox.created_at),
         "user_id": sandbox.user_id,
         "team_id": sandbox.team_id,
-        "region": getattr(sandbox, "region", None),
     }
 
+    if sandbox.resume_at:
+        data["resume_at"] = iso_timestamp(sandbox.resume_at)
     if sandbox.started_at:
         data["started_at"] = iso_timestamp(sandbox.started_at)
     if sandbox.terminated_at:
@@ -314,6 +315,7 @@ def _format_sandbox_for_details(sandbox: Sandbox) -> Dict[str, Any]:
     if sandbox.advanced_configs:
         advanced_configs = sandbox.advanced_configs.model_dump()
         advanced_configs.pop("vmEgressPolicy", None)
+        advanced_configs.pop("pauseResumeAt", None)
         if advanced_configs:
             data["advanced_configs"] = advanced_configs
 
@@ -400,11 +402,11 @@ def list_sandboxes_cmd(
                     "termination_reason": sandbox_data["termination_reason"],
                     "exit_code": sandbox_data["exit_code"],
                     "resources": sandbox_data["resources"],
-                    "region": sandbox_data["region"],
                     "labels": sandbox_data["labels_list"],
                     "created_at": sandbox_data["created_at"],
                     "timeout_minutes": sandbox_data["timeout_minutes"],
                     "expires_at": sandbox_data["expires_at"],
+                    "resume_at": sandbox_data["resume_at"],
                 }
                 sandboxes_data.append(json_sandbox)
 
@@ -511,6 +513,8 @@ def get(
             table.add_row("Timeout (minutes)", str(sandbox_data["timeout_minutes"]))
             if sandbox_data.get("idle_timeout_minutes") is not None:
                 table.add_row("Idle Timeout (minutes)", str(sandbox_data["idle_timeout_minutes"]))
+            if sandbox_data.get("resume_at"):
+                table.add_row("Resume At", sandbox_data["resume_at"])
             if sandbox_data.get("error_type"):
                 table.add_row(
                     "Error Type", Text(_format_error_type(sandbox_data["error_type"]), style="red")
@@ -540,8 +544,6 @@ def get(
 
             table.add_row("User ID", sandbox_data["user_id"] or "N/A")
             table.add_row("Team ID", sandbox_data["team_id"] or "Personal")
-            if sandbox_data.get("region"):
-                table.add_row("Region", sandbox_data["region"])
 
             if "environment_vars" in sandbox_data:
                 env_vars = json.dumps(sandbox_data["environment_vars"], indent=2)
@@ -973,6 +975,25 @@ def _parse_duration(value: str) -> int:
     if not number.isdigit() or int(number) <= 0:
         raise typer.BadParameter(f"invalid duration {value!r}; use e.g. 30m, 12h, 7d")
     return int(number) * (unit or 1)
+
+
+def _parse_iso_datetime(value: str) -> datetime:
+    """Parse a timezone-aware ISO-8601 timestamp (e.g. 2026-12-10T15:00:00Z)."""
+    raw = value.strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise typer.BadParameter(
+            f"invalid timestamp {value!r}; use an ISO-8601 timestamp with timezone, "
+            "e.g. 2026-12-10T15:00:00Z"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise typer.BadParameter(
+            f"timestamp {value!r} must include a timezone offset (e.g. 'Z' or '+00:00')"
+        )
+    return parsed.astimezone(timezone.utc)
 
 
 @checkpoint_app.command("create")
@@ -1476,7 +1497,6 @@ def fork(
                 name=sandbox_name,
                 checkpoint_id=checkpoint.id,
                 team_id=source.team_id,
-                region=source.region,
                 cpu_cores=cpu_cores if cpu_cores is not None else source.cpu_cores,
                 memory_gb=memory_gb if memory_gb is not None else source.memory_gb,
                 gpu_count=source.gpu_count,
@@ -1527,6 +1547,46 @@ def snapshot(
         raise typer.Exit(1) from exc
 
 
+@app.command("gpu-availability")
+def gpu_availability(
+    gpu_type: Optional[str] = typer.Option(
+        None, "--gpu-type", help="GPU type to check (default: every type sandboxes offer)"
+    ),
+    gpu_count: int = typer.Option(1, "--gpu-count", help="GPUs one sandbox would ask for"),
+    spot: bool = typer.Option(False, "--spot", help="Check for a spot sandbox"),
+    team_id: Optional[str] = typer.Option(
+        None, help="Team ID (uses config team_id if not specified)"
+    ),
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Show whether a GPU sandbox could be placed right now, per GPU type.
+
+    A snapshot, not a reservation: a create may still wait for capacity or fail."""
+    out_err = _error_console(output)
+    validate_output_format(output, out_err)
+    try:
+        gpus = SandboxClient(APIClient()).get_gpu_availability(
+            gpu_type=gpu_type, gpu_count=gpu_count, team_id=team_id, spot=spot
+        )
+    except (SandboxError, APIError) as exc:
+        out_err.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
+    if output == "json":
+        output_data_as_json({"gpus": [g.model_dump(mode="json") for g in gpus]}, console)
+        return
+    table = Table(title=f"GPU availability ({gpu_count} GPU{'s' if gpu_count != 1 else ''})")
+    table.add_column("GPU Type", style="cyan")
+    table.add_column("Available")
+    table.add_column("SXM")
+    for g in gpus:
+        table.add_row(
+            escape(g.gpu_type),
+            "[green]yes[/green]" if g.available else "[red]no[/red]",
+            "yes" if g.sxm else "no",
+        )
+    console.print(table)
+
+
 @app.command(cls=_SandboxCreateCommand)
 def create(
     docker_image: Optional[str] = typer.Argument(
@@ -1558,6 +1618,14 @@ def create(
         None,
         "--gpu-type",
         help="GPU type/model (e.g. RTX_PRO_6000, H200_141GB). Required when --gpu-count > 0",
+    ),
+    spot: bool = typer.Option(
+        False,
+        "--spot",
+        help=(
+            "Run as spot GPU capacity at a discounted GPU rate. An on-demand GPU sandbox "
+            "may preempt it (SIGTERM, grace period, then PREEMPTED). Requires --gpu-count > 0"
+        ),
     ),
     # Hidden for compatibility: VM is the only runtime. The SDK's create()
     # always sends vm=true on the wire.
@@ -1611,13 +1679,28 @@ def create(
             "/read-file operation is active for this many minutes. Disabled by default."
         ),
     ),
+    restart_policy: Optional[str] = typer.Option(
+        None,
+        "--restart-policy",
+        help=(
+            "'always' re-creates the sandbox under the same ID from its newest "
+            "automatic checkpoint after preemption, platform failure, guest crash, "
+            "OOM or an unresponsive guest, and reruns the start command. "
+            "Requires --checkpoint-interval-minutes."
+        ),
+    ),
+    checkpoint_interval_minutes: Optional[int] = typer.Option(
+        None,
+        "--checkpoint-interval-minutes",
+        help="Minutes between automatic filesystem checkpoints (5-1440).",
+    ),
+    checkpoint_retention: Optional[int] = typer.Option(
+        None,
+        "--checkpoint-retention",
+        help="Automatic checkpoints to keep, newest first (1-10, default 2).",
+    ),
     team_id: Optional[str] = typer.Option(
         None, help="Team ID (uses config team_id if not specified)"
-    ),
-    region: Optional[str] = typer.Option(
-        None,
-        "--region",
-        help="Sandbox cluster region (for example: us, eu-west). Uses backend default if omitted.",
     ),
     env: Optional[List[str]] = typer.Option(
         None,
@@ -1715,6 +1798,10 @@ def create(
             )
             raise typer.Exit(1)
 
+        if spot and gpu_count == 0:
+            console.print("[red]--spot requires --gpu-count > 0.[/red]")
+            raise typer.Exit(1)
+
         if idle_timeout_minutes is not None:
             if idle_timeout_minutes < 1:
                 console.print("[red]--idle-timeout-minutes must be at least 1.[/red]")
@@ -1748,6 +1835,13 @@ def create(
         # via Pydantic's extra="ignore" default, hiding the misconfiguration
         # from the user. SDK version floor is bumped in a follow-up release PR.
         request_kwargs: Dict[str, Any] = {}
+        if spot:
+            if "spot" not in CreateSandboxRequest.model_fields:
+                console.print(
+                    "[red]Error:[/red] installed prime-sandboxes SDK does not support --spot."
+                )
+                raise typer.Exit(1)
+            request_kwargs["spot"] = True
         if idle_timeout_minutes is not None:
             if "idle_timeout_minutes" in CreateSandboxRequest.model_fields:
                 request_kwargs["idle_timeout_minutes"] = idle_timeout_minutes
@@ -1756,6 +1850,20 @@ def create(
                     "[yellow]Warning:[/yellow] installed prime-sandboxes SDK "
                     "does not support --idle-timeout-minutes; ignoring."
                 )
+        restart_kwargs = {
+            "restart_policy": restart_policy,
+            "checkpoint_interval_minutes": checkpoint_interval_minutes,
+            "checkpoint_retention": checkpoint_retention,
+        }
+        restart_kwargs = {k: v for k, v in restart_kwargs.items() if v is not None}
+        if restart_kwargs:
+            if "restart_policy" not in CreateSandboxRequest.model_fields:
+                console.print(
+                    "[red]Error:[/red] installed prime-sandboxes SDK does not support "
+                    "--restart-policy."
+                )
+                raise typer.Exit(1)
+            request_kwargs.update(restart_kwargs)
 
         # Reject conflicting flags locally before any API request.
         if network_allow is not None and network_deny is not None:
@@ -1805,7 +1913,6 @@ def create(
             secrets=secrets_vars if secrets_vars else None,
             labels=labels if labels else [],
             team_id=team_id,
-            region=region,
             volumes=volume_mounts if volume_mounts else None,
             **request_kwargs,
         )
@@ -1820,7 +1927,7 @@ def create(
         runtime_label = "VM (default)" if runtime_defaulted else "VM"
         console.print(f"Runtime: {runtime_label}")
         if gpu_count > 0:
-            console.print(f"GPUs: {gpu_type} x{gpu_count}")
+            console.print(f"GPUs: {gpu_type} x{gpu_count}{' (spot)' if spot else ''}")
         if network_allow is not None:
             console.print(
                 f"Egress Allowlist: {', '.join(network_allow) if network_allow else '(deny all)'}"
@@ -1840,11 +1947,15 @@ def create(
         # accepted it; otherwise we'd display a value the backend never sees.
         if idle_timeout_minutes is not None and "idle_timeout_minutes" in request_kwargs:
             console.print(f"Idle Timeout: {idle_timeout_minutes} minutes")
+        if restart_policy:
+            console.print(
+                f"Restart Policy: {restart_policy} "
+                f"(checkpoint every {checkpoint_interval_minutes} min)"
+            )
         # SandboxClient.create auto-populates the request's team from
         # config (env > file) when the flag is absent; mirror it here.
         resolved_team_id = team_id or base_client.config.team_id
         console.print(f"Team: {resolved_team_id or 'Personal'}")
-        console.print(f"Region: {region or 'Backend default'}")
         if volume_mounts:
             mounts_summary = ", ".join(
                 f"{m.name}:{m.mount_path}" + (" (ro)" if m.read_only else "") for m in volume_mounts
@@ -2522,12 +2633,29 @@ def _print_network_status(
         console.print(f"  [cyan]Header rules:[/cyan] {escape(summary)}")
 
 
-def _request_pause_or_resume(sandbox_id: str, resume: bool) -> None:
+def _request_pause_or_resume(
+    sandbox_id: str,
+    resume: bool,
+    *,
+    resume_at: Optional[datetime] = None,
+    resume_after_seconds: Optional[int] = None,
+    wake_on_request: bool = False,
+) -> None:
     """Send a pause or resume request and report the accepted transition."""
     try:
         client = SandboxClient(APIClient())
-        sandbox = client.resume(sandbox_id) if resume else client.pause(sandbox_id)
-    except APIError as exc:
+        if resume:
+            sandbox = client.resume(sandbox_id)
+        elif resume_at is not None or resume_after_seconds is not None or wake_on_request:
+            sandbox = client.pause(
+                sandbox_id,
+                resume_at=resume_at,
+                resume_after_seconds=resume_after_seconds,
+                wake_on_request=wake_on_request,
+            )
+        else:
+            sandbox = client.pause(sandbox_id)
+    except (APIError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     target = "RUNNING" if resume else "PAUSED"
@@ -2536,6 +2664,13 @@ def _request_pause_or_resume(sandbox_id: str, resume: bool) -> None:
         f"(status {escape(sandbox.status)}); it becomes {target} once the node finishes. "
         f"Check with 'prime sandbox get {escape(sandbox_id)}'."
     )
+    scheduled_resume_at = getattr(sandbox, "resume_at", None)
+    if not resume and scheduled_resume_at:
+        console.print(
+            f"Scheduled auto-resume: [cyan]{escape(iso_timestamp(scheduled_resume_at))}[/cyan]."
+        )
+    if not resume and wake_on_request:
+        console.print("Wakes on the next request through the sandbox gateway.")
     checkpoint_id = getattr(sandbox, "checkpoint_id", None)
     if not resume and checkpoint_id:
         console.print(
@@ -2545,9 +2680,42 @@ def _request_pause_or_resume(sandbox_id: str, resume: bool) -> None:
 
 
 @app.command(no_args_is_help=True)
-def pause(sandbox_id: str) -> None:
+def pause(
+    sandbox_id: str,
+    resume_in: Optional[str] = typer.Option(
+        None,
+        "--resume-in",
+        help="Automatically resume after this duration, e.g. 10m, 2h, 90s",
+    ),
+    resume_at: Optional[str] = typer.Option(
+        None,
+        "--resume-at",
+        help=(
+            "Automatically resume at an ISO-8601 timestamp with timezone, e.g. 2026-12-10T15:00:00Z"
+        ),
+    ),
+    wake_on_request: bool = typer.Option(
+        False,
+        "--wake-on-request",
+        help=(
+            "Resume on the next request through the sandbox gateway (sandboxd API or an "
+            "exposed port), holding that request until the sandbox runs again"
+        ),
+    ),
+) -> None:
     """Pause a running VM sandbox, keeping its memory and disk on its node."""
-    _request_pause_or_resume(sandbox_id, resume=False)
+    if resume_in is not None and resume_at is not None:
+        console.print("[red]Error:[/red] Use either --resume-in or --resume-at, not both")
+        raise typer.Exit(1)
+    resume_after_seconds = _parse_duration(resume_in) if resume_in is not None else None
+    parsed_resume_at = _parse_iso_datetime(resume_at) if resume_at is not None else None
+    _request_pause_or_resume(
+        sandbox_id,
+        resume=False,
+        resume_at=parsed_resume_at,
+        resume_after_seconds=resume_after_seconds,
+        wake_on_request=wake_on_request,
+    )
 
 
 @app.command(no_args_is_help=True)
@@ -2905,10 +3073,7 @@ def ssh_connect(
                 *transport.identity_args(),
                 "-o",
                 f"ProxyCommand={transport.proxy_command}",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
+                *transport.host_key_args(),
             ]
             if shell:
                 command.append("-t")

@@ -642,7 +642,7 @@ def test_rate_limited_submit_defers_and_retries(tmp_path, fake_api):
     manifest = tmp_path / "transfers.jsonl"
     _write_manifest(manifest, [{"source": "a/app-a:v1"}, {"source": "b/app-b:v1"}])
     fake_api.build_error_queue.append(
-        APIError("HTTP 429: Source image build rate limit exceeded: 10/10 images")
+        APIError("Source image build rate limit exceeded: 10/10 images", status_code=429)
     )
     result = runner.invoke(app, ["images", "push-bulk", "--manifest", str(manifest)], env=TEST_ENV)
     assert result.exit_code == 0, result.output
@@ -682,7 +682,7 @@ def test_persistent_rate_limit_gives_up_instead_of_pacing_forever(tmp_path, fake
     manifest = tmp_path / "transfers.jsonl"
     _write_manifest(manifest, [{"source": "a/app-a:v1"}, {"source": "b/app-b:v1"}])
     fake_api.build_error_queue.extend(
-        APIError("HTTP 429: Source image build rate limit exceeded: 10/10 images")
+        APIError("Source image build rate limit exceeded: 10/10 images", status_code=429)
         for _ in range(10)
     )
     failures_out = tmp_path / "failures.jsonl"
@@ -716,7 +716,7 @@ def test_quota_429_aborts_and_skips_remaining(tmp_path, fake_api):
         [{"source": "a/app-a:v1"}, {"source": "b/app-b:v1"}, {"source": "c/app-c:v1"}],
     )
     fake_api.build_error_queue.append(
-        APIError("HTTP 429: Image limit exceeded. Personal has 100 images")
+        APIError("Image limit exceeded. Personal has 100 images", status_code=429)
     )
     failures_out = tmp_path / "failures.jsonl"
     result = runner.invoke(

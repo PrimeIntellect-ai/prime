@@ -5,9 +5,7 @@ import typer
 
 from . import __version__
 from .commands.auth import app as auth_app
-from .commands.availability import app as availability_app
 from .commands.config import app as config_app
-from .commands.disks import app as disks_app
 from .commands.env import app as env_app
 from .commands.evals import app as evals_app
 from .commands.factory import app as factory_app
@@ -63,8 +61,6 @@ app.add_typer(pipelines_app, name="pipelines", rich_help_panel="Data Factory", h
 
 # Compute commands
 app.add_typer(factory_app, name="factory", rich_help_panel="Compute")
-app.add_typer(availability_app, name="availability", rich_help_panel="Compute")
-app.add_typer(disks_app, name="disks", rich_help_panel="Compute")
 app.add_typer(pods_app, name="pods", rich_help_panel="Compute")
 app.add_typer(sandbox_app, name="sandbox", rich_help_panel="Compute")
 app.add_typer(images_app, name="images", rich_help_panel="Compute")

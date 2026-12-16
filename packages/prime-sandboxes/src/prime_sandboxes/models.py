@@ -51,6 +51,7 @@ class SandboxErrorCode(str, Enum):
     IDLE_TIMEOUT = "IDLE_TIMEOUT"
     CREATE_FAILED = "CREATE_FAILED"
     INTERNAL = "INTERNAL"
+    PREEMPTED = "PREEMPTED"
 
 
 class TerminationReason(str, Enum):
@@ -517,6 +518,9 @@ class SSHSession(BaseModel):
     port: int
     expires_at: datetime
     ttl_seconds: int
+    # The sandbox SSH server's host key (authorized_keys format) to pin. None
+    # for sandboxes that predate reporting it.
+    host_public_key: Optional[str] = None
 
 
 class AdvancedConfigs(BaseModel):
@@ -577,8 +581,8 @@ class Sandbox(BaseModel):
     error_message: Optional[str] = Field(None, alias="errorMessage")
     user_id: Optional[str] = Field(None, alias="userId")
     team_id: Optional[str] = Field(None, alias="teamId")
-    region: Optional[str] = None
     pending_image_build_id: Optional[str] = Field(default=None, alias="pendingImageBuildId")
+    resume_at: Optional[datetime] = Field(default=None, alias="resumeAt")
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -837,17 +841,30 @@ class CreateSandboxRequest(BaseModel):
     disk_size_gb: Optional[float] = None
     gpu_count: int = 0
     gpu_type: Optional[str] = None
+    # Spot GPU capacity at a discounted GPU rate. An on-demand GPU sandbox that
+    # fits nowhere else may preempt it: SIGTERM, a grace period, then TERMINATED
+    # with error_type PREEMPTED. Requires gpu_count > 0. None omits the field.
+    spot: Optional[bool] = None
     network_allowlist: Optional[List[str]] = None
     network_denylist: Optional[List[str]] = None
     # Per-host HTTPS header substitution rules; a rule never grants egress.
     network_rules: Optional[Dict[str, HeaderRule]] = None
     timeout_minutes: int = 60
     idle_timeout_minutes: Optional[int] = None
+    # "always" re-creates the sandbox under the same ID from its newest automatic
+    # checkpoint after preemption, platform failure, guest crash, OOM or an
+    # unresponsive guest, and reruns start_command. Restarts continue until the
+    # sandbox is deleted or reaches timeout_minutes. Requires
+    # checkpoint_interval_minutes. None omits the fields.
+    restart_policy: Optional[Literal["never", "always"]] = None
+    # Minutes between automatic filesystem-only checkpoints (restart_policy="always").
+    checkpoint_interval_minutes: Optional[int] = Field(None, ge=5, le=1440)
+    # Automatic checkpoints to keep, newest first (server default 2).
+    checkpoint_retention: Optional[int] = Field(None, ge=1, le=10)
     environment_vars: Optional[Dict[str, str]] = None
     secrets: Optional[Dict[str, str]] = None
     labels: List[str] = Field(default_factory=list)
     team_id: Optional[str] = None
-    region: Optional[str] = None
     advanced_configs: Optional[AdvancedConfigs] = None
     idempotency_key: Optional[str] = None
     # Client-side only: when set, the sandbox joins this LAN network with these
@@ -878,6 +895,8 @@ class CreateSandboxRequest(BaseModel):
             raise ValueError("gpu_type is required when gpu_count is greater than 0")
         if self.gpu_count == 0 and self.gpu_type is not None:
             raise ValueError("gpu_type requires gpu_count greater than 0")
+        if self.spot and self.gpu_count == 0:
+            raise ValueError("spot requires gpu_count greater than 0")
         return self
 
     @model_validator(mode="after")
@@ -886,6 +905,18 @@ class CreateSandboxRequest(BaseModel):
         self.network_rules = validate_header_rules(self.network_rules)
         if self.lan_tags is not None and self.lan_network_id is None:
             raise ValueError("lan_tags requires lan_network_id")
+        return self
+
+    @model_validator(mode="after")
+    def validate_restart_policy(self) -> "CreateSandboxRequest":
+        if self.restart_policy == "always":
+            if self.checkpoint_interval_minutes is None:
+                raise ValueError("restart_policy='always' requires checkpoint_interval_minutes")
+        elif self.checkpoint_interval_minutes is not None or self.checkpoint_retention is not None:
+            raise ValueError(
+                "checkpoint_interval_minutes and checkpoint_retention "
+                "require restart_policy='always'"
+            )
         return self
 
     @model_validator(mode="after")
@@ -937,6 +968,15 @@ class SandboxLogsResponse(BaseModel):
     """Sandbox logs response model"""
 
     logs: str
+
+
+class GPUAvailability(BaseModel):
+    """Whether a sandbox asking for that many GPUs of ``gpu_type`` could be
+    placed now, from GET /sandbox/gpu-availability. A snapshot, not a reservation."""
+
+    gpu_type: str
+    available: bool
+    sxm: bool = False  # NVSwitch node: a sandbox takes 1 GPU or the whole node
 
 
 class SandboxEvent(BaseModel):

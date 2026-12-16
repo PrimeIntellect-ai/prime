@@ -58,7 +58,10 @@ from tenacity import (
     wait_random_exponential,
 )
 
-from ._connectrpc import GOOGLE_PROTOBUF_BINARY_CODEC, raise_if_cancelled
+from ._connectrpc import GOOGLE_PROTOBUF_BINARY_CODEC, drain_stream, raise_if_cancelled
+from ._direct_lan import KEEPALIVE_EXPIRY_SECONDS as DIRECT_LAN_KEEPALIVE_EXPIRY_SECONDS
+from ._direct_lan import DirectLanRoutes
+from ._direct_lan import FallbackTransport as DirectLanFallbackTransport
 from ._polling import (
     CHECKPOINT_POLL_FAST_DELAY,
     CHECKPOINT_POLL_FAST_WINDOW,
@@ -105,6 +108,7 @@ from .models import (
     DeleteSandboxCheckpointsResponse,
     EgressPolicyStatus,
     FileUploadResponse,
+    GPUAvailability,
     HeaderRule,
     LanNetwork,
     LanNetworkCheckpoint,
@@ -162,8 +166,7 @@ GATEWAY_CONNECTION_RETRYABLE_EXCEPTIONS = (
 _LIVE_PROCESS_NO_TIMEOUT_MS = 9_999_999_999
 _PROCESS_INPUT_TIMEOUT_MS = 30_000
 _PROCESS_SIGNAL_TIMEOUT_MS = 10_000
-_LIVE_PROCESS_TCP_KEEPALIVE_SECONDS = 15.0
-_LIVE_PROCESS_POOL_IDLE_TIMEOUT_SECONDS = 300.0
+_PLAINTEXT_TCP_KEEPALIVE_SECONDS = 15.0
 
 # Live-process control RPC retry budget (see _execute_process_control_rpc).
 # Worst-case retry horizon: 3 attempts x the 30s stdin RPC timeout plus
@@ -187,9 +190,53 @@ _MEMORY_RESTORE_SHAPE = ("cpu_cores", "memory_gb", "gpu_count", "gpu_type")
 _PAUSE_RESTORABLE_STATES = ("FROZEN", "DURABLE")
 
 
+_MAX_PAUSE_RESUME_AFTER_SECONDS = 14 * 24 * 3600
+
+
 def _validate_timeout(timeout_seconds: float) -> None:
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and greater than zero")
+
+
+def _build_pause_payload(
+    resume_at: Optional[datetime],
+    resume_after_seconds: Optional[int],
+    wake_on_request: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Validate and serialize optional auto-wake arguments for POST /sandbox/{id}/pause."""
+    payload = _build_pause_schedule(resume_at, resume_after_seconds)
+    if wake_on_request:
+        payload = {**(payload or {}), "wake_on_request": True}
+    return payload
+
+
+def _build_pause_schedule(
+    resume_at: Optional[datetime],
+    resume_after_seconds: Optional[int],
+) -> Optional[Dict[str, Any]]:
+    if resume_at is not None and resume_after_seconds is not None:
+        raise ValueError("Specify at most one of resume_at or resume_after_seconds, not both")
+    if resume_after_seconds is not None:
+        if (
+            isinstance(resume_after_seconds, bool)
+            or not isinstance(resume_after_seconds, int)
+            or resume_after_seconds < 1
+            or resume_after_seconds > _MAX_PAUSE_RESUME_AFTER_SECONDS
+        ):
+            raise ValueError(
+                f"resume_after_seconds must be an integer between 1 and "
+                f"{_MAX_PAUSE_RESUME_AFTER_SECONDS}"
+            )
+        return {"resume_after_seconds": resume_after_seconds}
+    if resume_at is not None:
+        if (
+            not isinstance(resume_at, datetime)
+            or resume_at.tzinfo is None
+            or resume_at.utcoffset() is None
+        ):
+            raise ValueError("resume_at must be a timezone-aware datetime")
+        return {"resume_at": resume_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
+    return None
 
 
 def _validate_fork_arguments(
@@ -574,13 +621,19 @@ class _ExecSession:
         )
 
 
-def _live_process_transport() -> HTTPTransport:
+def _plaintext_transport() -> HTTPTransport:
+    # Plaintext endpoints (sandboxd over the sandbox LAN, local stacks) speak
+    # HTTP/1.1, one request per connection, so a single transport carries any
+    # number of concurrent streams without the gateway's HTTP/2 stream cap.
+    # conduitd authorizes every new LAN connection with a gateway round trip,
+    # so idle connections stay pooled as long as direct LAN keeps them.
     # A bare HTTPTransport carries no trust roots on some pyqwest versions
-    # (only the default singleton does), so pass certifi's bundle explicitly.
+    # (only the default singleton does), so pass certifi's bundle explicitly:
+    # a process that fell back from the LAN reconnects through the gateway.
     return HTTPTransport(
         tls_ca_cert=_ca_bundle(),
-        tcp_keepalive_interval=_LIVE_PROCESS_TCP_KEEPALIVE_SECONDS,
-        pool_idle_timeout=_LIVE_PROCESS_POOL_IDLE_TIMEOUT_SECONDS,
+        tcp_keepalive_interval=_PLAINTEXT_TCP_KEEPALIVE_SECONDS,
+        pool_idle_timeout=DIRECT_LAN_KEEPALIVE_EXPIRY_SECONDS,
     )
 
 
@@ -600,8 +653,8 @@ def _is_tls_gateway(base_url: str) -> bool:
 
 def _command_transport() -> HTTPTransport:
     # Pinned HTTP/2: under ALPN a burst on a cold transport races the upgrade and
-    # fails requests with "ALPN upgraded to HTTP/2". Plaintext gateways (local
-    # stacks) bypass the pool, since pinned HTTP/2 there would mean h2c.
+    # fails requests with "ALPN upgraded to HTTP/2". Plaintext endpoints bypass
+    # the pool, since pinned HTTP/2 there would mean h2c.
     return HTTPTransport(tls_ca_cert=_ca_bundle(), http_version=HTTPVersion.HTTP2)
 
 
@@ -641,10 +694,12 @@ def _lease_command_client(
     pool: _CommandTransportPool[_PooledClient],
     leases: contextlib.ExitStack,
     base_url: str,
+    plaintext: Optional[_PooledClient] = None,
 ) -> Optional[_PooledClient]:
-    """Lease a pooled command client for TLS gateways; plaintext uses the default."""
+    """Lease a pooled command client for TLS gateways; plaintext uses ``plaintext``,
+    or the default client when None."""
     if not _is_tls_gateway(base_url):
-        return None
+        return plaintext
     return leases.enter_context(pool.lease())
 
 
@@ -2219,6 +2274,10 @@ _ERROR_TYPE_MESSAGES: Dict[str, str] = {
     "IDLE_TIMEOUT": "The sandbox exceeded its idle timeout and was terminated.",
     "CREATE_FAILED": "The sandbox failed during creation.",
     "INTERNAL": "An internal platform error occurred while running the sandbox.",
+    "PREEMPTED": (
+        "The spot sandbox was preempted to make room for an on-demand GPU sandbox. "
+        "Retry with a new sandbox."
+    ),
     # Legacy error codes still stored on older sandboxes
     "PLACEMENT_UNSATISFIABLE": _PLACEMENT_FAILED_MESSAGE,
     "PLACEMENT_NO_CAPACITY": _PLACEMENT_FAILED_MESSAGE,
@@ -3124,6 +3183,29 @@ class SandboxClient:
         )
         return SandboxErrorContext.model_validate(response)
 
+    def get_gpu_availability(
+        self,
+        gpu_type: Optional[str] = None,
+        gpu_count: int = 1,
+        team_id: Optional[str] = None,
+        spot: bool = False,
+    ) -> List[GPUAvailability]:
+        """Whether a GPU sandbox could be placed right now, per GPU type.
+
+        ``gpu_type`` omitted checks every type sandboxes offer. ``spot`` checks for
+        a spot sandbox. A snapshot, not a reservation: a create may still wait or fail.
+        """
+        params: Dict[str, Any] = {"gpu_count": gpu_count}
+        if gpu_type is not None:
+            params["gpu_type"] = gpu_type
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        if team_id is not None:
+            params["team_id"] = team_id
+        if spot:
+            params["spot"] = "true"
+        response = self.client.request("GET", "/sandbox/gpu-availability", params=params)
+        return [GPUAvailability.model_validate(g) for g in response.get("gpus", [])]
+
     def get_events(self, sandbox_id: str) -> List[SandboxEvent]:
         """Get the owner-scoped lifecycle event timeline for a sandbox."""
         response = self.client.request("GET", f"/sandbox/{sandbox_id}/events")
@@ -3339,13 +3421,34 @@ class SandboxClient:
         response = self.client.request("GET", f"/sandbox/{sandbox_id}")
         return Sandbox.model_validate(response)
 
-    def pause(self, sandbox_id: str) -> PausedSandbox:
+    def pause(
+        self,
+        sandbox_id: str,
+        *,
+        resume_at: Optional[datetime] = None,
+        resume_after_seconds: Optional[int] = None,
+        wake_on_request: bool = False,
+    ) -> PausedSandbox:
         """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously
         (``wait_for_pause`` waits for it).
 
+        Optionally schedule automatic wake-up with ``resume_at`` (timezone-aware
+        UTC/offset ``datetime``) or ``resume_after_seconds`` (mutually exclusive).
+        With ``wake_on_request``, the first request that reaches the paused sandbox
+        through the gateway (its sandboxd API or an exposed port) resumes it and is
+        held until it runs again; it combines with a scheduled wake-up.
+
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        response = self.client.request("POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True)
+        payload = _build_pause_payload(resume_at, resume_after_seconds, wake_on_request)
+        if payload is not None:
+            response = self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", json=payload, idempotent_post=True
+            )
+        else:
+            response = self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
+            )
         return PausedSandbox.model_validate(response)
 
     def resume(self, sandbox_id: str) -> Sandbox:
@@ -3417,7 +3520,7 @@ class SandboxClient:
 
         By default the source's disk is checkpointed, the wait runs until the
         checkpoint is DURABLE, and the new sandbox takes the source's team,
-        region, shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
+        shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
         timeout, and labels; the source keeps running.
 
         With ``with_memory=True`` the fork also continues the source's memory
@@ -3452,7 +3555,6 @@ class SandboxClient:
                     name=name or f"{source.name}-fork",
                     checkpoint_id=checkpoint.id,
                     team_id=source.team_id,
-                    region=source.region,
                     cpu_cores=source.cpu_cores if cpu_cores is None else cpu_cores,
                     memory_gb=source.memory_gb if memory_gb is None else memory_gb,
                     gpu_count=source.gpu_count,
@@ -5467,6 +5569,9 @@ class SandboxClient:
 class AsyncSandboxClient:
     """Async client for sandbox API operations"""
 
+    # Set by __init__(direct_lan=True); None routes everything through the gateway.
+    _direct_lan: Optional[DirectLanRoutes] = None
+
     def __init__(
         self,
         api_key: Optional[str] = None,
@@ -5476,6 +5581,7 @@ class AsyncSandboxClient:
         background_job_output_concurrency: int = MAX_CONCURRENT_BACKGROUND_JOB_OUTPUT_READS,
         background_job_output_queue_size: int = MAX_PENDING_BACKGROUND_JOB_OUTPUTS,
         background_job_output_cache_bytes: int = BACKGROUND_JOB_OUTPUT_CACHE_BYTES,
+        direct_lan: bool = False,
     ):
         """Initialize async sandbox client
 
@@ -5486,6 +5592,10 @@ class AsyncSandboxClient:
             background_job_output_concurrency: Maximum completed jobs downloading output at once
             background_job_output_queue_size: Maximum unique completed jobs waiting for output
             background_job_output_cache_bytes: Maximum client-local successful output cache size
+            direct_lan: When this client runs inside a sandbox, reach sandboxes on
+                the same node over the sandbox LAN instead of the public gateway.
+                Both sandboxes must share a LAN network with a rule allowing port
+                49983. Other sandboxes, and any LAN failure, use the gateway.
         """
         _validate_background_job_output_limits(
             background_job_output_concurrency,
@@ -5503,10 +5613,12 @@ class AsyncSandboxClient:
         # Shared httpx client for gateway operations (upload/download/execute)
         # Initialized lazily to allow connection pooling and reuse
         self._gateway_client: Optional[httpx.AsyncClient] = None
+        self._direct_lan: Optional[DirectLanRoutes] = DirectLanRoutes() if direct_lan else None
         self._command_transports: List[HTTPTransport] = []
         self._command_pool: _CommandTransportPool[HTTPClient] = _CommandTransportPool(
             self._new_command_http_client
         )
+        self._plaintext_client: Optional[HTTPClient] = None
         self._operation_leases = _AsyncPollLeaseRegistry()
         self._poll_leases = self._operation_leases
         # Checkpoints outlive their sandboxes; leases use checkpoint scopes.
@@ -5547,14 +5659,37 @@ class AsyncSandboxClient:
         different operations to have different timeout values.
         """
         if self._gateway_client is None:
-            self._gateway_client = httpx.AsyncClient(
-                timeout=None,  # No default timeout - set per request
-                limits=httpx.Limits(
-                    max_connections=self._max_connections,
-                    max_keepalive_connections=self._max_keepalive_connections,
-                ),
+            limits = httpx.Limits(
+                max_connections=self._max_connections,
+                max_keepalive_connections=self._max_keepalive_connections,
             )
+            if self._direct_lan is None:
+                self._gateway_client = httpx.AsyncClient(
+                    timeout=None,  # No default timeout - set per request
+                    limits=limits,
+                )
+            else:
+                limits.keepalive_expiry = DIRECT_LAN_KEEPALIVE_EXPIRY_SECONDS
+                self._gateway_client = httpx.AsyncClient(
+                    timeout=None,
+                    transport=DirectLanFallbackTransport(
+                        httpx.AsyncHTTPTransport(limits=limits), self._direct_lan
+                    ),
+                )
         return self._gateway_client
+
+    async def _sandbox_auth(self, sandbox_id: str) -> Dict[str, Any]:
+        """Sandbox auth, with ``gateway_url`` on the sandbox LAN when direct LAN
+        access is enabled and reaches the sandbox."""
+        auth = await self._auth_cache.get_or_refresh(sandbox_id)
+        if self._direct_lan is None:
+            return auth
+        return await self._direct_lan.route(auth, self._get_gateway_client())
+
+    def _direct_lan_failed(self, base_url: str) -> None:
+        """Send the sandbox a failed LAN request addressed to the gateway for a while."""
+        if self._direct_lan is not None:
+            self._direct_lan.fail_url(base_url)
 
     @_gateway_post_retry
     async def _gateway_post(
@@ -5650,6 +5785,29 @@ class AsyncSandboxClient:
             timeout=timeout,
         )
         return SandboxErrorContext.model_validate(response)
+
+    async def get_gpu_availability(
+        self,
+        gpu_type: Optional[str] = None,
+        gpu_count: int = 1,
+        team_id: Optional[str] = None,
+        spot: bool = False,
+    ) -> List[GPUAvailability]:
+        """Whether a GPU sandbox could be placed right now, per GPU type.
+
+        ``gpu_type`` omitted checks every type sandboxes offer. ``spot`` checks for
+        a spot sandbox. A snapshot, not a reservation: a create may still wait or fail.
+        """
+        params: Dict[str, Any] = {"gpu_count": gpu_count}
+        if gpu_type is not None:
+            params["gpu_type"] = gpu_type
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        if team_id is not None:
+            params["team_id"] = team_id
+        if spot:
+            params["spot"] = "true"
+        response = await self.client.request("GET", "/sandbox/gpu-availability", params=params)
+        return [GPUAvailability.model_validate(g) for g in response.get("gpus", [])]
 
     async def get_events(self, sandbox_id: str) -> List[SandboxEvent]:
         """Get the owner-scoped lifecycle event timeline for a sandbox (async)."""
@@ -5882,15 +6040,34 @@ class AsyncSandboxClient:
         response = await self.client.request("GET", f"/sandbox/{sandbox_id}")
         return Sandbox.model_validate(response)
 
-    async def pause(self, sandbox_id: str) -> PausedSandbox:
+    async def pause(
+        self,
+        sandbox_id: str,
+        *,
+        resume_at: Optional[datetime] = None,
+        resume_after_seconds: Optional[int] = None,
+        wake_on_request: bool = False,
+    ) -> PausedSandbox:
         """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously
         (``wait_for_pause`` waits for it).
 
+        Optionally schedule automatic wake-up with ``resume_at`` (timezone-aware
+        UTC/offset ``datetime``) or ``resume_after_seconds`` (mutually exclusive).
+        With ``wake_on_request``, the first request that reaches the paused sandbox
+        through the gateway (its sandboxd API or an exposed port) resumes it and is
+        held until it runs again; it combines with a scheduled wake-up.
+
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        response = await self.client.request(
-            "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
-        )
+        payload = _build_pause_payload(resume_at, resume_after_seconds, wake_on_request)
+        if payload is not None:
+            response = await self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", json=payload, idempotent_post=True
+            )
+        else:
+            response = await self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
+            )
         return PausedSandbox.model_validate(response)
 
     async def resume(self, sandbox_id: str) -> Sandbox:
@@ -5962,7 +6139,7 @@ class AsyncSandboxClient:
 
         By default the source's disk is checkpointed, the wait runs until the
         checkpoint is DURABLE, and the new sandbox takes the source's team,
-        region, shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
+        shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
         timeout, and labels; the source keeps running.
 
         With ``with_memory=True`` the fork also continues the source's memory
@@ -5999,7 +6176,6 @@ class AsyncSandboxClient:
                     name=name or f"{source.name}-fork",
                     checkpoint_id=checkpoint.id,
                     team_id=source.team_id,
-                    region=source.region,
                     cpu_cores=source.cpu_cores if cpu_cores is None else cpu_cores,
                     memory_gb=source.memory_gb if memory_gb is None else memory_gb,
                     gpu_count=source.gpu_count,
@@ -6741,7 +6917,7 @@ class AsyncSandboxClient:
         """GET (payload None) or POST sandboxd's local-forwards through the gateway."""
         reauthed = False
         while True:
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/network/local-forwards"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -6915,7 +7091,7 @@ class AsyncSandboxClient:
     ) -> AsyncSandboxProcess:
         """Stream the live process ``session_uuid``: start it with ``start``, or
         attach to it with Connect when ``start`` is None."""
-        auth = await self._auth_cache.get_or_refresh(sandbox_id)
+        auth = await self._sandbox_auth(sandbox_id)
         gateway_url = auth["gateway_url"].rstrip("/")
         base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
         headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -6923,13 +7099,9 @@ class AsyncSandboxClient:
         # command pool limits long-lived streams per connection and leaves room
         # for control RPCs, without opening a connection for every command.
         leases = contextlib.ExitStack()
-        if _is_tls_gateway(base_url):
-            transport = None
-            http_client = leases.enter_context(self._command_pool.lease())
-        else:
-            # Plaintext command-session endpoints do not necessarily speak HTTP/2.
-            transport = _live_process_transport()
-            http_client = HTTPClient(transport=transport)
+        http_client = _lease_command_client(
+            self._command_pool, leases, base_url, self._get_plaintext_client()
+        )
         try:
             rpc_client = ConnectClient(
                 base_url,
@@ -6955,8 +7127,6 @@ class AsyncSandboxClient:
             )
         except BaseException:
             leases.close()
-            if transport is not None:
-                await transport.aclose()
             raise
 
         async def write_stdin(data: bytes) -> None:
@@ -6998,7 +7168,7 @@ class AsyncSandboxClient:
                 reattach_request = start
             reauthed = False
             while True:
-                auth = await self._auth_cache.get_or_refresh(sandbox_id)
+                auth = await self._sandbox_auth(sandbox_id)
                 base_url = f"{auth['gateway_url'].rstrip('/')}/{auth['user_ns']}/{auth['job_id']}"
                 client = ConnectClient(
                     base_url,
@@ -7022,6 +7192,13 @@ class AsyncSandboxClient:
                     ):
                         reauthed = True
                         continue
+                    if error.code == Code.UNAVAILABLE:
+                        # The process reconnects through the gateway.
+                        self._direct_lan_failed(base_url)
+                    raise
+                except Exception:
+                    # Transport faults are retried too; reconnect through the gateway.
+                    self._direct_lan_failed(base_url)
                     raise
                 finally:
                     await client.close()
@@ -7035,7 +7212,6 @@ class AsyncSandboxClient:
                 stream,
                 write_stdin,
                 send_signal,
-                transport=transport,
                 reconnect=reconnect,
                 release_transport=leases.close,
                 session_uuid=session_uuid,
@@ -7069,14 +7245,16 @@ class AsyncSandboxClient:
         # must retry without consuming a transient attempt, which a decorator's
         # single stop counter cannot express.
         while True:
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
             headers = {"Authorization": f"Bearer {auth['token']}"}
             # Meter control calls too: blocked stdin writes must never fill the
             # unaccounted headroom and prevent a signal from unblocking them.
             with contextlib.ExitStack() as leases:
-                http_client = _lease_command_client(self._command_pool, leases, base_url)
+                http_client = _lease_command_client(
+                    self._command_pool, leases, base_url, self._get_plaintext_client()
+                )
                 rpc_client = ConnectClient(
                     base_url,
                     codec=GOOGLE_PROTOBUF_BINARY_CODEC,
@@ -7100,6 +7278,9 @@ class AsyncSandboxClient:
                         reauthed = True
                         continue
                     failures += 1
+                    if error.code == Code.UNAVAILABLE:
+                        # The retry goes through the gateway.
+                        self._direct_lan_failed(base_url)
                     if failures < _PROCESS_CONTROL_RPC_ATTEMPTS and is_transient_control_fault(
                         error
                     ):
@@ -7130,6 +7311,13 @@ class AsyncSandboxClient:
         self._command_transports.append(transport)
         return HTTPClient(transport=transport)
 
+    def _get_plaintext_client(self) -> HTTPClient:
+        if self._plaintext_client is None:
+            transport = _plaintext_transport()
+            self._command_transports.append(transport)
+            self._plaintext_client = HTTPClient(transport=transport)
+        return self._plaintext_client
+
     async def _execute_command_connect_rpc(
         self,
         sandbox_id: str,
@@ -7147,7 +7335,7 @@ class AsyncSandboxClient:
             request, method, timeout_ms = session.next_call()
             if timeout_ms <= 0:
                 raise CommandTimeoutError(sandbox_id, command, effective_timeout)
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -7158,7 +7346,9 @@ class AsyncSandboxClient:
                 base_url,
                 codec=GOOGLE_PROTOBUF_BINARY_CODEC,
                 send_compression=None,
-                http_client=_lease_command_client(self._command_pool, command_lease, base_url),
+                http_client=_lease_command_client(
+                    self._command_pool, command_lease, base_url, self._get_plaintext_client()
+                ),
             )
             try:
                 stream = rpc_client.execute_server_stream(
@@ -7171,6 +7361,7 @@ class AsyncSandboxClient:
                     result = session.feed(event)
                     if result is None:
                         continue
+                    await drain_stream(stream)
                     if result.kill_cause == "timeout":
                         ctx = await self._get_sandbox_error_context(sandbox_id)
                         if ctx["status"] is not None and ctx["status"] != "RUNNING":
@@ -7226,6 +7417,9 @@ class AsyncSandboxClient:
                 await rpc_client.close()
                 command_lease.close()
 
+            if not isinstance(error, ConnectError) or error.code == Code.UNAVAILABLE:
+                # The reattach goes through the gateway.
+                self._direct_lan_failed(base_url)
             try:
                 delay = session.reattach_delay(error)
             except ProcessOutputLostError:
@@ -7961,7 +8155,7 @@ class AsyncSandboxClient:
         attempt = 0
         last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/upload"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -8068,7 +8262,7 @@ class AsyncSandboxClient:
         attempt = 0
         last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/upload"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -8164,7 +8358,7 @@ class AsyncSandboxClient:
         attempt = 0
         last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/download"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -8278,7 +8472,7 @@ class AsyncSandboxClient:
         attempt = 0
         last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/read-file"
             headers = {"Authorization": f"Bearer {auth['token']}"}

@@ -29,7 +29,6 @@ class ConfigModel(BaseModel):
     traces_url: str | None = None
     ssh_key_path: str = str(Path.home() / ".ssh" / "id_rsa")
     current_environment: str = "production"
-    share_resources_with_team: bool = False
     traces_opt_out: bool = False
 
     model_config = ConfigDict(populate_by_name=True)
@@ -312,19 +311,6 @@ class Config:
         self._save_config(self.config)
 
     @property
-    def share_resources_with_team(self) -> bool:
-        """Get share_resources_with_team setting from config file."""
-        val = self.config.get("share_resources_with_team", False)
-        if isinstance(val, str):
-            return val.lower() == "true"
-        return bool(val)
-
-    def set_share_resources_with_team(self, value: bool) -> None:
-        """Set share_resources_with_team in config file"""
-        self.config["share_resources_with_team"] = value
-        self._save_config(self.config)
-
-    @property
     def traces_opt_out(self) -> bool:
         """Get traces_opt_out setting from config file.
 
@@ -378,7 +364,6 @@ class Config:
             "traces_url": self.traces_url,
             "ssh_key_path": self.ssh_key_path,
             "current_environment": self.current_environment,
-            "share_resources_with_team": self.share_resources_with_team,
             "traces_opt_out": self.traces_opt_out,
         }
 

@@ -17,15 +17,23 @@ class InferencePaymentRequiredError(InferenceAPIError):
 
 
 def _extract_error_message(response: httpx.Response) -> str:
-    text = response.text.strip()
-    return text or response.reason_phrase or "Unknown error"
-
-
-def _extract_payment_error_message(response: httpx.Response) -> str:
     try:
-        return response.json()["error"]["message"].strip()
-    except Exception:
-        return _extract_error_message(response)
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        error = body.get("error")
+        message = error.get("message") if isinstance(error, dict) else body.get("detail")
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+    return "The inference request failed; try again."
+
+
+def _http_error(response: httpx.Response) -> InferenceAPIError:
+    message = _extract_error_message(response)
+    if response.status_code == 402:
+        return InferencePaymentRequiredError(f"Payment required. {message}")
+    return InferenceAPIError(message)
 
 
 class InferenceClient:
@@ -81,13 +89,7 @@ class InferenceClient:
         try:
             resp.raise_for_status()
         except httpx.HTTPStatusError as e:
-            status = e.response.status_code
-            message = _extract_error_message(e.response)
-            if status == 402:
-                raise InferencePaymentRequiredError(
-                    f"Payment required. {_extract_payment_error_message(e.response)}"
-                ) from e
-            raise InferenceAPIError(f"GET {url} failed: {status} {message}") from e
+            raise _http_error(e.response) from e
         return resp.json()
 
     def retrieve_model(self, model_id: str) -> Dict[str, Any]:
@@ -96,18 +98,9 @@ class InferenceClient:
         try:
             resp.raise_for_status()
         except httpx.HTTPStatusError as e:
-            status = e.response.status_code
-            message = _extract_error_message(e.response)
-            # Treat common "unknown model" responses as a dedicated error
-            if status in (400, 404, 422):
-                raise InferenceAPIError(
-                    f"Model '{model_id}' not found or unavailable (GET {url} → {status})."
-                ) from e
-            if status == 402:
-                raise InferencePaymentRequiredError(
-                    f"Payment required. {_extract_payment_error_message(e.response)}"
-                ) from e
-            raise InferenceAPIError(f"GET {url} failed: {status} {message}") from e
+            if e.response.status_code in (400, 404, 422):
+                raise InferenceAPIError(f"Model '{model_id}' not found or unavailable.") from e
+            raise _http_error(e.response) from e
         return resp.json()
 
     def chat_completion(
@@ -120,13 +113,7 @@ class InferenceClient:
             try:
                 resp.raise_for_status()
             except httpx.HTTPStatusError as e:
-                status = e.response.status_code
-                message = _extract_error_message(e.response)
-                if status == 402:
-                    raise InferencePaymentRequiredError(
-                        f"Payment required. {_extract_payment_error_message(e.response)}"
-                    ) from e
-                raise InferenceAPIError(f"POST {url} failed: {status} {message}") from e
+                raise _http_error(e.response) from e
             return resp.json()
 
         # Streamed (SSE-style: lines prefixed with 'data: ')
@@ -136,13 +123,7 @@ class InferenceClient:
                     r.raise_for_status()
                 except httpx.HTTPStatusError as e:
                     e.response.read()
-                    status = e.response.status_code
-                    message = _extract_error_message(e.response)
-                    if status == 402:
-                        raise InferencePaymentRequiredError(
-                            f"Payment required. {_extract_payment_error_message(e.response)}"
-                        ) from e
-                    raise InferenceAPIError(f"POST {url} failed: {status} {message}") from e
+                    raise _http_error(e.response) from e
                 for line in r.iter_lines():
                     if not line:
                         continue
@@ -177,11 +158,5 @@ class InferenceClient:
         try:
             resp.raise_for_status()
         except httpx.HTTPStatusError as e:
-            status = e.response.status_code
-            message = _extract_error_message(e.response)
-            if status == 402:
-                raise InferencePaymentRequiredError(
-                    f"Payment required. {_extract_payment_error_message(e.response)}"
-                ) from e
-            raise InferenceAPIError(f"POST {url} failed: {status} {message}") from e
+            raise _http_error(e.response) from e
         return resp.json()

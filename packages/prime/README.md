@@ -30,11 +30,10 @@ Prime is the official CLI and Python SDK for [Prime Intellect](https://primeinte
 
 **What can you do with Prime?**
 
-- Deploy GPU pods with H100, A100, and other high-performance GPUs
+- Monitor and terminate existing GPU compute pods
 - Discover and launch Hosted Training runs against verifiers environments
 - Create and manage isolated sandbox environments for running code
 - Access hundreds of pre-configured development environments
-- SSH directly into your compute instances
 - Manage team resources and permissions
 - Run OpenAI-compatible inference requests
 
@@ -86,20 +85,11 @@ Get your API key from the [Prime Intellect Dashboard](https://app.primeintellect
 # Browse environments on the hub
 prime env list
 
-# See available Hosted Training models, capacity, and pricing
-prime train models
+# See GPU types with rates and availability
+prime train gpus
 
 # Launch a prime-rl config as a Hosted Training run
 prime train rl.toml
-
-# List available GPUs
-prime availability list
-
-# Create a GPU pod
-prime pods create --gpu A100 --count 1
-
-# SSH into a pod
-prime pods ssh <pod-id>
 
 # Create a sandbox
 prime sandbox create python:3.11
@@ -109,11 +99,12 @@ prime sandbox create python:3.11
 
 ### Hosted Training
 
-Build and evaluate environments with [verifiers](https://github.com/PrimeIntellect-ai/verifiers) (`uv add verifiers`). Use `prime train models` to choose a Hosted Training model with current capacity and pricing. Hosted Training runs take [prime-rl](https://github.com/PrimeIntellect-ai/prime-rl) configs as-is; its [`examples/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples) are good starting points.
+Build and evaluate environments with [verifiers](https://github.com/PrimeIntellect-ai/verifiers) (`uv add verifiers`). Use `prime train gpus` to choose a GPU type by rate and availability. Hosted Training runs take [prime-rl](https://github.com/PrimeIntellect-ai/prime-rl) configs as-is; its [`examples/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples) are good starting points.
 
 ```bash
-# List cached models and on-demand GPU capacity and pricing
-prime train models
+# List GPU types with on-demand rates and availability, plus your team's
+# dedicated clusters (if any) that --cluster-id can pin a run to
+prime train gpus
 
 # Launch a prime-rl config on a dedicated cluster; its top-level `mode`
 # ("rl", "sft" or "pretrain") picks the run kind
@@ -140,7 +131,25 @@ prime train list --all-users  # Include teammates' runs
 prime train logs <run-id> -f
 prime train metrics <run-id>
 prime train checkpoints <run-id>
+
+# Download a checkpoint to ./<run-id>/step_<N> (omit --step for the latest READY step)
+prime train checkpoints download <run-id> --step <N> [--out <dir>] [--concurrency 8] [-y] [-o json]
 ```
+
+`prime train checkpoints download` writes each file at its path inside the
+step directory, downloading 8 files in parallel by default. Full-finetune
+checkpoints are raw torch DCP shards that prime-rl loads; converting them to
+Hugging Face format is not included. Files stream to `.part` files and are
+renamed when complete, and `trainer/.metadata`, the completion marker, is
+written last, so a partial copy never looks complete. An interrupted or failed
+download resumes when you rerun the same command: files already present at the
+right size are skipped and partial files continue with HTTP range requests.
+The destination records which checkpoint it holds in `.prime-download.json`;
+files are only reused for that checkpoint, and a directory holding another
+checkpoint, or checkpoint files the command did not record, is refused.
+Above 5 GB the command asks for confirmation unless you pass `--yes`, which is
+required when it is not running interactively. It checks free disk space first.
+With `-o json`, progress goes to stderr and stdout carries only the result.
 
 ### Environments Hub
 
@@ -167,20 +176,14 @@ Environments provide pre-configured setups for machine learning, data science, a
 
 ### GPU Pod Management
 
-Deploy and manage GPU compute instances:
+Manage existing GPU compute instances:
 
 ```bash
-# Browse available configurations
-prime availability list --gpu-type H100_80GB
-
-# Create a pod with specific configuration
-prime pods create --id <config-id> --name my-training-pod
+# List your pods
+prime pods list
 
 # Monitor pod status
 prime pods status <pod-id>
-
-# SSH access
-prime pods ssh <pod-id>
 
 # Terminate when done
 prime pods terminate <pod-id>
@@ -268,7 +271,7 @@ is lost, `prime sandbox get <sandbox-id>` shows whether the source became PAUSED
 `prime sandbox resume <sandbox-id>` continues it.
 
 `prime sandbox fork` checkpoints the source's filesystem and restores it into a
-new sandbox that inherits the source's shape, team, region, timeout, and labels;
+new sandbox that inherits the source's shape, team, timeout, and labels;
 the source keeps running. `--with-memory` also forks the source's memory and
 running processes: the source is paused for the snapshot, resumed afterwards
 asynchronously (`prime sandbox get` shows when it runs again), and the fork takes
@@ -345,7 +348,7 @@ metadata is excluded. These commands report usage without enforcing the cap.
 While a run or read-write session holds the volume, `ls`, `du`, `cat` and
 `get` read it live, as that writer has it right now: the CLI starts (or
 reuses) a read-only SSH view of the writer's volume and runs the read there,
-so a run's checkpoints are visible and downloadable mid-run. This needs your
+so files written during a run are visible and downloadable mid-run. This needs your
 SSH key (`prime config set-ssh-key-path`); the view stops after 30 minutes
 idle. Otherwise, and while a finished writer is still syncing back, reads use
 the stored copy. Notes about the source go to stderr; `cat` writes only the
@@ -390,7 +393,7 @@ Configuration priority: CLI config > Environment variable
 
 ### SSH Key
 
-Configure SSH key for pod access:
+Configure SSH key path:
 
 ```bash
 prime config set-ssh-key-path ~/.ssh/id_rsa.pub
@@ -461,18 +464,6 @@ async def main():
 asyncio.run(main())
 ```
 
-## Use Cases
-
-### Machine Learning Training
-
-```bash
-# Deploy a pod with 8x H100 GPUs
-prime pods create --gpu H100 --count 8 --name ml-training
-
-# SSH and start training
-prime pods ssh <pod-id>
-```
-
 ## Support & Resources
 
 - **Documentation**: [github.com/PrimeIntellect-ai/prime](https://github.com/PrimeIntellect-ai/prime)
@@ -485,43 +476,27 @@ prime pods ssh <pod-id>
 
 - **prime-sandboxes** - Lightweight SDK for sandboxes only (if you don't need the full CLI)
 
-## Local dedicated-training validation (experimental)
+## Dedicated-training validation
 
-Validate a dedicated RL, SFT or pretrain config against the schema of the runtime selected
-by Platform, including its default image:
+Validate a dedicated RL, SFT or pretrain config on the cluster that would run it,
+without creating a run:
 
 ```bash
 prime train validate rl.toml
 prime train validate rl.toml --ref your-branch
 prime train validate @ rl.toml @ gpu/rl/h200.toml @ ../data/rl/swe.toml
-prime train validate sft.toml --artifact-out normalized.json
+prime train validate rl.toml --cluster-id <id>
 ```
 
-The CLI needs `uv` to cache a CPU-only schema environment. An existing matching
-interpreter can be supplied with `--schema-python`. No FFT checkout is required.
-Schema setup precompiles Python bytecode to speed up later validations, and the
-CLI removes cached environments unused for 14 days or beyond the four most recent.
-Platform supplies the pinned image digest and schema commit before local parsing;
-`--image-tag`, `--ref`, and `--pr` override runtime selection when needed. They
+Platform picks the cluster as it would for `prime train rl.toml` (honoring
+`--gpu-type`, `--cluster-id` and `--on-demand`), compiles the config there and
+prints the cluster, image and GPU footprint, or the cluster's error. This can
+take up to a minute or two on a cold cluster. `--image-tag`, `--ref` and `--pr`
 apply only to teams with their own dedicated cluster; on-demand runs always use
-the platform's default prime-rl image, and the platform refuses them with any of
-these set.
-With `--ref`, `--pr`, or a top-level `source_ref`, validation installs and runs
-that prime-rl commit's schema package on your machine, including on `prime train`
-before the confirmation prompt.
+the platform's default prime-rl image.
 
-Validation checks and normalizes the config locally. Platform owns deployment
-adaptation and rendering. Environment plugins and dispatch policy remain deferred.
-Validation creates no run. `--artifact-out` can save the normalized config for
-inspection.
-
-Dedicated submissions (`prime train rl.toml`)
-perform local validation automatically before creating a run or volume. Platform
-checks the runtime pins and deployment policy, applies hosted settings, and
-renders the deployment internally. Queued runs keep the same pinned runtime and
-resolved configs. A changed image tag or source branch requires a fresh retry.
-This requires a Platform deployment with JSON-config chart support enabled;
-unsupported deployments return an error before submission.
+Submitting a run (`prime train rl.toml`) sends the config as written; Platform
+validates it on the cluster and the CLI prints any error it returns.
 
 ## License
 

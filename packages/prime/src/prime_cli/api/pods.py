@@ -1,4 +1,3 @@
-import json
 from typing import Any, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -113,26 +112,6 @@ class PodList(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
-class PodConfig(BaseModel):
-    name: Optional[str]
-    cloud_id: str = Field(..., alias="cloudId")
-    gpu_type: str = Field(..., alias="gpuType")
-    socket: str
-    gpu_count: int = Field(..., alias="gpuCount")
-    disk_size: Optional[int] = Field(None, alias="diskSize")
-    vcpus: Optional[int]
-    memory: Optional[int]
-    image: Optional[str]
-    custom_template_id: Optional[str] = Field(None, alias="customTemplateId")
-    data_center_id: Optional[str] = Field(None, alias="dataCenterId")
-    country: Optional[str]
-    security: Optional[str]
-    provider: dict
-    team: Optional[dict]
-
-    model_config = ConfigDict(populate_by_name=True)
-
-
 class HistoryObj(BaseModel):
     id: str
     name: str
@@ -196,24 +175,6 @@ class PodsClient:
             if hasattr(e, "response") and hasattr(e.response, "text"):
                 raise APIError(f"Failed to get pod details: {e.response.text}")
             raise APIError(f"Failed to get pod details: {str(e)}")
-
-    def create(self, pod_config: dict) -> Pod:
-        """Create a new pod"""
-        # Auto-populate team_id from config if not specified
-        if not pod_config.get("team") and self.client.config.team_id:
-            pod_config["team"] = {"teamId": self.client.config.team_id}
-
-        try:
-            response = self.client.request("POST", "/pods", json=pod_config)
-            return Pod.model_validate(response)
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                error_text = str(e.response.text)
-                error_json = json.loads(error_text)
-                if "detail" in error_json:
-                    error_text = error_json["detail"]
-                raise APIError(f"Failed to create pod: {error_text}")
-            raise APIError(f"Failed to create pod: {str(e)}")
 
     def delete(self, pod_id: str) -> None:
         """Delete a pod"""

@@ -404,9 +404,7 @@ def test_restore_command_memory_forks_with_the_paused_shape(
 def test_fork_checkpoints_waits_and_restores(monkeypatch: pytest.MonkeyPatch) -> None:
     _configure_cli(monkeypatch)
     calls: list[Any] = []
-    source = _fake_sandbox(
-        id="sbx-1", team_id="team-1", region="us", gpu_count=0, gpu_type=None, labels=["a"]
-    )
+    source = _fake_sandbox(id="sbx-1", team_id="team-1", gpu_count=0, gpu_type=None, labels=["a"])
     pending = SimpleNamespace(id="checkpoint-1")
 
     def create(self: Any, request: Any) -> SimpleNamespace:
@@ -517,9 +515,7 @@ def test_fork_mounts_only_the_volumes_it_names(monkeypatch: pytest.MonkeyPatch) 
     _configure_cli(monkeypatch)
     checkpointed: list[str] = []
     created: list[Any] = []
-    source = _fake_sandbox(
-        id="sbx-1", team_id=None, region="us", gpu_count=0, gpu_type=None, labels=[]
-    )
+    source = _fake_sandbox(id="sbx-1", team_id=None, gpu_count=0, gpu_type=None, labels=[])
     pending = SimpleNamespace(id="checkpoint-1")
     monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.get", lambda self, sid: source)
     monkeypatch.setattr(
@@ -556,11 +552,11 @@ def _fake_sandbox(**overrides: Any) -> SimpleNamespace:
         cpu_cores=1.0,
         memory_gb=2.0,
         gpu_count=0,
-        region="us",
         labels=[],
         created_at=now,
         started_at=now - timedelta(minutes=10),
         timeout_minutes=60,
+        resume_at=None,
     )
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -1153,37 +1149,6 @@ def test_sandbox_create_accepts_docker_image_for_gpu(monkeypatch: pytest.MonkeyP
     assert captured["request"].gpu_type == "H100_80GB"
 
 
-def test_sandbox_create_accepts_region(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("PRIME_API_KEY", "dummy")
-    monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
-
-    captured: dict[str, Any] = {}
-
-    def mock_create(self: Any, request: Any) -> Any:
-        captured["request"] = request
-        return SimpleNamespace(id="sbx-eu-west")
-
-    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.create", mock_create)
-
-    result = runner.invoke(
-        app,
-        [
-            "sandbox",
-            "create",
-            "python:3.11-slim",
-            "--region",
-            "eu-west",
-            "--yes",
-        ],
-    )
-
-    output = strip_ansi(result.output)
-    assert result.exit_code == 0, f"Failed: {result.output}"
-    assert "Successfully created sandbox sbx-eu-west" in output
-    assert "Region: eu-west" in output
-    assert captured["request"].region == "eu-west"
-
-
 def test_sandbox_create_summary_shows_env_team(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PRIME_API_KEY", "dummy")
     monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
@@ -1370,6 +1335,57 @@ def test_sandbox_create_vm_supports_idle_timeout_with_unlimited_lifetime(
     assert "Idle Timeout: 10 minutes" in output
     assert captured["request"].timeout_minutes == -1
     assert captured["request"].idle_timeout_minutes == 10
+
+
+def test_sandbox_create_forwards_restart_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_cli(monkeypatch)
+    captured: dict[str, Any] = {}
+
+    def mock_create(self: Any, request: Any) -> Any:
+        captured["request"] = request
+        return SimpleNamespace(id="sbx-vm-restart")
+
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.create", mock_create)
+
+    result = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "create",
+            "python:3.12",
+            "--restart-policy",
+            "always",
+            "--checkpoint-interval-minutes",
+            "15",
+            "--checkpoint-retention",
+            "3",
+            "--yes",
+        ],
+    )
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 0, result.output
+    assert "Restart Policy: always (checkpoint every 15 min)" in output
+    assert captured["request"].restart_policy == "always"
+    assert captured["request"].checkpoint_interval_minutes == 15
+    assert captured["request"].checkpoint_retention == 3
+
+
+def test_sandbox_create_rejects_restart_policy_without_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_cli(monkeypatch)
+    monkeypatch.setattr(
+        "prime_cli.commands.sandbox.SandboxClient.create",
+        lambda self, request: pytest.fail("create must not be called"),
+    )
+
+    result = runner.invoke(
+        app, ["sandbox", "create", "python:3.12", "--restart-policy", "always", "--yes"]
+    )
+
+    assert result.exit_code == 1
+    assert "checkpoint_interval_minutes" in strip_ansi(result.output)
 
 
 def test_sandbox_delete_by_label_scopes_to_caller(
@@ -1781,6 +1797,150 @@ def test_pause_and_resume_commands(monkeypatch: pytest.MonkeyPatch) -> None:
     assert resumed.exit_code == 0, resumed.output
     assert "becomes RUNNING" in strip_ansi(resumed.output)
     assert calls == [("pause", "sandbox-1"), ("resume", "sandbox-1")]
+
+
+def test_pause_command_with_auto_resume_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_cli(monkeypatch)
+    calls: list[tuple[str, dict[str, Any]]] = []
+    wake = datetime(2026, 12, 10, 15, 30, 0, tzinfo=timezone.utc)
+
+    def pause(self: Any, sandbox_id: str, **kwargs: Any) -> SimpleNamespace:
+        calls.append((sandbox_id, kwargs))
+        return SimpleNamespace(status="RUNNING", checkpoint_id="pause-1", resume_at=wake)
+
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.pause", pause)
+
+    by_dur = runner.invoke(app, ["sandbox", "pause", "sandbox-1", "--resume-in", "10m"])
+    assert by_dur.exit_code == 0, by_dur.output
+    assert "Scheduled auto-resume: 2026-12-10 15:30:00 UTC" in strip_ansi(by_dur.output)
+
+    by_ts = runner.invoke(
+        app, ["sandbox", "pause", "sandbox-1", "--resume-at", "2026-12-10T15:30:00Z"]
+    )
+    assert by_ts.exit_code == 0, by_ts.output
+    wake_only = runner.invoke(app, ["sandbox", "pause", "sandbox-1", "--wake-on-request"])
+    assert wake_only.exit_code == 0, wake_only.output
+    assert "Wakes on the next request" in strip_ansi(wake_only.output)
+    assert calls == [
+        ("sandbox-1", {"resume_at": None, "resume_after_seconds": 600, "wake_on_request": False}),
+        ("sandbox-1", {"resume_at": wake, "resume_after_seconds": None, "wake_on_request": False}),
+        ("sandbox-1", {"resume_at": None, "resume_after_seconds": None, "wake_on_request": True}),
+    ]
+
+    both = runner.invoke(
+        app,
+        [
+            "sandbox",
+            "pause",
+            "sandbox-1",
+            "--resume-in",
+            "10m",
+            "--resume-at",
+            "2026-12-10T15:30:00Z",
+        ],
+    )
+    assert both.exit_code == 1
+    assert "not both" in strip_ansi(both.output)
+
+    naive = runner.invoke(
+        app, ["sandbox", "pause", "sandbox-1", "--resume-at", "2026-12-10T15:30:00"]
+    )
+    assert naive.exit_code != 0
+
+
+def test_get_displays_resume_at_and_hides_internal_advanced_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from prime_sandboxes import Sandbox
+
+    _configure_cli(monkeypatch)
+    now = datetime(2026, 12, 10, 14, 0, 0, tzinfo=timezone.utc)
+    wake = datetime(2026, 12, 10, 15, 30, 0, tzinfo=timezone.utc)
+    sandbox = Sandbox(
+        id="sandbox-1",
+        name="wake-box",
+        dockerImage="python:3.11-slim",
+        cpuCores=1.0,
+        memoryGB=2.0,
+        diskSizeGB=5.0,
+        diskMountPath="/sandbox-workspace",
+        gpuCount=0,
+        vm=True,
+        status="PAUSED",
+        timeoutMinutes=60,
+        createdAt=now,
+        updatedAt=now,
+        resumeAt=wake,
+        advancedConfigs={"pauseResumeAt": "2026-12-10T15:30:00Z"},
+    )
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.get", lambda self, sid: sandbox)
+
+    table_res = runner.invoke(app, ["sandbox", "get", "sandbox-1"])
+    assert table_res.exit_code == 0, table_res.output
+    assert "Resume At" in strip_ansi(table_res.output)
+    assert "2026-12-10 15:30:00 UTC" in strip_ansi(table_res.output)
+
+    json_res = runner.invoke(app, ["sandbox", "get", "sandbox-1", "--output", "json"])
+    assert json_res.exit_code == 0, json_res.output
+    data = json.loads(json_res.output)
+    assert data["resume_at"] == "2026-12-10 15:30:00 UTC"
+    assert "advanced_configs" not in data
+
+
+def test_list_json_includes_resume_at(monkeypatch: pytest.MonkeyPatch) -> None:
+    from prime_sandboxes import Sandbox, SandboxListResponse
+
+    _configure_cli(monkeypatch)
+    now = datetime(2026, 12, 10, 14, 0, 0, tzinfo=timezone.utc)
+    wake = datetime(2026, 12, 10, 15, 30, 0, tzinfo=timezone.utc)
+    paused = Sandbox(
+        id="sandbox-1",
+        name="wake-box",
+        dockerImage="python:3.11-slim",
+        cpuCores=1.0,
+        memoryGB=2.0,
+        diskSizeGB=5.0,
+        diskMountPath="/sandbox-workspace",
+        gpuCount=0,
+        vm=True,
+        status="PAUSED",
+        timeoutMinutes=60,
+        createdAt=now,
+        updatedAt=now,
+        resumeAt=wake,
+    )
+    running = Sandbox(
+        id="sandbox-2",
+        name="run-box",
+        dockerImage="python:3.11-slim",
+        cpuCores=1.0,
+        memoryGB=2.0,
+        diskSizeGB=5.0,
+        diskMountPath="/sandbox-workspace",
+        gpuCount=0,
+        vm=True,
+        status="RUNNING",
+        timeoutMinutes=60,
+        createdAt=now,
+        updatedAt=now,
+    )
+    monkeypatch.setattr(
+        "prime_cli.commands.sandbox.SandboxClient.list",
+        lambda self, **kwargs: SandboxListResponse(
+            sandboxes=[paused, running],
+            total=2,
+            page=1,
+            perPage=50,
+            hasNext=False,
+        ),
+    )
+
+    res = runner.invoke(app, ["sandbox", "list", "--output", "json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    by_id = {row["id"]: row for row in data["sandboxes"]}
+    assert by_id["sandbox-1"]["resume_at"] == "2026-12-10 15:30:00 UTC"
+    assert by_id["sandbox-2"]["resume_at"] is None
 
 
 def _network_status_with_rules(
@@ -2334,3 +2494,72 @@ def test_checkpoint_delete_all_scopes_to_caller_unless_all_users(
     result = runner.invoke(app, ["sandbox", "checkpoint", "delete", "c1", "--label", "x", "--yes"])
     assert result.exit_code == 1 and "need --all" in strip_ansi(result.output)
     assert len(calls) == 2
+
+
+def test_sandbox_create_spot_sends_spot_and_requires_gpus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_cli(monkeypatch)
+    captured: dict[str, Any] = {}
+
+    def mock_create(self: Any, request: Any) -> Any:
+        captured["request"] = request
+        return SimpleNamespace(id="sbx-spot")
+
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.create", mock_create)
+    result = runner.invoke(
+        app,
+        ["sandbox", "create", "--gpu-count", "1", "--gpu-type", "RTX_PRO_6000", "--spot", "--yes"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "GPUs: RTX_PRO_6000 x1 (spot)" in strip_ansi(result.output)
+    assert captured["request"].spot is True
+
+    captured.clear()
+    rejected = runner.invoke(app, ["sandbox", "create", "--spot", "--yes"])
+    assert rejected.exit_code == 1
+    assert "--spot requires --gpu-count > 0" in strip_ansi(rejected.output)
+    assert captured == {}
+
+
+def test_gpu_availability_queries_and_prints(monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_cli(monkeypatch)
+    calls: list[tuple[str, str, Any]] = []
+
+    def request(self: Any, method: str, endpoint: str, params: Any = None, **_: Any) -> Any:
+        calls.append((method, endpoint, params))
+        return {
+            "gpus": [
+                {"gpu_type": "H100_80GB", "available": True, "sxm": True},
+                {"gpu_type": "RTX_PRO_6000", "available": False, "sxm": False},
+            ]
+        }
+
+    monkeypatch.setattr("prime_sandboxes.core.client.APIClient.request", request)
+
+    result = runner.invoke(
+        app, ["sandbox", "gpu-availability", "--gpu-count", "8", "--spot", "--team-id", "t1"]
+    )
+    assert result.exit_code == 0, result.output
+    assert calls == [
+        (
+            "GET",
+            "/sandbox/gpu-availability",
+            {"gpu_count": 8, "team_id": "t1", "spot": "true"},
+        )
+    ]
+    output = strip_ansi(result.output)
+    assert "H100_80GB" in output and "RTX_PRO_6000" in output
+
+    calls.clear()
+    result = runner.invoke(
+        app, ["sandbox", "gpu-availability", "--gpu-type", "H100_80GB", "-o", "json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert calls[0][2]["gpu_type"] == "H100_80GB" and "spot" not in calls[0][2]
+    assert json.loads(result.output)["gpus"][0] == {
+        "gpu_type": "H100_80GB",
+        "available": True,
+        "sxm": True,
+    }

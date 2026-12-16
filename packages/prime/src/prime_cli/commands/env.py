@@ -1059,20 +1059,20 @@ def pull(
                 temp_file_path = tmp.name
                 try:
                     if is_valid_url(download_url):
-                        headers = {}
-                        if client.api_key:
-                            headers["Authorization"] = f"Bearer {client.api_key}"
-                        with httpx.stream(
-                            "GET",
-                            download_url,
-                            headers=headers,
-                            timeout=60.0,
+                        headers = _download_headers(download_url, client)
+                        with httpx.Client(
                             follow_redirects=True,
-                        ) as resp:
-                            resp.raise_for_status()
-                            with open(tmp.name, "wb") as f:
-                                for chunk in resp.iter_bytes(chunk_size=8192):
-                                    f.write(chunk)
+                            event_hooks={
+                                "request": [_strip_api_key_outside_allowed_origins(client)]
+                            },
+                        ) as dl_client:
+                            with dl_client.stream(
+                                "GET", download_url, headers=headers, timeout=60.0
+                            ) as resp:
+                                resp.raise_for_status()
+                                with open(tmp.name, "wb") as f:
+                                    for chunk in resp.iter_bytes(chunk_size=8192):
+                                        f.write(chunk)
                     else:
                         console.print(f"[red]Error: Invalid download URL: {download_url}[/red]")
                         raise typer.Exit(1)
@@ -1210,6 +1210,77 @@ def is_valid_url(url: str) -> bool:
         return all([result.scheme in ("http", "https"), result.netloc])
     except Exception:
         return False
+
+
+def _origin_tuple(scheme: str, host: Optional[str], port: Optional[int]) -> tuple:
+    """Normalized (scheme, host, port) triple for origin comparisons."""
+    scheme = (scheme or "").lower()
+    host = (host or "").lower()
+    default_port = 80 if scheme == "http" else 443
+    if port in (None, default_port):
+        port = None
+    return (scheme, host, port)
+
+
+def _api_key_origins(client: APIClient) -> frozenset:
+    """Origins where the user's API key may be sent as a Bearer header.
+
+    Package download URLs come from environment metadata and can point at
+    any host, so the key is only attached when the URL's origin matches the
+    configured API or frontend host.
+    """
+    origins = set()
+    bases = [getattr(client, "base_url", None) or ""]
+    frontend = getattr(getattr(client, "config", None), "frontend_url", None)
+    if frontend:
+        bases.append(frontend)
+    for base in bases:
+        if not base:
+            continue
+        try:
+            parsed = urlparse(base if "//" in base else f"https://{base}")
+            if parsed.scheme.lower() in ("http", "https") and parsed.hostname:
+                origins.add(_origin_tuple(parsed.scheme, parsed.hostname, parsed.port))
+        except ValueError:
+            continue
+    return frozenset(origins)
+
+
+def _origin_allows_api_key(url: str, client: APIClient) -> bool:
+    """True when ``url`` lives on an origin where the API key may be attached."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return False
+        return _origin_tuple(parsed.scheme, parsed.hostname, parsed.port) in _api_key_origins(
+            client
+        )
+    except ValueError:
+        return False
+
+
+def _download_headers(url: str, client: APIClient) -> Dict[str, str]:
+    """Headers for a package download: API key only on allowed origins."""
+    headers = {}
+    if client.api_key and _origin_allows_api_key(url, client):
+        headers["Authorization"] = f"Bearer {client.api_key}"
+    return headers
+
+
+def _strip_api_key_outside_allowed_origins(client: APIClient):
+    """httpx event hook dropping Authorization from cross-origin requests.
+
+    Redirects followed by httpx keep the original headers, so without this
+    hook a same-origin download redirected to another host would still carry
+    the user's API key.
+    """
+    origins = _api_key_origins(client)
+
+    def hook(request: httpx.Request) -> None:
+        if _origin_tuple(request.url.scheme, request.url.host, request.url.port) not in origins:
+            request.headers.pop("Authorization", None)
+
+    return hook
 
 
 def _environment_package_download_url(details: Dict[str, Any]) -> Optional[str]:
@@ -2332,17 +2403,17 @@ def _pull_and_build_private_env(
 
         with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
             temp_file_path = tmp.name
-            headers = {}
-            if client.api_key:
-                headers["Authorization"] = f"Bearer {client.api_key}"
+            headers = _download_headers(download_url, client)
 
-            with httpx.stream(
-                "GET", download_url, headers=headers, timeout=60.0, follow_redirects=True
-            ) as resp:
-                resp.raise_for_status()
-                with open(tmp.name, "wb") as f:
-                    for chunk in resp.iter_bytes(chunk_size=8192):
-                        f.write(chunk)
+            with httpx.Client(
+                follow_redirects=True,
+                event_hooks={"request": [_strip_api_key_outside_allowed_origins(client)]},
+            ) as dl_client:
+                with dl_client.stream("GET", download_url, headers=headers, timeout=60.0) as resp:
+                    resp.raise_for_status()
+                    with open(tmp.name, "wb") as f:
+                        for chunk in resp.iter_bytes(chunk_size=8192):
+                            f.write(chunk)
 
             # Extract to temp path (with path traversal protection)
             with tarfile.open(tmp.name, "r:gz") as tar:

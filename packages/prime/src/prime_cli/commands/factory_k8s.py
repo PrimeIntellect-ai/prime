@@ -32,6 +32,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from ..client import APIClient, APIError
+from ..core import is_http_status
 from ..utils import (
     PlainTyper,
     get_console,
@@ -310,10 +311,10 @@ def login(
         info: Dict[str, Any] = client.get(f"/clusters/{cluster}/kubeconfig-info")
     except APIError as e:
         detail = str(e)
-        if detail.startswith("HTTP 403:"):
+        if is_http_status(e, 403):
             # The platform's "no live grant": neutral about whether the
             # cluster exists, and permanent until someone grants access.
-            console.print(f"[red]{detail.removeprefix('HTTP 403:').strip()}[/red]")
+            console.print(f"[red]{detail}[/red]")
             _remove_stale_kubeconfig(path)
             console.print("Run `prime factory k8s list` to see the reservations you can log in to.")
         else:
@@ -515,3 +516,7 @@ def _write_private(path: Path, content: str) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+# Reservation management registers its commands on `app`.
+from . import factory_k8s_pools  # noqa: E402,F401

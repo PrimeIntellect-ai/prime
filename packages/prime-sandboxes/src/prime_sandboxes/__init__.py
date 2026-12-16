@@ -54,6 +54,7 @@ from .models import (
     DeleteSandboxCheckpointsResponse,
     EgressPolicyStatus,
     FileUploadResponse,
+    GPUAvailability,
     HeaderRule,
     ImageArtifactType,
     ImageBuildStatus,
@@ -107,7 +108,7 @@ from .models import (
 from .process import AsyncSandboxProcess
 from .sandbox import AsyncSandboxClient, SandboxClient
 
-__version__ = "0.5.21"
+__version__ = "0.5.27"
 
 # Deprecated alias for backward compatibility
 TimeoutError = APITimeoutError
@@ -134,6 +135,7 @@ __all__ = [
     "SandboxErrorCode",
     "CheckpointFailureReason",
     "SandboxErrorContext",
+    "GPUAvailability",
     "SandboxEvent",
     "SandboxStatus",
     "TerminationReason",

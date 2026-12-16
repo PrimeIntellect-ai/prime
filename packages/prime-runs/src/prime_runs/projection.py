@@ -7,8 +7,6 @@ import logging
 import math
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-import orjson
-
 from ._http import encode_json
 
 logger = logging.getLogger(__name__)
@@ -39,7 +37,7 @@ def _nullify_non_finite(value: Any) -> Any:
 
 
 def _json_column(value: Any) -> str:
-    return orjson.dumps(value, option=orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_NON_STR_KEYS).decode()
+    return encode_json(value).decode()
 
 
 def summary_trace_index(episode: Any) -> int:

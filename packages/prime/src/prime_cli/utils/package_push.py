@@ -19,6 +19,7 @@ import typer
 from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 
 from ..client import APIClient, APIError
+from ..core import is_http_status
 from .hub import HubAPIError
 from .package_archive import write_source_archive
 from .plain import get_console
@@ -120,8 +121,7 @@ def _prompt_for_username(api: APIClient) -> str:
         try:
             api.patch("/user/slug", json={"slug": chosen})
         except APIError as e:
-            message = str(e)
-            if "409" in message or "already taken" in message.lower():
+            if is_http_status(e, 409) or "already taken" in str(e).lower():
                 print_("[red]That username is already taken.[/red] Please choose another.")
                 continue
             raise PushError(f"Failed to set username: {e}") from e

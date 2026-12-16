@@ -27,6 +27,7 @@ from prime_sandboxes import (
 )
 from rich.markup import escape
 
+from ..core import is_http_status
 from ..utils import (
     PlainTyper,
     build_table,
@@ -270,11 +271,7 @@ def _import_volume(
     try:
         sandbox_client.volumes.create(name, team_id=team_id, size_gb=size_gb)
     except APIError as error:
-        status_code = getattr(error, "status_code", None)
-        if status_code is not None:
-            if status_code != 409:
-                raise
-        elif not str(error).startswith("HTTP 409:"):
+        if not is_http_status(error, 409):
             raise
         # 409 from create is C3's name-taken: the volume already exists in
         # this scope. The importer attaches at the volume's current durable

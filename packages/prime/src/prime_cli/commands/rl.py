@@ -1053,11 +1053,15 @@ def _check_config(run_id: str, output: str) -> Dict[str, Any]:
         return check
 
     if check["configCheck"] == "rejected":
-        reason = check["errorMessage"] or "The run failed before it started."
-        console.print(f"[red]Config rejected:[/red] {rich_escape(reason)}")
+        # The cluster's reason says what went wrong and whose it is to fix.
+        reason = check["errorMessage"] or (
+            f"the cluster stopped it without giving a reason. Check `prime train logs {run_id}`, "
+            "and contact support with the run ID if they show nothing."
+        )
+        console.print(f"[red]Run {run_id} didn't start:[/red] {rich_escape(reason)}")
         console.print(
-            "[dim]Fix the config and launch again; `prime train validate <config>` "
-            "checks it without starting a run.[/dim]"
+            "[dim]Launch again once that's fixed; `prime train validate <config>` "
+            "checks a config without starting a run.[/dim]"
         )
     elif check["configCheck"] == "queued":
         console.print(

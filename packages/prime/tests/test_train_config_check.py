@@ -75,9 +75,16 @@ def test_rejected_config_prints_the_cluster_error_and_exits_1(launch) -> None:
     result, gets = launch([_run("CREATING"), _run("FAILED", message)])
     assert result.exit_code == 1, result.output
     assert gets == ["/rft/runs/r1", "/rft/runs/r1"]
-    assert f"Config rejected: {message}" in result.output
+    assert f"Run r1 didn't start: {message}" in result.output
     assert "prime train validate" in result.output
     assert "Monitor run at" not in result.output
+
+
+def test_a_failure_without_a_reason_says_where_to_look(launch) -> None:
+    result, _ = launch([_run("FAILED", None)])
+    assert result.exit_code == 1, result.output
+    assert "Run r1 didn't start: the cluster stopped it without giving a reason." in result.output
+    assert "prime train logs r1" in result.output
 
 
 def test_rejected_config_json(launch) -> None:

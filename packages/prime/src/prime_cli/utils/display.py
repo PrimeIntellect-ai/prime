@@ -115,21 +115,6 @@ POD_STATUS_COLORS = {
     "INSTALLING": "yellow",
 }
 
-STOCK_STATUS_COLORS = {
-    "High": "green",
-    "Medium": "yellow",
-    "Low": "red",
-}
-
-DISK_STATUS_COLORS = {
-    "ACTIVE": "green",
-    "PROVISIONING": "yellow",
-    "PENDING": "yellow",
-    "STOPPED": "blue",
-    "ERROR": "red",
-    "TERMINATED": "white",
-}
-
 SLURM_CLUSTER_STATUS_COLORS = {
     "PENDING": "yellow",
     "DEPLOYING": "yellow",

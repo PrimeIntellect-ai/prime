@@ -29,29 +29,30 @@ async def main():
 asyncio.run(main())
 ```
 
-### Restrict browser access with Prime
+### Choose who can connect
 
-Tunnels are public by default, even when you select a team. To require
-Prime sign-in, choose one of these options in the example above.
+Tunnels are public by default, even when you select a team.
+To restrict access, pass one of these options to `Tunnel`.
 
-| Who can open the URL | Constructor |
+| Who can connect | Option |
 | --- | --- |
-| Only the creator | `Tunnel(local_port=8765, access="owner")` |
-| Current members of a team | `Tunnel(local_port=8765, access="team", team_id="your-team-id")` |
+| Only the creator's Prime account | `access="owner"` |
+| Current members of a team | `access="team", team_id="your-team-id"` |
+| Anyone with the tunnel credentials | `http_user="alice"` |
 
-Share the URL directly. Viewers sign in with their own Prime accounts.
-If you omit `team_id`, the SDK checks `PRIME_TEAM_ID`, then your configured
-team. Team mode fails if neither is set. If an owner-only tunnel belongs
-to a team, the creator must remain a member to open it.
+**Prime sign-in** uses each visitor's Prime account. Team access requires
+a team ID. If you omit `team_id`, the SDK checks `PRIME_TEAM_ID`, then your
+configured team. For owner access on a team tunnel, the creator must
+remain a member.
 
 Tunnel sessions last one hour. Reload the page to sign back in. On a
 shared computer, use **Sign out of tunnel** in the tunnel actions menu
 before signing out of Prime. Prime sign-in reserves the `Authorization`
 header, so your application won't receive it.
 
-For automated clients, use `http_user="alice"` instead. The SDK exposes
-the generated Basic auth password through `tunnel.http_password` after
-startup. You cannot combine `http_user` and `access`.
+**HTTP Basic auth** requires the username you choose and a generated
+password. Read `tunnel.http_password` after startup. You can't combine
+`http_user` and `access`.
 
 ### Restarting a tunnel
 
@@ -97,13 +98,13 @@ probe cannot sign in through a browser.
 # Start a public tunnel
 prime tunnel start --port 8765
 
-# Open a dashboard using your Prime account
+# Restrict access to your Prime account
 prime tunnel start --port 8765 --access owner
 
 # Share the URL with members of a team
 prime tunnel start --port 8765 --access team --team-id YOUR_TEAM_ID
 
-# Use Basic auth for a script
+# Require a username and password
 prime tunnel start --port 8765 --basic-auth alice
 
 # List active tunnels

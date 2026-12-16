@@ -11,6 +11,7 @@ from prime_cli.core import Config
 
 from ..client import APIClient, APIError
 from ..utils import PlainTyper, get_console, kube_token_cache, require_persistent_context
+from ..utils.telemetry import telemetry_env_override
 from .teams import fetch_teams
 
 app = PlainTyper(help="Configure the CLI", no_args_is_help=True)
@@ -119,6 +120,16 @@ def view() -> None:
     if _env_set("PRIME_TRACES_OPT_OUT"):
         opt_out_label = f"{os.environ['PRIME_TRACES_OPT_OUT']} (from env var)"
     table.add_row("Traces Opt Out", opt_out_label)
+
+    # Show the effective telemetry state; an env var only counts as an
+    # override when it actually takes effect (e.g. DO_NOT_TRACK=0 is ignored).
+    override = telemetry_env_override()
+    if override is not None:
+        value, source = override
+        telemetry_label = f"{value} ({source})"
+    else:
+        telemetry_label = str(settings.get("telemetry_enabled", True))
+    table.add_row("Telemetry", telemetry_label)
 
     console.print(table)
 
@@ -424,6 +435,29 @@ def set_traces_opt_out(
 
 
 @app.command(no_args_is_help=True)
+def set_telemetry(
+    enabled: str = typer.Argument(
+        ...,
+        help="Enable CLI usage telemetry: true or false",
+    ),
+) -> None:
+    """Enable or disable CLI usage telemetry.
+
+    Events are anonymous before login; once logged in, telemetry requests
+    authenticate with your API key and link to your account.
+    """
+    require_persistent_context()
+    value = enabled.lower()
+    if value not in ("true", "false"):
+        console.print("[red]Error: Value must be 'true' or 'false'[/red]")
+        raise typer.Exit(1)
+
+    config = Config()
+    config.set_telemetry_enabled(value == "true")
+    console.print(f"[green]Telemetry set to: {value}[/green]")
+
+
+@app.command(no_args_is_help=True)
 def set_ssh_key_path(
     path: str = typer.Argument(
         ...,
@@ -454,6 +488,7 @@ def reset(
         config.set_traces_url("")
         config.set_ssh_key_path(Config.DEFAULT_SSH_KEY_PATH)
         config.set_traces_opt_out(False)
+        config.set_telemetry_enabled(True)
         config.set_current_environment("production")
         try:
             kube_token_cache.clear_all()

@@ -23,6 +23,7 @@ from ..utils import (
     get_console,
     json_output_help,
     output_data_as_json,
+    telemetry,
 )
 from ..utils.display import get_eval_viewer_url
 from ..utils.env_metadata import find_environment_metadata
@@ -207,6 +208,7 @@ subcommands_app = PlainTyper()
 
 
 def _write_eval_run_help() -> None:
+    telemetry.note_help_shown()
     sys.stdout.write(EVAL_RUN_HELP)
     sys.stdout.flush()
 

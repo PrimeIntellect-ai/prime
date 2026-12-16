@@ -30,6 +30,7 @@ class ConfigModel(BaseModel):
     ssh_key_path: str = str(Path.home() / ".ssh" / "id_rsa")
     current_environment: str = "production"
     traces_opt_out: bool = False
+    telemetry_enabled: bool = True
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -328,6 +329,19 @@ class Config:
         self._save_config(self.config)
 
     @property
+    def telemetry_enabled(self) -> bool:
+        """Get telemetry_enabled setting from config file (default: enabled)."""
+        val = self.config.get("telemetry_enabled", True)
+        if isinstance(val, str):
+            return val.lower() == "true"
+        return bool(val)
+
+    def set_telemetry_enabled(self, value: bool) -> None:
+        """Set telemetry_enabled in config file"""
+        self.config["telemetry_enabled"] = value
+        self._save_config(self.config)
+
+    @property
     def current_environment(self) -> str:
         """Get current environment name"""
         current_env: str = self.config.get("current_environment", "production")
@@ -365,6 +379,7 @@ class Config:
             "ssh_key_path": self.ssh_key_path,
             "current_environment": self.current_environment,
             "traces_opt_out": self.traces_opt_out,
+            "telemetry_enabled": self.telemetry_enabled,
         }
 
     def save_environment(self, name: str) -> None:

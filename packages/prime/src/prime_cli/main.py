@@ -31,7 +31,7 @@ from .commands.volumes import app as volumes_app
 from .commands.wallet import WALLET_JSON_HELP, wallet_command
 from .commands.whoami import app as whoami_app
 from .core import Config
-from .utils import PlainTyper, get_console
+from .utils import PlainTyper, get_console, telemetry
 from .utils.version_check import check_for_update
 
 app = PlainTyper(
@@ -95,10 +95,6 @@ def callback(
     ),
 ) -> None:
     """Prime Intellect CLI"""
-    if version_flag:
-        typer.echo(f"Prime CLI version: {__version__}")
-        raise typer.Exit()
-
     if context:
         import os
 
@@ -132,6 +128,13 @@ def callback(
                 os.environ["PRIME_CONTEXT"] = previous_context
 
         ctx.call_on_close(restore_context)
+
+    if version_flag:
+        # Runs after the --context block so the telemetry snapshot targets
+        # the selected context even though --version exits early.
+        typer.echo(f"Prime CLI version: {__version__}")
+        telemetry.note_version()
+        raise typer.Exit()
 
     # Check for updates (only when a subcommand is being executed)
     if ctx.invoked_subcommand is not None:

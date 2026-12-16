@@ -16,6 +16,15 @@ def _no_user_identity_agent(monkeypatch):
     monkeypatch.setattr(volumes, "_identity_agent", lambda host: None)
 
 
+@pytest.fixture(autouse=True)
+def _no_config_check_wait(monkeypatch):
+    """Dispatch tests mock create_run only: skip polling the run after it.
+    test_train_config_check.py puts the real wait back."""
+    from prime_cli.commands import rl
+
+    monkeypatch.setattr(rl, "_check_config", lambda run_id, output: {})
+
+
 @pytest.fixture
 def hub(monkeypatch, tmp_path):
     """A fake Hub API that every APIClient talks to, for push tests."""

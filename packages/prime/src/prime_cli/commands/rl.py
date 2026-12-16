@@ -79,7 +79,10 @@ LOG_TAIL_LINES = 10
 
 RL_DISPATCH_JSON_HELP = json_output_help(
     ".run = {runId, sourceRef?, clusterId?, onDemand?, gpuType?, pricePerGpuHour?, "
-    "estimatedCostPerHour?, isBeta?}",
+    "estimatedCostPerHour?, isBeta?, status?, configCheck?, errorMessage?}",
+    ".run.configCheck = accepted | rejected | queued | pending — the cluster's config check; "
+    "rejected exits 1 with the cluster's errorMessage, pending means it was still running "
+    "when the CLI stopped waiting; absent with --no-wait",
 )
 
 RL_MODELS_JSON_HELP = json_output_help(
@@ -157,6 +160,9 @@ HOSTED_TRAINING_LOG_FOLLOW_POLL_SECONDS = 5
 
 HOSTED_TRAINING_STOP_POLL_SECONDS = 3
 HOSTED_TRAINING_STOP_MAX_POLLS = 60
+# A cold config resolve on the cluster takes about 3.5 minutes.
+CONFIG_CHECK_POLL_SECONDS = 5
+CONFIG_CHECK_MAX_SECONDS = 300
 VOLUME_READY_POLL_SECONDS = 3
 VOLUME_READY_MAX_SECONDS = 180
 VOLUME_DEFAULT_SIZE = "5Ti"  # same default as `prime volumes create`
@@ -705,6 +711,7 @@ def _dispatch_dedicated_run(
     resume_step: Optional[int] = None,
     init_from: Optional[str] = None,
     init_step: Optional[int] = None,
+    wait: bool = True,
 ) -> None:
     """Hand off to /api/v1/training/runs (prime-rl on a registered
     PrimeCluster). Serves both dedicated run kinds: full-FT RL mega-TOMLs
@@ -917,6 +924,7 @@ def _dispatch_dedicated_run(
         result,
         output=output,
         source_ref=resolved_source_ref,
+        check_config=wait,
     )
 
 
@@ -936,6 +944,7 @@ def _report_dispatch(
     *,
     output: str,
     source_ref: Optional[str] = None,
+    check_config: bool = False,
 ) -> None:
     if output == "json":
         # Don't expose token_value in JSON output either — the chart
@@ -954,7 +963,11 @@ def _report_dispatch(
             run_json["pricePerGpuHour"] = result.price_per_gpu_hour
             run_json["estimatedCostPerHour"] = result.estimated_cost_per_hour
             run_json["isBeta"] = result.is_beta
+        check = _check_config(result.run_id, output) if check_config else {}
+        run_json.update(check)
         output_data_as_json({"run": run_json}, console)
+        if check.get("configCheck") == "rejected":
+            raise typer.Exit(1)
         return
 
     # Don't print result.token_value: the platform wires it into the
@@ -980,9 +993,80 @@ def _report_dispatch(
             "when the run ends.[/dim]"
         )
 
+    if check_config and _check_config(result.run_id, output).get("configCheck") == "rejected":
+        raise typer.Exit(1)
+
     dashboard_url = f"{Config().frontend_url}/dashboard/training/{result.run_id}"
     console.print("\n[cyan]Monitor run at:[/cyan]")
     console.print(f"  [link={dashboard_url}]{dashboard_url}[/link]")
+
+
+def _await_config_check(run_id: str, output: str) -> Optional[RLRun]:
+    """Poll the run until it leaves PENDING / CREATING, where the cluster
+    resolves and validates the config, or until CONFIG_CHECK_MAX_SECONDS
+    pass. Returns the last run read, None if no read succeeded."""
+    client = RLClient(APIClient())
+    run: Optional[RLRun] = None
+    deadline = time.monotonic() + CONFIG_CHECK_MAX_SECONDS
+    status_ctx = (
+        console.status("[bold blue]Checking the config on the cluster...", spinner="dots")
+        if output != "json"
+        else nullcontext()
+    )
+    with status_ctx:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return run
+            try:
+                run = client.get_run(run_id, timeout=max(1, int(remaining)))
+            except APIError:
+                pass  # a failed poll says nothing about the config; try again
+            if run is not None and run.status.upper() not in ("PENDING", "CREATING"):
+                return run
+            time.sleep(max(0, min(CONFIG_CHECK_POLL_SECONDS, deadline - time.monotonic())))
+
+
+def _check_config(run_id: str, output: str) -> Dict[str, Any]:
+    """Wait for the cluster's config check, print its outcome in text mode,
+    and return it as JSON fields."""
+    run = _await_config_check(run_id, output)
+    if run is None:
+        check: Dict[str, Any] = {"configCheck": "pending"}
+    else:
+        status = run.status.upper()
+        outcome = {"PENDING": "pending", "CREATING": "pending", "QUEUED": "queued"}
+        check = {"status": status, "configCheck": outcome.get(status, "accepted")}
+        if status == "FAILED":
+            check.update(configCheck="rejected", errorMessage=run.error_message)
+    if output == "json":
+        return check
+
+    if check["configCheck"] == "rejected":
+        reason = check["errorMessage"] or "The run failed before it started."
+        console.print(f"[red]Config rejected:[/red] {rich_escape(reason)}")
+        console.print(
+            "[dim]Fix the config and launch again; `prime train validate <config>` "
+            "checks it without starting a run.[/dim]"
+        )
+    elif check["configCheck"] == "queued":
+        console.print(
+            "[yellow]Queued[/yellow] for capacity: the cluster checks the config "
+            "when the run starts."
+        )
+    elif check["configCheck"] == "accepted":
+        status = check["status"]
+        color = _get_status_color(status)
+        console.print(
+            f"[green]Config accepted[/green] by the cluster (status [{color}]{status}[/{color}])"
+        )
+    else:
+        console.print(
+            f"[yellow]The cluster is still checking the config after "
+            f"{CONFIG_CHECK_MAX_SECONDS // 60} minutes.[/yellow] "
+            f"Follow the run with `prime train get {run_id}` or at the URL below."
+        )
+    return check
 
 
 def _ensure_volume(
@@ -1493,6 +1577,11 @@ def create_run(
         min=0,
         help="Checkpoint step of --init-from to load weights from.",
     ),
+    no_wait: bool = typer.Option(
+        False,
+        "--no-wait",
+        help="Return once the run is created, without waiting for the cluster to check the config",
+    ),
 ) -> None:
     """Launch a Hosted Training run from a config file.
 
@@ -1593,6 +1682,7 @@ def create_run(
         resume_step=resume_step,
         init_from=init_from.strip() if init_from is not None else None,
         init_step=init_step,
+        wait=not no_wait,
     )
 
 

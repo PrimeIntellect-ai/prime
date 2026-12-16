@@ -959,7 +959,6 @@ def fork_source_response() -> dict:
         "team_id": "team-1",
         "labels": ["a"],
         "timeout_minutes": 90,
-        "region": "us",
         "gpu_count": 0,
         "gpu_type": None,
         "cpu_cores": 2.0,
@@ -1124,7 +1123,7 @@ async def test_fork_defaults_to_a_disk_checkpoint_and_restore(checkpoint_client,
     assert "restore_memory" not in payload
     assert payload["name"] == "box-fork"
     assert payload["team_id"] == "team-1"
-    assert payload["region"] == "us"
+    assert "region" not in payload
     assert payload["cpu_cores"] == 2.0
     assert payload["memory_gb"] == 4.0
     assert payload["gpu_count"] == 0

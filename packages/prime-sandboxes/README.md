@@ -342,7 +342,7 @@ Regenerate the Python protocol bindings from the platform checkout with
 
 `fork()` creates a new sandbox from the source's filesystem. By default it
 checkpoints the source's disk, waits for the checkpoint to be DURABLE, and
-creates the fork with the source's shape, team, region, timeout, and labels; the
+creates the fork with the source's shape, team, timeout, and labels; the
 source keeps running:
 
 ```python

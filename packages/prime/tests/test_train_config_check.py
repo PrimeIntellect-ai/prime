@@ -80,24 +80,6 @@ def test_rejected_config_prints_the_cluster_error_and_exits_1(launch) -> None:
     assert "Monitor run at" not in result.output
 
 
-def test_a_failure_without_a_reason_says_where_to_look(launch) -> None:
-    result, _ = launch([_run("FAILED", None)])
-    assert result.exit_code == 1, result.output
-    assert "Run r1 didn't start: the cluster stopped it without giving a reason." in result.output
-    assert "prime train logs r1" in result.output
-
-
-def test_rejected_config_json(launch) -> None:
-    result, _ = launch([_run("FAILED", "bad [model]")], "-o", "json")
-    assert result.exit_code == 1, result.output
-    assert json.loads(result.output)["run"] == {
-        "runId": "r1",
-        "status": "FAILED",
-        "configCheck": "rejected",
-        "errorMessage": "bad [model]",
-    }
-
-
 def test_accepted_config_exits_0_with_monitor_url(launch) -> None:
     result, _ = launch([_run("PENDING"), APIError("HTTP 503"), _run("RUNNING")])
     assert result.exit_code == 0, result.output

@@ -956,9 +956,7 @@ def _report_dispatch(
 
 
 def _config_check_pending(run: RLRun) -> bool:
-    """PENDING, or CREATING while the cluster resolves the config. A
-    CREATING run past PreparingConfiguration passed the check; without a
-    stage (older platforms) it only counts as passed once it leaves CREATING."""
+    """PENDING, or CREATING before the run's stage passes PreparingConfiguration."""
     status = run.status.upper()
     if status == "CREATING":
         return run.stage in (None, "", "PreparingConfiguration")

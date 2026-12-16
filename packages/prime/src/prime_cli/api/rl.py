@@ -108,7 +108,7 @@ class RLRun(BaseModel):
     completed_at: Optional[datetime] = Field(None, alias="completedAt")
     error_message: Optional[str] = Field(None, alias="errorMessage")
     # The operator's startup stage (PreparingConfiguration while the cluster
-    # resolves the config). None when unset or from a platform that predates it.
+    # resolves the config).
     stage: Optional[str] = None
     created_at: datetime = Field(..., alias="createdAt")
     updated_at: datetime = Field(..., alias="updatedAt")

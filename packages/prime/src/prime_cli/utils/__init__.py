@@ -14,7 +14,6 @@ from .display import (
 )
 from .formatters import (
     format_ip_display,
-    format_price,
     format_resources,
     obfuscate_env_vars,
     obfuscate_secrets,
@@ -50,7 +49,6 @@ __all__ = [
     "obfuscate_env_vars",
     "obfuscate_secrets",
     "format_ip_display",
-    "format_price",
     "format_resources",
     "strip_ansi",
     "json_help",

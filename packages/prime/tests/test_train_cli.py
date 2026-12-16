@@ -99,7 +99,8 @@ def test_train_rl_config_dispatches_without_deployment_block(monkeypatch, tmp_pa
     captured = _capture_fft_dispatch(monkeypatch)
     cfg = tmp_path / "rl.toml"
     cfg.write_text(
-        'mode = "rl"\nmax_steps = 20\n\n[model]\nname = "Qwen/Qwen3-0.6B"\n\n[orchestrator]\n'
+        'mode = "rl"\nname = "my-run"\ntype = "full_finetune"\nmax_steps = 20\n\n'
+        '[model]\nname = "Qwen/Qwen3-0.6B"\n\n[orchestrator]\n'
     )
     result = runner.invoke(app, ["train", str(cfg), "-y", "-o", "json"], env=TEST_ENV)
     assert result.exit_code == 0, result.output
@@ -107,6 +108,9 @@ def test_train_rl_config_dispatches_without_deployment_block(monkeypatch, tmp_pa
     assert len(captured) == 1
     assert "deployment" not in captured[0]["config"]
     assert "mode" not in captured[0]
+    # The CLI's own keys name the run and stay out of the config prime-rl reads.
+    assert captured[0]["name"] == "my-run"
+    assert not {"name", "type", "mode"} & set(captured[0]["config"])
 
 
 def test_train_reports_missing_and_invalid_config(monkeypatch, tmp_path: Path) -> None:
@@ -2340,7 +2344,6 @@ def test_train_validate_prints_cluster_image_and_footprint(monkeypatch, tmp_path
         "on_demand",
     )
     assert body["config"] == {
-        "name": "exp",
         "model": {"name": "Qwen/Qwen3-0.6B"},
         "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1},
     }

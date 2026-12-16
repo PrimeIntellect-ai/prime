@@ -585,18 +585,8 @@ def _collect_secrets(env: Optional[List[str]], env_files: List[str]) -> Dict[str
     return secrets
 
 
-# Strip CLI-only secret-loading keys before shipping the TOML to the
-# backend. `env_file` / `env_files` only meaningfully exist on the
-# caller's filesystem — the hosted pod doesn't see them, and prime-rl
-# has no use for the paths once we've already materialized the secrets
-# into the per-run k8s Secret above. Leaving them in the config either
-# confuses prime-rl (unknown field) or silently sends it chasing
-# phantom paths. `image_tag` is similarly chart-level — the backend
-# parses it off the request body, not the embedded prime-rl config.
-# `type` is stripped here too rather than left for the backend's
-# legacy CLI-metadata cleanup to silently absorb. `mode` travels as the
-# request's own `mode` field instead: prime-rl builds older than its
-# `mode` field reject the key as an extra input.
+# Keys the CLI reads and prime-rl doesn't know, which it refuses: they stay out of the config the
+# cluster resolves. `name` names the run and `mode` travels as the request's own field.
 _CLI_ONLY_KEYS = frozenset(
     {
         "env_file",
@@ -608,6 +598,8 @@ _CLI_ONLY_KEYS = frozenset(
         "volume",
         "volume_size",
         "source_ref",
+        "name",
+        "type",
         "mode",
     }
 )

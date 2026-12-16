@@ -861,6 +861,7 @@ def _workload_state_cell(workload: FactoryWorkload) -> str:
 
 
 JOB_NAME_MAX = 40
+NODELIST_WIDTH_MAX = 40
 
 
 def _short_job_name(name: str) -> str:
@@ -886,12 +887,19 @@ WORKLOAD_COLUMNS: Dict[str, Dict[str, Any]] = {
     "AGE": {"justify": "right", "no_wrap": True},
     "DURATION": {"justify": "right", "no_wrap": True},
     "REASON": {"style": "yellow"},
+    "JOBID": {"justify": "right", "no_wrap": True},
+    "NODELIST": {"overflow": "fold", "max_width": NODELIST_WIDTH_MAX},
     "ID": {"style": "dim", "no_wrap": True},
 }
 
 
 def _workload_cells(
-    job: FactoryWorkload, gpus_per_node: int, show_duration: bool, show_reason: bool
+    job: FactoryWorkload,
+    gpus_per_node: int,
+    show_duration: bool,
+    show_reason: bool,
+    show_job_id: bool = False,
+    show_nodelist: bool = False,
 ) -> List[Any]:
     cells: List[Any] = [
         _name_cell(f"    {_short_job_name(job.name)}") if job.name else _name_cell("    -", "dim"),
@@ -904,6 +912,10 @@ def _workload_cells(
         cells.append(_workload_duration_cell(job))
     if show_reason:
         cells.append(rich_escape(job.reason) if job.reason else "[dim]-[/dim]")
+    if show_job_id:
+        cells.append(str(job.slurm_job_id) if job.slurm_job_id is not None else "[dim]-[/dim]")
+    if show_nodelist:
+        cells.append(rich_escape(job.nodelist) if job.nodelist else "[dim]-[/dim]")
     cells.append(rich_escape(job.id))
     return cells
 
@@ -1019,6 +1031,13 @@ def _render_workloads(
         columns.append("DURATION")
     if show_reason:
         columns.append("REASON")
+    # Older servers send neither; each column appears once a row carries it.
+    show_job_id = any(row.slurm_job_id is not None for row in rows)
+    show_nodelist = any(row.nodelist for row in rows)
+    if show_job_id:
+        columns.append("JOBID")
+    if show_nodelist:
+        columns.append("NODELIST")
     columns.append("ID")
 
     status_index: Dict[Optional[str], int] = {}
@@ -1069,7 +1088,14 @@ def _render_workloads(
             else:
                 headers = [(label, kinds.pop(label, None))]
             cells = [
-                _workload_cells(job, cluster_gpus_per_node, show_duration, show_reason)
+                _workload_cells(
+                    job,
+                    cluster_gpus_per_node,
+                    show_duration,
+                    show_reason,
+                    show_job_id,
+                    show_nodelist,
+                )
                 for job in sorted(jobs, key=_workload_sort_key)
             ]
             blocks.append((headers, cells))
@@ -1083,6 +1109,10 @@ def _render_workloads(
         for _, jobs in blocks:
             for cells in jobs:
                 widths = [max(w, _cell_width(cell)) for w, cell in zip(widths, cells)]
+    if show_nodelist:
+        # A 128-node job's hostlist folds rather than squeezing NAME to nothing.
+        index = columns.index("NODELIST")
+        widths[index] = min(widths[index], NODELIST_WIDTH_MAX)
     if not is_plain_mode():
         # NAME never pushes a table past the terminal: it gets the room left
         # after the other columns, their padding, and the borders.
@@ -1513,7 +1543,20 @@ def _node_state_cell(node: FactoryNode) -> str:
     notes = [note for note in notes if note]
     if notes:
         cell += f" [dim]({rich_escape(', '.join(notes))})[/dim]"
+    if node.slurm_reason:
+        cell += f" [yellow]{rich_escape(_short_reason(node.slurm_reason))}[/yellow]"
     return cell
+
+
+SLURM_REASON_MAX = 48
+
+
+def _short_reason(reason: str) -> str:
+    """Slurm's free-text Reason on one line, cut at SLURM_REASON_MAX; --json has it whole."""
+    text = " ".join(reason.split())
+    if len(text) <= SLURM_REASON_MAX:
+        return f'"{text}"'
+    return f'"{text[: SLURM_REASON_MAX - 1]}…"'
 
 
 def _taint_reason_label(node: FactoryNode) -> Optional[str]:

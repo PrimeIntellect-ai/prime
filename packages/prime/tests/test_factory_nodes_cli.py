@@ -742,3 +742,30 @@ def test_nodes_json_passes_the_pending_reboot_through(
     data = json.loads(result.output)
     (node,) = data["clusters"][0]["nodes"]
     assert node["power_cycle_requested_at"] == "2026-12-03T20:39:03Z"
+
+
+def test_nodes_shows_the_slurm_drain_reason_next_to_the_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    long_reason = "Recap hold: GPU 3 RMA opened with the DC, waiting on parts since Dec 4"
+    payload = _nodes_payload(
+        nodes=[
+            _node("gpu-075", state="draining", slurm_reason="DC fan"),
+            _node("gpu-153", state="draining", slurm_reason=long_reason),
+            _node("gpu-01"),
+        ]
+    )
+    _install(monkeypatch, payload)
+
+    result = runner.invoke(app, ["factory", "nodes"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert 'draining "DC fan"' in output
+    assert '"Recap hold: GPU 3 RMA opened with the DC, waiti…"' in output
+    gpu_01 = next(line for line in output.splitlines() if "gpu-01 " in line)
+    assert '"' not in gpu_01
+
+    result = runner.invoke(app, ["factory", "nodes", "--json"], env=TEST_ENV)
+    nodes = json.loads(result.output)["clusters"][0]["nodes"]
+    assert nodes[1]["slurm_reason"] == long_reason

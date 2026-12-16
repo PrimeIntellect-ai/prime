@@ -7,13 +7,13 @@ token; admin role is gated server-side.
 """
 
 import os
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
-from prime_cli.core import APIClient, APIError, NotFoundError, default_user_agent
+from prime_cli.core import APIClient, APIError, default_user_agent
 
 # The only repo the hosted source overlay runs code from. The platform and
 # validator enforce the same restriction server-side; the CLI just resolves
@@ -30,29 +30,36 @@ CREATE_RUN_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 # R2 bucket ensure) before answering: 40-60s on prod for a busy team wallet
 # (ENG-7624), past the 30s default, while the row still lands server-side.
 VOLUME_WRITE_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
+# Validation compiles the config on the cluster that would run it: up to
+# ~90s on a cold cluster.
+VALIDATE_TIMEOUT = httpx.Timeout(150.0, connect=10.0)
 
 
-class PreparedTrainingRuntime(BaseModel):
-    repository: Literal["ghcr.io/primeintellect-ai/prime-rl"]
-    digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
-    image_commit: str = Field(pattern=r"^[0-9a-f]{40}$")
-    source_commit: Optional[str] = Field(None, pattern=r"^[0-9a-f]{40}$")
-    schema_commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+class RoleFootprint(BaseModel):
+    replicas: int
+    nodes: int
+    gpus: int
 
 
-class SchemaInstallInputs(BaseModel):
-    python: Literal["3.12"]
-    requirements: List[str]
-    constraints: List[str]
+class TrainingFootprint(BaseModel):
+    gpus: int
+    nodes: int
+    roles: Dict[str, RoleFootprint] = Field(default_factory=dict)
 
 
-class LocalValidationPreparation(BaseModel):
-    contract_version: Literal[1]
-    mode: Literal["rl", "sft", "pretrain"]
-    runtime: PreparedTrainingRuntime
-    schema_install: SchemaInstallInputs
-    submission_supported: bool
-    supervised_online_eval_supported: bool = False
+class TrainingValidation(BaseModel):
+    """Response from POST /v1/training/runs/validate: what the cluster
+    resolved the config to, without creating a run."""
+
+    cluster_id: Optional[str] = Field(None, alias="clusterId")
+    image: str
+    source_commit: Optional[str] = Field(None, alias="sourceCommit")
+    footprint: TrainingFootprint
+    model: Optional[str] = None
+    max_steps: Optional[int] = Field(None, alias="maxSteps")
+    envs: Any = None
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class HostedTrainingRunResponse(BaseModel):
@@ -91,49 +98,6 @@ class AvailableGpuTypesResponse(BaseModel):
 
     gpu_types: List[str] = Field(default_factory=list, alias="gpuTypes")
     on_demand_gpu_types: List[str] = Field(default_factory=list, alias="onDemandGpuTypes")
-
-    model_config = ConfigDict(populate_by_name=True)
-
-
-class FFTModelClusterInfo(BaseModel):
-    """One cluster the caller can dispatch an FFT run to that already has
-    the parent model cached.
-
-    Intentionally narrower than the backend `FFTModelClusterInfo`
-    schema: `cache_synced_at` is dropped because cache freshness is an
-    implementation detail the user shouldn't reason about — the
-    dispatch picker already gates on PRESENT-cache clusters, so any
-    entry surfaced here is warm.
-
-    `on_demand` marks an anonymous shared-pool entry: one per GPU type,
-    with empty `cluster_id` and `cluster_name`, because the backend does
-    not expose pool cluster identity.
-    """
-
-    cluster_id: str = Field("", alias="clusterId")
-    cluster_name: str = Field("", alias="clusterName")
-    gpu_type: str | None = Field(None, alias="gpuType")
-    on_demand: bool = Field(False, alias="onDemand")
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    @field_validator("cluster_id", "cluster_name", mode="before")
-    @classmethod
-    def _null_is_empty(cls, value: Any) -> Any:
-        return "" if value is None else value
-
-    @field_validator("on_demand", mode="before")
-    @classmethod
-    def _null_is_false(cls, value: Any) -> Any:
-        return False if value is None else value
-
-
-class AvailableFFTModel(BaseModel):
-    """A model that is cached and ready for FFT dispatch on at least one
-    eligible PrimeCluster."""
-
-    name: str = Field(..., description="Model name")
-    clusters: list[FFTModelClusterInfo] = Field(default_factory=list)
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -187,56 +151,24 @@ class OnDemandGpuTypeAvailability(BaseModel):
 
 
 class PinnableCluster(BaseModel):
-    """A cluster a run can be pinned to with `clusterId` on create.
+    """One of the caller team's own dedicated clusters, which a run can be
+    pinned to with `clusterId` on create."""
 
-    Only the caller team's own dedicated clusters can be pinned. Older
-    backends also listed shared on-demand pool clusters, marked
-    `on_demand` (and `owned_type` for a GPU type the caller also
-    reserves); both flags are deprecated and such entries are never
-    shown or offered for pinning (see `is_pinnable`).
-    """
-
-    cluster_id: str = Field("", alias="clusterId")
-    cluster_name: str = Field("", alias="clusterName")
+    cluster_id: str = Field(..., alias="clusterId")
+    cluster_name: str = Field(..., alias="clusterName")
     gpu_type: str | None = Field(None, alias="gpuType")
-    on_demand: bool = Field(False, alias="onDemand")
-    owned_type: bool = Field(False, alias="ownedType")
 
     model_config = ConfigDict(populate_by_name=True)
-
-    @field_validator("cluster_id", "cluster_name", mode="before")
-    @classmethod
-    def _null_is_empty(cls, value: Any) -> Any:
-        return "" if value is None else value
-
-    @field_validator("on_demand", "owned_type", mode="before")
-    @classmethod
-    def _null_is_false(cls, value: Any) -> Any:
-        return False if value is None else value
-
-    @property
-    def is_pinnable(self) -> bool:
-        """A dedicated cluster with an ID `--cluster-id` can name."""
-        return not self.on_demand and bool(self.cluster_id.strip())
 
 
 class AvailableFFTModelsResponse(BaseModel):
     """Response from GET /v1/training/available-fft-models."""
 
-    models: list[AvailableFFTModel] = Field(default_factory=list)
     on_demand: list[OnDemandGpuTypeAvailability] = Field(default_factory=list, alias="onDemand")
     # The clusters `clusterId` on create accepts for the caller: its team's
     # own dedicated clusters. None, not empty, when the backend predates
     # cluster pinning and omits the field.
     clusters: list[PinnableCluster] | None = None
-    # Three states. Explicit False: the account is not enrolled in the
-    # on-demand beta, so an empty `on_demand` list is an access denial —
-    # the only case where "contact support to request access" is the right
-    # message. Explicit True: enrolled, an empty list just means no
-    # capacity is currently listed. None: no enrollment signal reached us
-    # (older backend that omits the field, a swallowed 404/discovery
-    # error) — must never be rendered as a denial.
-    on_demand_beta_access: bool | None = Field(None, alias="onDemandBetaAccess")
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -362,12 +294,14 @@ class HostedTrainingClient:
     def __init__(self, client: APIClient) -> None:
         self.client = client
 
-    def prepare_local_validation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        response = self.client.post("/training/runs/prepare", json=payload)
-        try:
-            return LocalValidationPreparation.model_validate(response).model_dump()
-        except PydanticValidationError as exc:
-            raise APIError(f"Failed to parse local validation preparation: {exc}") from exc
+    def validate_run(self, payload: Dict[str, Any]) -> TrainingValidation:
+        """POST /v1/training/runs/validate: the platform validates the
+        config on the cluster that would run it. A rejected config is a 4xx
+        whose detail carries the cluster's error."""
+        response = self.client.post(
+            "/training/runs/validate", json=payload, timeout=VALIDATE_TIMEOUT
+        )
+        return TrainingValidation.model_validate(response)
 
     def create_run(self, payload: Dict[str, Any]) -> HostedTrainingRunResponse:
         """POST /v1/training/runs. Backend mints a per-run API token and
@@ -602,53 +536,25 @@ class HostedTrainingClient:
         team_id: str | None = None,
         *,
         include_owned_types: bool = False,
-        missing_ok: bool = True,
     ) -> AvailableFFTModelsResponse:
-        """GET /v1/training/available-fft-models, whole response.
+        """GET /v1/training/available-fft-models: on-demand GPU types and the
+        team's pinnable clusters.
 
-        Carries both capacity paths: `models` is reserved capacity (repos
-        cached on clusters the caller has an allocation on) and
-        `on_demand` is the shared pool, which needs no allocation. Use
-        this rather than `list_available_fft_models` when you need both,
-        so the two sections come from one request and cannot disagree.
-
-        404 is swallowed to an empty response (whose beta-enrollment flag
-        is unknown, not denied) so the CLI still renders on older
-        backends that haven't shipped the endpoint; `missing_ok=False`
-        raises it instead, for callers that must tell "no endpoint" apart
-        from "nothing listed". Every other
-        error (auth failure, forbidden, server errors) propagates — the
-        caller decides whether to surface or hide it based on whether the
-        LoRA section already ran.
-
-        A schema-drifted response (pydantic ValidationError) is re-raised
-        as APIError so the command layer's existing `except APIError`
-        fallback catches it — otherwise a non-conforming backend payload
-        would kill the LoRA table too.
-
-        `include_owned_types` also lists on-demand rates and clusters for
-        GPU types the caller reserves (flagged `owned_type`); older
-        backends ignore it.
+        A schema-drifted response is re-raised as APIError so callers'
+        `except APIError` reports it. `include_owned_types` also lists the
+        on-demand rates of GPU types the caller reserves (flagged
+        `owned_type`).
         """
         params: dict[str, Any] = {}
         if team_id:
             params["team_id"] = team_id
         if include_owned_types:
             params["includeOwnedTypes"] = "true"
-        try:
-            response = self.client.get("/training/available-fft-models", params=params)
-        except NotFoundError:
-            if not missing_ok:
-                raise
-            return AvailableFFTModelsResponse()
+        response = self.client.get("/training/available-fft-models", params=params)
         try:
             return AvailableFFTModelsResponse.model_validate(response)
         except PydanticValidationError as exc:
             raise APIError(f"Failed to parse available FFT models response: {exc}") from exc
-
-    def list_available_fft_models(self, team_id: str | None = None) -> list[AvailableFFTModel]:
-        """Reserved-capacity models only. See `get_available_fft`."""
-        return self.get_available_fft(team_id=team_id).models
 
 
 def _github_error_body(resp: httpx.Response) -> Dict[str, str]:

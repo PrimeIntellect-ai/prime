@@ -20,7 +20,7 @@ app = PlainTyper(help="Manage tunnels for exposing local services", no_args_is_h
 console = get_console()
 
 
-class PrimeAuth(str, Enum):
+class TunnelAccess(str, Enum):
     owner = "owner"
     team = "team"
 
@@ -42,7 +42,7 @@ def _format_tunnel_for_output(tunnel) -> dict:
         "labels": tunnel.labels,
         "local_port": tunnel.local_port,
         "http_user": getattr(tunnel, "http_user", None),
-        "prime_auth": getattr(tunnel, "prime_auth", None),
+        "access": getattr(tunnel, "access", None),
         "user_id": tunnel.user_id,
         "team_id": tunnel.team_id,
         "created_at": iso_timestamp(created_at) if created_at else None,
@@ -51,9 +51,9 @@ def _format_tunnel_for_output(tunnel) -> dict:
     }
 
 
-def _access_label(prime_auth: Optional[str], http_user: Optional[str]) -> str:
-    if prime_auth:
-        return f"Prime ({prime_auth})"
+def _access_label(access: Optional[str], http_user: Optional[str]) -> str:
+    if access:
+        return f"Prime ({access})"
     return "Basic" if http_user else "Public"
 
 
@@ -72,34 +72,33 @@ def start_tunnel(
         "--team-id",
         help="Team for the tunnel (defaults to your configured team). Does not restrict access.",
     ),
-    prime_auth: Optional[PrimeAuth] = typer.Option(
+    access: Optional[TunnelAccess] = typer.Option(
         None,
-        "--prime-auth",
+        "--access",
         help=(
             "Require Prime sign-in. Choose owner for just you or team for current members "
-            "of the selected team. Cannot be combined with --auth."
+            "of the selected team. Cannot be combined with --basic-auth."
         ),
     ),
-    auth: Optional[str] = typer.Option(
+    basic_auth: Optional[str] = typer.Option(
         None,
+        "--basic-auth",
         "--auth",
-        help=(
-            "Protect tunnel traffic with HTTP basic auth. Provide a username; "
-            "a strong password is auto-generated and shown once on start."
-        ),
+        metavar="USER",
+        help="Require HTTP Basic auth with this username. The generated password is shown once.",
     ),
 ) -> None:
-    """Expose a local port. Tunnels are public unless you use --prime-auth or --auth."""
+    """Expose a local port. Tunnels are public unless you use --access or --basic-auth."""
 
-    if prime_auth is not None and auth is not None:
-        console.print("[red]Cannot combine --prime-auth and --auth[/red]")
+    if access is not None and basic_auth is not None:
+        console.print("[red]Cannot combine --access and --basic-auth (alias --auth)[/red]")
         raise typer.Exit(1)
     http_user: Optional[str] = None
-    if auth is not None:
-        http_user = auth.strip()
+    if basic_auth is not None:
+        http_user = basic_auth.strip()
         if not http_user or ":" in http_user or " " in http_user:
             console.print(
-                "[red]Invalid --auth username:[/red] must be non-empty without spaces or ':'",
+                "[red]Invalid --basic-auth username.[/red] Use a name without spaces or ':'.",
                 style="bold",
             )
             raise typer.Exit(1)
@@ -114,10 +113,10 @@ def start_tunnel(
 
         # Resolve the selected team before starting frpc or downloading its binary.
         selected_team = team_id
-        if prime_auth is not None and selected_team is None:
+        if access is not None and selected_team is None:
             selected_team = Config().team_id
-        if prime_auth == PrimeAuth.team and not (selected_team and selected_team.strip()):
-            raise ValueError("Use --team-id or configure a team for --prime-auth team")
+        if access == TunnelAccess.team and not (selected_team and selected_team.strip()):
+            raise ValueError("Use --team-id or configure a team for --access team")
 
         tunnel = Tunnel(
             local_port=port,
@@ -125,7 +124,7 @@ def start_tunnel(
             team_id=selected_team,
             labels=labels,
             http_user=http_user,
-            **({"prime_auth": prime_auth.value} if prime_auth else {}),
+            **({"access": access.value} if access else {}),
         )
 
         shutdown_event = asyncio.Event()
@@ -147,8 +146,8 @@ def start_tunnel(
             console.print("\n[green]Tunnel started successfully![/green]")
             console.print(f"[bold]URL:[/bold] {url}")
             console.print(f"[bold]Tunnel ID:[/bold] {tunnel.tunnel_id}")
-            if prime_auth:
-                console.print(f"[bold]Access:[/bold] {_access_label(prime_auth.value, None)}")
+            if access:
+                console.print(f"[bold]Access:[/bold] {_access_label(access.value, None)}")
                 if selected_team:
                     console.print(f"[bold]Team ID:[/bold] {selected_team}")
             if http_user:
@@ -307,7 +306,7 @@ def list_tunnels(
             tunnel_data["name"] or "",
             tunnel_data["user_id"] or "",
             tunnel_data["url"],
-            _access_label(tunnel_data["prime_auth"], tunnel_data["http_user"]),
+            _access_label(tunnel_data["access"], tunnel_data["http_user"]),
             status_display,
             ", ".join(tunnel_data["labels"]) if tunnel_data["labels"] else "-",
             tunnel_data["created"] or "-",
@@ -349,7 +348,7 @@ def tunnel_status(
     console.print(f"[bold]URL:[/bold] {tunnel.url}")
     console.print(f"[bold]Hostname:[/bold] {tunnel.hostname}")
     console.print(f"[bold]Status:[/bold] {tunnel.status or 'unknown'}")
-    access = _access_label(getattr(tunnel, "prime_auth", None), tunnel.http_user)
+    access = _access_label(getattr(tunnel, "access", None), getattr(tunnel, "http_user", None))
     console.print(f"[bold]Access:[/bold] {access}")
     if tunnel.team_id:
         console.print(f"[bold]Team ID:[/bold] {tunnel.team_id}")

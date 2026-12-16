@@ -3,7 +3,7 @@ from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-PrimeAuth = Literal["owner", "team"]
+TunnelAccess = Literal["owner", "team"]
 
 
 class TunnelInfo(BaseModel):
@@ -19,7 +19,7 @@ class TunnelInfo(BaseModel):
     server_port: int = Field(7000, description="frps server port")
     local_port: Optional[int] = Field(None, description="Local port forwarded by the tunnel")
     labels: List[str] = Field(default_factory=list, description="Tunnel labels")
-    prime_auth: Optional[PrimeAuth] = Field(None, description="Who can sign in with Prime")
+    access: Optional[TunnelAccess] = Field(None, description="Who can sign in with Prime")
     http_user: Optional[str] = Field(
         None, description="HTTP basic auth username, if auth is enabled"
     )

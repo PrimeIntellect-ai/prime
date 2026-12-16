@@ -36,8 +36,8 @@ Prime sign-in, choose one of these options in the example above.
 
 | Who can open the URL | Constructor |
 | --- | --- |
-| Only the creator | `Tunnel(local_port=8765, prime_auth="owner")` |
-| Current members of a team | `Tunnel(local_port=8765, prime_auth="team", team_id="your-team-id")` |
+| Only the creator | `Tunnel(local_port=8765, access="owner")` |
+| Current members of a team | `Tunnel(local_port=8765, access="team", team_id="your-team-id")` |
 
 Share the URL directly. Viewers sign in with their own Prime accounts.
 If you omit `team_id`, the SDK checks `PRIME_TEAM_ID`, then your configured
@@ -51,7 +51,7 @@ header, so your application won't receive it.
 
 For automated clients, use `http_user="alice"` instead. The SDK exposes
 the generated Basic auth password through `tunnel.http_password` after
-startup. You cannot combine `http_user` and `prime_auth`.
+startup. You cannot combine `http_user` and `access`.
 
 ### Restarting a tunnel
 
@@ -98,13 +98,13 @@ probe cannot sign in through a browser.
 prime tunnel start --port 8765
 
 # Open a dashboard using your Prime account
-prime tunnel start --port 8765 --prime-auth owner
+prime tunnel start --port 8765 --access owner
 
 # Share the URL with members of a team
-prime tunnel start --port 8765 --prime-auth team --team-id YOUR_TEAM_ID
+prime tunnel start --port 8765 --access team --team-id YOUR_TEAM_ID
 
 # Use Basic auth for a script
-prime tunnel start --port 8765 --auth alice
+prime tunnel start --port 8765 --basic-auth alice
 
 # List active tunnels
 prime tunnel list
@@ -112,6 +112,9 @@ prime tunnel list
 # Get tunnel status
 prime tunnel status <tunnel_id>
 ```
+
+`--auth USER` remains an alias for `--basic-auth USER`. Neither spelling
+can be combined with `--access`.
 
 ## Documentation
 

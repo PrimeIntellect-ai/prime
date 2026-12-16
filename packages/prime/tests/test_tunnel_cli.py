@@ -92,18 +92,35 @@ def test_tunnel_start_cli_passes_labels_to_sdk(monkeypatch: pytest.MonkeyPatch) 
     }
 
 
+def test_tunnel_start_help_explains_access(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
+    monkeypatch.setenv("COLUMNS", "132")
+    result = runner.invoke(app, ["tunnel", "start", "--help"])
+    assert result.exit_code == 0, result.output
+    help_text = strip_ansi(result.output)
+    assert "Tunnels are public" in help_text
+    assert "--access" in help_text and "owner|team" in help_text
+    assert "Prime sign-in" in help_text
+    assert "--basic-auth" in help_text and "--auth" in help_text and "USER" in help_text
+
+
 @pytest.mark.parametrize(
-    "options,prime_auth",
+    "options,access,team_id",
     [
-        (["--auth", "alice"], None),
-        (["--prime-auth", "owner"], "owner"),
-        (["--prime-auth", "team", "--team-id", "team-1"], "team"),
+        (["--basic-auth", "alice"], None, None),
+        (["--auth", "alice"], None, None),
+        (["--basic-auth", "bob", "--auth", "alice"], None, None),
+        (["--auth", "bob", "--basic-auth", "alice"], None, None),
+        (["--access", "owner"], "owner", "configured-team"),
+        (["--access", "team"], "team", "configured-team"),
+        (["--access", "team", "--team-id", "team-1"], "team", "team-1"),
     ],
 )
 def test_tunnel_start_cli_passes_auth_to_sdk(
-    monkeypatch: pytest.MonkeyPatch, options: list[str], prime_auth: str | None
+    monkeypatch: pytest.MonkeyPatch, options: list[str], access: str | None, team_id: str | None
 ) -> None:
     monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
+    monkeypatch.setenv("PRIME_TEAM_ID", "configured-team")
     captured: dict[str, Any] = {}
 
     class DoneEvent:
@@ -141,52 +158,106 @@ def test_tunnel_start_cli_passes_auth_to_sdk(
 
     assert result.exit_code == 0, result.output
     assert "http_password" not in captured
-    if prime_auth:
-        assert captured["prime_auth"] == prime_auth
+    assert captured["team_id"] == team_id
+    output = strip_ansi(result.output)
+    if access:
+        assert captured["access"] == access
         assert captured["http_user"] is None
-        assert f"Prime ({prime_auth})" in result.output
-        assert "generated-by-backend" not in result.output
-        if prime_auth == "team":
-            assert "Team ID: team-1" in result.output
+        assert f"Prime ({access})" in output
+        assert "generated-by-backend" not in output
+        assert f"Team ID: {team_id}" in output
     else:
+        assert "access" not in captured
         assert captured["http_user"] == "alice"
-        assert "Basic auth user:" in result.output
-        assert "generated-by-backend" in result.output
-        assert "shown only once" in result.output
+        assert "Basic auth user:" in output
+        assert "generated-by-backend" in output
+        assert "shown only once" in output
 
 
-def test_tunnel_start_cli_rejects_conflicting_or_unknown_auth(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--basic-auth", "alice"],
+        ["--auth", "alice"],
+        ["--basic-auth", "bob", "--auth", "alice"],
+    ],
+)
+def test_tunnel_start_cli_rejects_conflicting_auth(
+    monkeypatch: pytest.MonkeyPatch, options: list[str]
 ) -> None:
     monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
-    conflict = runner.invoke(app, ["tunnel", "start", "--prime-auth", "owner", "--auth", "alice"])
+    conflict = runner.invoke(app, ["tunnel", "start", "--access", "owner", *options])
     assert conflict.exit_code == 1
-    assert "Cannot combine --prime-auth and --auth" in conflict.output
-    invalid = runner.invoke(app, ["tunnel", "start", "--prime-auth", "everyone"])
+    assert "Cannot combine --access and --basic-auth" in strip_ansi(conflict.output)
+
+
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        ({}, "Public"),
+        ({"http_user": "alice"}, "Basic"),
+        ({"access": "owner"}, "Prime (owner)"),
+        ({"access": "team"}, "Prime (team)"),
+    ],
+)
+def test_tunnel_status_shows_access(
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, str], expected: str
+) -> None:
+    monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
+
+    class FakeTunnelClient:
+        async def get_tunnel(self, tunnel_id: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                tunnel_id=tunnel_id,
+                hostname="t-test.example.com",
+                url="https://t-test.example.com",
+                status="CONNECTED",
+                team_id="team-1",
+                labels=[],
+                expires_at=datetime.now(timezone.utc),
+                **fields,
+            )
+
+        async def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("prime_tunnel.core.client.TunnelClient", FakeTunnelClient)
+    result = runner.invoke(app, ["tunnel", "status", "t-test"])
+    assert result.exit_code == 0, result.output
+    assert f"Access: {expected}" in strip_ansi(result.output)
+
+
+@pytest.mark.parametrize("value", ["everyone", "public", "basic"])
+def test_tunnel_start_cli_rejects_unknown_access(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
+    invalid = runner.invoke(app, ["tunnel", "start", "--access", value])
     assert invalid.exit_code == 2
-    assert "--prime-auth" in strip_ansi(invalid.output)
+    assert "--access" in strip_ansi(invalid.output)
 
 
 def test_tunnel_start_cli_requires_a_team_for_sharing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
     monkeypatch.setenv("PRIME_TEAM_ID", "")
-    result = runner.invoke(app, ["tunnel", "start", "--prime-auth", "team"])
+    result = runner.invoke(app, ["tunnel", "start", "--access", "team"])
     assert result.exit_code == 1
-    assert "--team-id" in result.output
+    assert "--team-id" in strip_ansi(result.output)
 
 
+@pytest.mark.parametrize("flag", ["--basic-auth", "--auth"])
 def test_tunnel_start_cli_rejects_invalid_auth_username(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, flag: str
 ) -> None:
     monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
 
     for bad_auth in ("alice:s3cret", "alice bob", " "):
         result = runner.invoke(
             app,
-            ["tunnel", "start", "--port", "8765", "--auth", bad_auth],
+            ["tunnel", "start", "--port", "8765", flag, bad_auth],
         )
         assert result.exit_code == 1, result.output
-        assert "Invalid --auth username" in result.output
+        assert "Invalid --basic-auth username" in strip_ansi(result.output)
 
 
 def test_format_tunnel_does_not_derive_created_from_expiration() -> None:
@@ -209,6 +280,7 @@ def test_format_tunnel_does_not_derive_created_from_expiration() -> None:
     assert tunnel_data["created_at"] is None
     assert tunnel_data["created"] is None
     assert tunnel_data["expires_at"] is not None
+    assert tunnel_data["access"] is None
 
 
 def test_tunnel_start_import_failure_exits_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -239,7 +311,7 @@ def test_tunnel_list_passes_label_filters(monkeypatch: pytest.MonkeyPatch) -> No
                         status="CONNECTED",
                         labels=["dev"],
                         local_port=8765,
-                        prime_auth="owner",
+                        access="owner",
                         user_id="user-1",
                         team_id=None,
                         created_at=datetime.now(timezone.utc),
@@ -265,7 +337,7 @@ def test_tunnel_list_passes_label_filters(monkeypatch: pytest.MonkeyPatch) -> No
     assert result.exit_code == 0, result.output
     assert captured["labels"] == ["dev"]
     assert captured["sort_by"] == "name"
-    assert json.loads(result.output)["tunnels"][0]["prime_auth"] == "owner"
+    assert json.loads(result.output)["tunnels"][0]["access"] == "owner"
 
 
 def test_tunnel_list_uses_temporary_context_config(

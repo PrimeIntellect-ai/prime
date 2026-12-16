@@ -207,8 +207,6 @@ class TunnelClient:
                 raise TunnelError("Cannot combine access and http_user")
             if access == "team" and not (team_id and team_id.strip()):
                 raise TunnelError("Team access requires a team ID. Set team_id or PRIME_TEAM_ID.")
-            # Older servers ignore unknown fields on the public create endpoint.
-            url += "/prime"
             payload["access"] = access
         if name:
             payload["name"] = name
@@ -228,8 +226,6 @@ class TunnelClient:
         except httpx.RequestError as e:
             raise TunnelError(f"Failed to connect to API: {e}") from e
 
-        if access is not None and response.status_code in (404, 405):
-            raise TunnelError("This server does not support Prime sign-in for tunnels")
         data = await self._handle_response(response, "create tunnel")
         if not data:
             raise TunnelError("Failed to create tunnel: unexpected empty response")

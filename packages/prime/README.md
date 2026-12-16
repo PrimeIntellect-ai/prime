@@ -85,8 +85,7 @@ Get your API key from the [Prime Intellect Dashboard](https://app.primeintellect
 # Browse environments on the hub
 prime env list
 
-# See available Hosted Training models, then GPU types with rates and availability
-prime train models
+# See GPU types with rates and availability
 prime train gpus
 
 # Launch a prime-rl config as a Hosted Training run
@@ -100,12 +99,9 @@ prime sandbox create python:3.11
 
 ### Hosted Training
 
-Build and evaluate environments with [verifiers](https://github.com/PrimeIntellect-ai/verifiers) (`uv add verifiers`). Use `prime train models` to choose a Hosted Training model and `prime train gpus` to choose a GPU type by rate and availability. Hosted Training runs take [prime-rl](https://github.com/PrimeIntellect-ai/prime-rl) configs as-is; its [`examples/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples) are good starting points.
+Build and evaluate environments with [verifiers](https://github.com/PrimeIntellect-ai/verifiers) (`uv add verifiers`). Use `prime train gpus` to choose a GPU type by rate and availability. Hosted Training runs take [prime-rl](https://github.com/PrimeIntellect-ai/prime-rl) configs as-is; its [`examples/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/examples) are good starting points.
 
 ```bash
-# List the pre-cached models and the GPU types each is warm on
-prime train models
-
 # List GPU types with on-demand rates and availability, plus your team's
 # dedicated clusters (if any) that --cluster-id can pin a run to
 prime train gpus

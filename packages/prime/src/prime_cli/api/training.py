@@ -13,7 +13,7 @@ import httpx
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
-from prime_cli.core import APIClient, APIError, NotFoundError, default_user_agent
+from prime_cli.core import APIClient, APIError, default_user_agent
 
 # The only repo the hosted source overlay runs code from. The platform and
 # validator enforce the same restriction server-side; the CLI just resolves
@@ -102,49 +102,6 @@ class AvailableGpuTypesResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
-class FFTModelClusterInfo(BaseModel):
-    """One cluster the caller can dispatch an FFT run to that already has
-    the parent model cached.
-
-    Intentionally narrower than the backend `FFTModelClusterInfo`
-    schema: `cache_synced_at` is dropped because cache freshness is an
-    implementation detail the user shouldn't reason about — the
-    dispatch picker already gates on PRESENT-cache clusters, so any
-    entry surfaced here is warm.
-
-    `on_demand` marks an anonymous shared-pool entry: one per GPU type,
-    with empty `cluster_id` and `cluster_name`, because the backend does
-    not expose pool cluster identity.
-    """
-
-    cluster_id: str = Field("", alias="clusterId")
-    cluster_name: str = Field("", alias="clusterName")
-    gpu_type: str | None = Field(None, alias="gpuType")
-    on_demand: bool = Field(False, alias="onDemand")
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    @field_validator("cluster_id", "cluster_name", mode="before")
-    @classmethod
-    def _null_is_empty(cls, value: Any) -> Any:
-        return "" if value is None else value
-
-    @field_validator("on_demand", mode="before")
-    @classmethod
-    def _null_is_false(cls, value: Any) -> Any:
-        return False if value is None else value
-
-
-class AvailableFFTModel(BaseModel):
-    """A model that is cached and ready for FFT dispatch on at least one
-    eligible PrimeCluster."""
-
-    name: str = Field(..., description="Model name")
-    clusters: list[FFTModelClusterInfo] = Field(default_factory=list)
-
-    model_config = ConfigDict(populate_by_name=True)
-
-
 class OnDemandGpuTypeAvailability(BaseModel):
     """A GPU type purchasable on shared on-demand capacity.
 
@@ -207,20 +164,11 @@ class PinnableCluster(BaseModel):
 class AvailableFFTModelsResponse(BaseModel):
     """Response from GET /v1/training/available-fft-models."""
 
-    models: list[AvailableFFTModel] = Field(default_factory=list)
     on_demand: list[OnDemandGpuTypeAvailability] = Field(default_factory=list, alias="onDemand")
     # The clusters `clusterId` on create accepts for the caller: its team's
     # own dedicated clusters. None, not empty, when the backend predates
     # cluster pinning and omits the field.
     clusters: list[PinnableCluster] | None = None
-    # Three states. Explicit False: the account is not enrolled in the
-    # on-demand beta, so an empty `on_demand` list is an access denial —
-    # the only case where "contact support to request access" is the right
-    # message. Explicit True: enrolled, an empty list just means no
-    # capacity is currently listed. None: no enrollment signal reached us
-    # (older backend that omits the field, a swallowed 404/discovery
-    # error) — must never be rendered as a denial.
-    on_demand_beta_access: bool | None = Field(None, alias="onDemandBetaAccess")
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -588,53 +536,25 @@ class HostedTrainingClient:
         team_id: str | None = None,
         *,
         include_owned_types: bool = False,
-        missing_ok: bool = True,
     ) -> AvailableFFTModelsResponse:
-        """GET /v1/training/available-fft-models, whole response.
+        """GET /v1/training/available-fft-models: on-demand GPU types and the
+        team's pinnable clusters.
 
-        Carries both capacity paths: `models` is reserved capacity (repos
-        cached on clusters the caller has an allocation on) and
-        `on_demand` is the shared pool, which needs no allocation. Use
-        this rather than `list_available_fft_models` when you need both,
-        so the two sections come from one request and cannot disagree.
-
-        404 is swallowed to an empty response (whose beta-enrollment flag
-        is unknown, not denied) so the CLI still renders on older
-        backends that haven't shipped the endpoint; `missing_ok=False`
-        raises it instead, for callers that must tell "no endpoint" apart
-        from "nothing listed". Every other
-        error (auth failure, forbidden, server errors) propagates — the
-        caller decides whether to surface or hide it based on whether the
-        LoRA section already ran.
-
-        A schema-drifted response (pydantic ValidationError) is re-raised
-        as APIError so the command layer's existing `except APIError`
-        fallback catches it — otherwise a non-conforming backend payload
-        would kill the LoRA table too.
-
-        `include_owned_types` also lists on-demand rates and clusters for
-        GPU types the caller reserves (flagged `owned_type`); older
-        backends ignore it.
+        A schema-drifted response is re-raised as APIError so callers'
+        `except APIError` reports it. `include_owned_types` also lists the
+        on-demand rates of GPU types the caller reserves (flagged
+        `owned_type`).
         """
         params: dict[str, Any] = {}
         if team_id:
             params["team_id"] = team_id
         if include_owned_types:
             params["includeOwnedTypes"] = "true"
-        try:
-            response = self.client.get("/training/available-fft-models", params=params)
-        except NotFoundError:
-            if not missing_ok:
-                raise
-            return AvailableFFTModelsResponse()
+        response = self.client.get("/training/available-fft-models", params=params)
         try:
             return AvailableFFTModelsResponse.model_validate(response)
         except PydanticValidationError as exc:
             raise APIError(f"Failed to parse available FFT models response: {exc}") from exc
-
-    def list_available_fft_models(self, team_id: str | None = None) -> list[AvailableFFTModel]:
-        """Reserved-capacity models only. See `get_available_fft`."""
-        return self.get_available_fft(team_id=team_id).models
 
 
 def _github_error_body(resp: httpx.Response) -> Dict[str, str]:

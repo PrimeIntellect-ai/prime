@@ -7,7 +7,6 @@ import time
 import tomllib
 import unicodedata
 from contextlib import nullcontext
-from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -22,7 +21,6 @@ from prime_cli.core import Config
 
 from ..api.rl import EnvServerInfo, RLClient, RLRun, RunFailure, RunRestarts
 from ..api.training import (
-    AvailableFFTModel,
     AvailableFFTModelsResponse,
     AvailableGpuTypesResponse,
     HostedTrainingClient,
@@ -83,18 +81,6 @@ RL_DISPATCH_JSON_HELP = json_output_help(
     ".run.configCheck = accepted | rejected | queued | pending: the cluster's config check; "
     "rejected exits 1 with the cluster's errorMessage, pending means it was still running "
     "when the CLI stopped waiting; absent with --no-wait",
-)
-
-RL_MODELS_JSON_HELP = json_output_help(
-    ".available_fft_models[] = {name, clusters[{cluster_id, cluster_name, gpu_type?, "
-    "on_demand?}]} — on_demand = true marks an anonymous shared-pool entry (empty "
-    "cluster_id and cluster_name), one per GPU type",
-    "Kept for backward compatibility; `prime train gpus -o json` carries the same data:",
-    ".on_demand[]? = {gpu_type, price_per_gpu_hour, available_now, discount_label?, is_beta, "
-    "at_capacity, owned_type?}",
-    ".on_demand_beta_access? = true | false — deprecated; absent when not reported",
-    ".clusters[]? = {cluster_id, cluster_name, gpu_type?}: your team's dedicated "
-    "clusters `--cluster-id` accepts; absent when the backend predates cluster pinning",
 )
 
 RL_GPUS_JSON_HELP = json_output_help(
@@ -190,30 +176,6 @@ _SKIP_LINE = "__SKIP__"
 # The API marks admin-visible infrastructure lines; torchrun and vLLM/Ray
 # can also prepend rank/process context before the JSON envelope.
 _LOG_PREFIX = re.compile(r"^(?:\[adminlog\]\s+|\[[a-zA-Z_]+\d+\]:\s*|\(\w+ pid=\d+\)\s+)")
-
-_MODEL_PARAM_COUNT_PATTERN = re.compile(
-    r"-(?P<total>\d+(?:\.\d)?)[bB](?:-[aA](?P<active>\d+(?:\.\d)?)[bB])?(?=$|-)"
-)
-
-
-def _model_name_sort_key(name: str) -> tuple[tuple[Any, ...], ...]:
-    """Sort model names lexically, with recognized billion-parameter counts numeric."""
-    segments: list[tuple[Any, ...]] = []
-    start = 0
-
-    for match in _MODEL_PARAM_COUNT_PATTERN.finditer(name):
-        if match.start() > start:
-            segments.append((0, name[start : match.start()]))
-
-        total_params = Decimal(match.group("total"))
-        active_params = Decimal(match.group("active") or match.group("total"))
-        segments.append((1, total_params, active_params))
-        start = match.end()
-
-    if start < len(name):
-        segments.append((0, name[start:]))
-
-    return tuple(segments)
 
 
 def format_json_log_line(line: str) -> str | None:
@@ -1754,60 +1716,6 @@ def list_recipes(
     )
 
 
-@app.command("models", rich_help_panel="Commands", epilog=RL_MODELS_JSON_HELP)
-def list_models(
-    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
-    fft_only: bool = typer.Option(
-        False,
-        "--fft-only",
-        hidden=True,
-        help="Deprecated: the shared LoRA section is gone, so this is the default.",
-    ),
-) -> None:
-    """List the models available for Hosted Training.
-
-    Shows the models pre-cached for full-FT dispatch and the GPU types each
-    is warm on. GPU types, rates, availability and the clusters
-    `--cluster-id` can pin are listed by `prime train gpus`.
-    """
-    validate_output_format(output, console)
-
-    try:
-        config = Config()
-        training_client = HostedTrainingClient(APIClient())
-        response = training_client.get_available_fft(
-            team_id=config.team_id, include_owned_types=True
-        )
-    except APIError as e:
-        console.print(f"[red]Error:[/red] {e}")
-        raise typer.Exit(1)
-
-    fft_models = response.models
-    on_demand = _sorted_on_demand(response.on_demand)
-
-    if output == "json":
-        # Always include the models key (empty allowed) so scripts can rely
-        # on `.available_fft_models[]` being present. The other keys predate
-        # `prime train gpus` and stay for scripts that read them here.
-        payload: dict[str, Any] = {"available_fft_models": [_dump_fft_model(m) for m in fft_models]}
-        if on_demand:
-            payload["on_demand"] = [_dump_without_false(o, "owned_type") for o in on_demand]
-        if response.on_demand_beta_access is not None:
-            payload["on_demand_beta_access"] = response.on_demand_beta_access
-        if response.clusters is not None:
-            payload["clusters"] = [c.model_dump() for c in response.clusters]
-        output_data_as_json(payload, console)
-        return
-
-    if fft_models:
-        _render_fft_models_table(fft_models)
-    elif on_demand:
-        console.print("[yellow]No models are pre-cached for Hosted Training right now.[/yellow]")
-        console.print("[dim]On-demand runs download an uncached model when they start.[/dim]")
-    else:
-        _render_discovery_empty_state(response.on_demand_beta_access)
-
-
 def _dump_without_false(entry: Any, *flags: str, by_alias: bool = False) -> dict[str, Any]:
     """Boolean flags only when set, so output from backends that never send
     them stays as it was."""
@@ -1815,65 +1723,9 @@ def _dump_without_false(entry: Any, *flags: str, by_alias: bool = False) -> dict
     return entry.model_dump(exclude=unset or None, by_alias=by_alias)
 
 
-def _dump_fft_model(model: AvailableFFTModel) -> dict[str, Any]:
-    return {
-        "name": model.name,
-        "clusters": [_dump_without_false(c, "on_demand") for c in model.clusters],
-    }
-
-
 def _sorted_on_demand(on_demand: list) -> list:
     """Sellable GPU types first, then the at-capacity ones, each in backend order."""
     return sorted(on_demand, key=lambda entry: entry.at_capacity)
-
-
-def _render_discovery_empty_state(on_demand_beta_access: bool | None) -> None:
-    """Explain an empty model/on-demand discovery without guessing the cause.
-
-    - Explicit false is the backend saying the account is not enrolled in
-      the on-demand beta — the only state where asking for access is the
-      right next step.
-    - Explicit true means enrollment is fine and no on-demand capacity is
-      currently listed; that must not be blamed on enrollment.
-    - None means no enrollment signal reached us (older backend that omits
-      the field, or a 404 the client maps to an empty response). Stay
-      neutral — an unavailable or empty endpoint is not evidence of
-      missing access.
-    """
-    console.print("[yellow]No models available for Hosted Training.[/yellow]")
-    if on_demand_beta_access is False:
-        console.print(
-            "[dim]On-demand training is in beta. Contact Prime support to request access.[/dim]"
-        )
-    elif on_demand_beta_access is True:
-        console.print("[dim]No on-demand capacity is currently listed.[/dim]")
-    else:
-        console.print(
-            "[dim]No dispatchable clusters have a warm model cache yet, or the "
-            "endpoint isn't deployed on this backend.[/dim]"
-        )
-
-
-def _render_fft_models_table(fft_models: list) -> None:
-    """Render the FFT dispatch model listing.
-
-    Each model may be cached on multiple clusters/GPU types; we collapse
-    those into a single row with cluster+GPU joined so the table stays
-    scannable when a large model is warm everywhere.
-    """
-    table = Table(title="Models", title_justify="left")
-    table.add_column("Model", style="cyan")
-    table.add_column("GPU Type(s)", style="magenta")
-
-    for model in sorted(fft_models, key=lambda m: _model_name_sort_key(m.name)):
-        gpu_types = sorted({c.gpu_type for c in model.clusters if c.gpu_type})
-        table.add_row(
-            rich_escape(model.name),
-            rich_escape(", ".join(gpu_types) or "-"),
-        )
-
-    console.print(table)
-    console.print("[dim]Models pre-cached on GPU types you can dispatch full-FT runs to.[/dim]")
 
 
 _OWNED_TYPE_NOTE = (
@@ -2009,7 +1861,7 @@ def _at_capacity_rejection(
         discovery = client.get_available_fft(team_id=team_id)
     except Exception:
         return False
-    reserved = {c.gpu_type for m in discovery.models for c in m.clusters if not c.on_demand}
+    reserved = {c.gpu_type for c in discovery.clusters or []}
     if gpu_type in reserved:
         return False
     return any(o.gpu_type == gpu_type and o.at_capacity for o in discovery.on_demand)
@@ -2070,9 +1922,7 @@ def list_gpus(
     # endpoint; without them the GPU types are still worth listing.
     discovery: Optional[AvailableFFTModelsResponse]
     try:
-        discovery = client.get_available_fft(
-            team_id=config.team_id, include_owned_types=True, missing_ok=False
-        )
+        discovery = client.get_available_fft(team_id=config.team_id, include_owned_types=True)
     except APIError as e:
         discovery = None
         get_console(stderr=True).print(

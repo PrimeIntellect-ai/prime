@@ -35,38 +35,41 @@ def test_rl_alias_is_hidden_from_root_help() -> None:
 
 
 def _mock_discovery(monkeypatch) -> None:
-    from prime_cli.api.training import AvailableFFTModelsResponse
+    from prime_cli.api.training import AvailableFFTModelsResponse, AvailableGpuTypesResponse
 
     monkeypatch.setenv("PRIME_API_KEY", "test-key")
     monkeypatch.setattr(
+        "prime_cli.api.training.HostedTrainingClient.list_available_gpu_types",
+        lambda self, team_id=None, **_: AvailableGpuTypesResponse(),
+    )
+    monkeypatch.setattr(
         "prime_cli.api.training.HostedTrainingClient.get_available_fft",
-        lambda self, team_id=None, **_: AvailableFFTModelsResponse(models=[]),
+        lambda self, team_id=None, **_: AvailableFFTModelsResponse(),
     )
 
 
 def test_rl_alias_still_works_with_deprecation_warning(monkeypatch) -> None:
     _mock_discovery(monkeypatch)
 
-    result = runner.invoke(app, ["rl", "models"], env=TEST_ENV)
+    result = runner.invoke(app, ["rl", "gpus"], env=TEST_ENV)
 
     assert result.exit_code == 0, result.output
     assert (
         "[DEPRECATED] The 'rl' command is deprecated. Use 'prime train' instead."
     ) in result.output
-    assert "No models available for Hosted Training." in result.output
 
 
 def test_rl_alias_warning_uses_stderr_for_json_output(monkeypatch) -> None:
     _mock_discovery(monkeypatch)
 
-    result = runner.invoke(app, ["rl", "models", "--output", "json"], env=TEST_ENV)
+    result = runner.invoke(app, ["rl", "gpus", "--output", "json"], env=TEST_ENV)
 
     assert result.exit_code == 0, result.output
     assert (
         "[DEPRECATED] The 'rl' command is deprecated. Use 'prime train' instead."
     ) in result.stderr
     assert "[DEPRECATED]" not in result.stdout
-    assert json.loads(result.stdout) == {"available_fft_models": []}
+    json.loads(result.stdout)
 
 
 _LORA_CONFIG = """\
@@ -1796,31 +1799,18 @@ _BACKEND_CAPACITY_ERROR = (
     "HTTP 400: gpu_type=B200_180GB is at capacity: this account has no reserved "
     "cluster with that GPU type, and there is no on-demand capacity for it right now. "
     "Contact support@primeintellect.ai for dedicated B200_180GB capacity, or pick a "
-    "GPU type that `prime train models` does not list as at capacity."
+    "GPU type that `prime train gpus` does not list as at capacity."
 )
 _BACKEND_DETAIL = "this account has no reserved cluster with that GPU type"
 _OSC8 = re.compile(r"\x1b\]8;[^;]*;([^\x1b]*)\x1b\\")
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
-def _mock_capacity_discovery(
-    monkeypatch, *, reserved: tuple[str, ...] = (), pool_cached: tuple[str, ...] = ()
-) -> None:
+def _mock_capacity_discovery(monkeypatch, *, reserved: tuple[str, ...] = ()) -> None:
     from prime_cli.api.training import AvailableFFTModelsResponse
 
     payload = {
-        "models": [
-            {"name": "m", "clusters": [{"clusterId": "c", "clusterName": "n", "gpuType": g}]}
-            for g in reserved
-        ]
-        + [
-            # Anonymous shared-pool cache entries carry no cluster identity.
-            {
-                "name": "p",
-                "clusters": [{"clusterId": "", "clusterName": "", "gpuType": g, "onDemand": True}],
-            }
-            for g in pool_cached
-        ],
+        "clusters": [{"clusterId": "c", "clusterName": "n", "gpuType": g} for g in reserved],
         "onDemand": [
             {"gpuType": "H100_80GB", "pricePerGpuHour": 2.0, "availableNow": True},
             {"gpuType": "B200_180GB", "pricePerGpuHour": 5.0, "atCapacity": True},
@@ -1905,21 +1895,6 @@ def test_dispatch_error_with_reserved_capacity_keeps_backend_detail(
     assert result.exit_code == 1, result.output
     assert _BACKEND_DETAIL in " ".join(result.output.split())
     assert "is at capacity for Hosted Training" not in result.output
-
-
-def test_dispatch_on_at_capacity_gpu_ignores_pool_cache_entries(
-    monkeypatch, tmp_path: Path
-) -> None:
-    """A model warm on the shared pool is not reserved capacity."""
-    _mock_capacity_discovery(monkeypatch, pool_cached=("B200_180GB",))
-    _fail_create_run(monkeypatch, APIError(_BACKEND_CAPACITY_ERROR))
-
-    result = _dispatch_on(tmp_path, "B200_180GB")
-
-    assert result.exit_code == 1, result.output
-    plain = " ".join(result.output.split())
-    assert "B200_180GB is at capacity for Hosted Training right now." in plain
-    assert "Pick another GPU type from `prime train gpus`." in plain
 
 
 def test_dispatch_auth_error_is_not_blamed_on_capacity(monkeypatch, tmp_path: Path) -> None:

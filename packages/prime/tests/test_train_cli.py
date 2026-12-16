@@ -618,7 +618,7 @@ def test_train_stop_survives_any_poll_api_error(monkeypatch) -> None:
     def mock_request(self, method, endpoint, params=None, json=None, timeout=None):
         if method == "PUT":
             return {"run": _fake_run_payload("RUNNING")}
-        raise APIError("HTTP 502: Bad Gateway")
+        raise APIError("Bad Gateway", status_code=502)
 
     monkeypatch.setattr("prime_cli.core.client.APIClient.request", mock_request)
     monkeypatch.setattr("prime_cli.commands.rl.HOSTED_TRAINING_STOP_POLL_SECONDS", 0.01)
@@ -641,7 +641,7 @@ PAUSE_CONFLICT = "Run run-1 cannot pause: its image predates pause support."
     ("response", "exit_code", "expected_output"),
     [
         ({"runId": "run-1", "status": "PAUSING"}, 0, "Status: PAUSING"),
-        (APIError(f"HTTP 409: {PAUSE_CONFLICT}"), 1, f"Error: {PAUSE_CONFLICT}"),
+        (APIError(f"{PAUSE_CONFLICT}", status_code=409), 1, f"Error: {PAUSE_CONFLICT}"),
     ],
 )
 def test_train_pause(monkeypatch, response, exit_code, expected_output) -> None:
@@ -711,10 +711,10 @@ def test_train_rename_json_output(monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("error", "expected_output"),
     [
-        (NotFoundError("HTTP 404: Run run-1 not found"), "Error: HTTP 404: Run run-1 not found"),
+        (NotFoundError("Run run-1 not found", status_code=404), "Error: Run run-1 not found"),
         (
-            APIError("HTTP 403: You don't have access to this run"),
-            "Error: HTTP 403: You don't have access to this run",
+            APIError("You don't have access to this run", status_code=403),
+            "Error: You don't have access to this run",
         ),
         (
             ValidationError(
@@ -789,7 +789,7 @@ RESUME_CONFLICT = "Run run-1 is RUNNING; only a PAUSED run can be resumed."
     ("response", "exit_code", "expected_output"),
     [
         ({"runId": "run-2", "tokenValue": "t"}, 0, "Dispatched hosted run run-2"),
-        (APIError(f"HTTP 409: {RESUME_CONFLICT}"), 1, f"Error: {RESUME_CONFLICT}"),
+        (APIError(f"{RESUME_CONFLICT}", status_code=409), 1, f"Error: {RESUME_CONFLICT}"),
     ],
 )
 def test_train_resume(monkeypatch, response, exit_code, expected_output) -> None:
@@ -1043,7 +1043,7 @@ def test_train_resume_from_a_pausing_run_shows_the_detail(monkeypatch, tmp_path:
     detail = "Run paused-1 is PAUSING; only a paused run can be resumed."
 
     def create_run(self, payload):
-        raise APIError(f"HTTP 400: {detail}")
+        raise APIError(f"{detail}", status_code=400)
 
     monkeypatch.setattr("prime_cli.api.training.HostedTrainingClient.create_run", create_run)
     cfg = tmp_path / "rl.toml"
@@ -1874,7 +1874,7 @@ def test_dispatch_on_at_capacity_gpu_replaces_exact_backend_message(
 
 def test_dispatch_error_on_available_gpu_keeps_backend_detail(monkeypatch, tmp_path: Path) -> None:
     _mock_capacity_discovery(monkeypatch)
-    _fail_create_run(monkeypatch, APIError("HTTP 400: bad config"))
+    _fail_create_run(monkeypatch, APIError("bad config", status_code=400))
 
     result = _dispatch_on(tmp_path, "H100_80GB")
 
@@ -1912,7 +1912,7 @@ def test_dispatch_auth_error_is_not_blamed_on_capacity(monkeypatch, tmp_path: Pa
 
 def test_dispatch_error_survives_failed_capacity_lookup(monkeypatch, tmp_path: Path) -> None:
     def broken_discovery(self, team_id=None):
-        raise APIError("HTTP 500: discovery down")
+        raise APIError("discovery down", status_code=500)
 
     monkeypatch.setattr(
         "prime_cli.api.training.HostedTrainingClient.get_available_fft", broken_discovery
@@ -1949,7 +1949,7 @@ def test_resume_state_error_on_at_capacity_gpu_keeps_detail(monkeypatch) -> None
     _mock_capacity_discovery(monkeypatch)
 
     def resume_run(self, run_id, payload):
-        raise APIError(f"HTTP 409: {RESUME_CONFLICT}")
+        raise APIError(f"{RESUME_CONFLICT}", status_code=409)
 
     monkeypatch.setattr("prime_cli.api.training.HostedTrainingClient.resume_run", resume_run)
 
@@ -1971,7 +1971,7 @@ def test_capacity_wording_without_at_capacity_is_not_replaced(monkeypatch, tmp_p
     so the pre-ENG-8405 "No capacity available" wording keeps its detail."""
     _mock_capacity_discovery(monkeypatch)
     legacy = "No capacity available for gpu_type=B200_180GB: try another GPU type."
-    _fail_create_run(monkeypatch, APIError(f"HTTP 400: {legacy}"))
+    _fail_create_run(monkeypatch, APIError(f"{legacy}", status_code=400))
 
     result = _dispatch_on(tmp_path, "B200_180GB")
 
@@ -2072,7 +2072,7 @@ def test_train_dispatch_json_carries_cluster_id(monkeypatch, tmp_path: Path) -> 
 
 def test_train_rejected_pin_shows_the_backend_detail(monkeypatch, tmp_path: Path) -> None:
     detail = "gpuType B200_180GB does not match cluster c1 (H100_80GB)."
-    _fail_create_run(monkeypatch, APIError(f"HTTP 400: {detail}"))
+    _fail_create_run(monkeypatch, APIError(f"{detail}", status_code=400))
     lookups: list[Any] = []
     monkeypatch.setattr(
         "prime_cli.api.training.HostedTrainingClient.get_available_fft",
@@ -2332,7 +2332,7 @@ def test_train_validate_prints_cluster_image_and_footprint(monkeypatch, tmp_path
 @pytest.mark.parametrize("output", ["table", "json"])
 def test_train_validate_prints_the_cluster_error(monkeypatch, tmp_path: Path, output) -> None:
     detail = "trainer.optim.lr: Input should be greater than 0"
-    _mock_validate(monkeypatch, APIError(f"HTTP 422: {detail}"))
+    _mock_validate(monkeypatch, APIError(f"{detail}", status_code=422))
 
     result = _validate(tmp_path, "-o", output)
 
@@ -2351,7 +2351,7 @@ def test_train_submit_sends_the_raw_config_and_prints_a_422_plainly(
 
     def create_run(self, payload):
         sent.append(payload)
-        raise APIError(f"HTTP 422: {detail}")
+        raise APIError(f"{detail}", status_code=422)
 
     monkeypatch.setattr("prime_cli.api.training.HostedTrainingClient.create_run", create_run)
 

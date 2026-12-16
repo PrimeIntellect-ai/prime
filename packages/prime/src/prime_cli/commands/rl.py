@@ -17,7 +17,7 @@ from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
-from prime_cli.core import Config
+from prime_cli.core import Config, is_http_status
 
 from ..api.rl import EnvServerInfo, RLClient, RLRun, RunFailure, RunRestarts
 from ..api.training import (
@@ -41,7 +41,6 @@ from ..client import (
 from ..utils import (
     DefaultCommandGroup,
     PlainTyper,
-    api_detail,
     get_console,
     json_help,
     json_output_help,
@@ -851,14 +850,14 @@ def _dispatch_dedicated_run(
         with status_ctx:
             result = client.create_run(payload)
     except APIError as e:
-        if str(e).startswith("HTTP 422: "):
+        if is_http_status(e, 422):
             # The cluster rejected the config: its error is the whole story.
-            console.print(f"[red]Error:[/red] {rich_escape(api_detail(e))}")
+            console.print(f"[red]Error:[/red] {rich_escape(str(e))}")
         elif resolved_cluster_id:
             # A rejected pin (unknown cluster, GPU type mismatch) is a 400
             # whose detail names the problem; the GPU-type capacity
             # rewrite would point at the wrong fix.
-            console.print(f"[red]Error:[/red] {rich_escape(api_detail(e))}")
+            console.print(f"[red]Error:[/red] {rich_escape(str(e))}")
             unrelated = (UnauthorizedError, PaymentRequiredError, ServerError, APITimeoutError)
             if not isinstance(e, unrelated):
                 console.print(
@@ -1353,7 +1352,7 @@ def validate_training_config(
         with status_ctx:
             result = HostedTrainingClient(APIClient()).validate_run(payload)
     except (APIError, OSError, ValueError) as exc:
-        message = api_detail(exc) if isinstance(exc, APIError) else str(exc)
+        message = str(exc)
         if output == "json":
             output_data_as_json({"error": message}, console)
         else:
@@ -1871,7 +1870,7 @@ def _report_dispatch_error(
     gpu_type: Optional[str],
     team_id: Optional[str],
 ) -> None:
-    detail = api_detail(exc)
+    detail = str(exc)
     capacity_unrelated = (UnauthorizedError, PaymentRequiredError, ServerError, APITimeoutError)
     if isinstance(exc, capacity_unrelated) or not _at_capacity_rejection(client, gpu_type, team_id):
         console.print(f"[red]Error:[/red] {rich_escape(detail)}")
@@ -2315,7 +2314,7 @@ def pause_run(
     try:
         result = HostedTrainingClient(APIClient()).pause_run(run_id)
     except APIError as e:
-        console.print(f"[red]Error:[/red] {rich_escape(api_detail(e))}")
+        console.print(f"[red]Error:[/red] {rich_escape(str(e))}")
         raise typer.Exit(1)
 
     status = result["status"]
@@ -2584,7 +2583,7 @@ def _is_log_startup_error(error: APIError) -> bool:
         "logs are not available",
         "logs not available",
     )
-    return "404" in message and any(marker in message for marker in startup_markers)
+    return is_http_status(error, 404) and any(marker in message for marker in startup_markers)
 
 
 def _fetch_logs_with_startup_poll(fetch_fn: Any, tail: int, label: str) -> str:
@@ -2635,7 +2634,7 @@ def _stream_logs(
                     time.sleep(HOSTED_TRAINING_LOG_STARTUP_POLL_SECONDS)
                     continue
                 consecutive_errors += 1
-                if "429" in str(e):
+                if is_http_status(e, 429):
                     if consecutive_errors >= 3:
                         console.print("[yellow]Rate limited. Waiting 30s...[/yellow]")
                         time.sleep(30)
@@ -2668,8 +2667,7 @@ def _is_ended_run_logs_error(error: APIError, run_id: str) -> bool:
     once a run's recent log window is empty and it has no stored snapshot.
     That also happens for live runs without a log backend, so confirm the
     run is terminal before calling it ended."""
-    message = str(error).lower()
-    if "404" not in message or "no logs available for run" not in message:
+    if not is_http_status(error, 404) or "no logs available for run" not in str(error).lower():
         return False
     try:
         run = RLClient(APIClient()).get_run(run_id)

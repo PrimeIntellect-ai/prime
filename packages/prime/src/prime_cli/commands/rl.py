@@ -80,7 +80,7 @@ LOG_TAIL_LINES = 10
 RL_DISPATCH_JSON_HELP = json_output_help(
     ".run = {runId, sourceRef?, clusterId?, onDemand?, gpuType?, pricePerGpuHour?, "
     "estimatedCostPerHour?, isBeta?, status?, configCheck?, errorMessage?}",
-    ".run.configCheck = accepted | rejected | queued | pending — the cluster's config check; "
+    ".run.configCheck = accepted | rejected | queued | pending: the cluster's config check; "
     "rejected exits 1 with the cluster's errorMessage, pending means it was still running "
     "when the CLI stopped waiting; absent with --no-wait",
 )

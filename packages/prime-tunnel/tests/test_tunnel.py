@@ -8,7 +8,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from prime_tunnel import Config, Tunnel, TunnelClient
-from prime_tunnel.exceptions import TunnelError, TunnelGoneError, TunnelTimeoutError
+from prime_tunnel.exceptions import (
+    TunnelAuthError,
+    TunnelError,
+    TunnelGoneError,
+    TunnelTimeoutError,
+)
 from prime_tunnel.frpc import FrpcEvent, classify_line
 from prime_tunnel.models import TunnelInfo
 
@@ -562,6 +567,8 @@ async def test_client_create_tunnel_sends_labels(monkeypatch):
     tunnel_info = await client.create_tunnel(local_port=8765, labels=["dev"])
 
     assert captured["json"]["labels"] == ["dev"]
+    assert captured["url"].endswith("/api/v1/tunnel")
+    assert "prime_auth" not in captured["json"]
     assert tunnel_info.labels == ["dev"]
 
 
@@ -595,10 +602,131 @@ async def test_client_create_tunnel_sends_http_auth(monkeypatch):
     tunnel_info = await client.create_tunnel(local_port=8765, http_user="alice")
 
     assert captured["json"]["http_user"] == "alice"
+    assert "prime_auth" not in captured["json"]
     # The password is never client-supplied; only the backend generates it.
     assert "http_password" not in captured["json"]
     assert tunnel_info.http_user == "alice"
     assert tunnel_info.http_password == "s3cret"
+
+
+def _prime_registration(mode, team_id):
+    tunnel_id = f"p-{mode}-{'a' * 32}"
+    return {
+        "tunnel_id": tunnel_id,
+        "hostname": f"{tunnel_id}.tunnel.example.com",
+        "url": f"https://{tunnel_id}.tunnel.example.com",
+        "frp_token": "tok",
+        "binding_secret": "secret",
+        "server_host": "frp.example.com",
+        "expires_at": datetime.now(timezone.utc).isoformat(),
+        "prime_auth": mode,
+        "team_id": team_id,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,configured,explicit,expected",
+    [
+        ("owner", "", None, None),
+        ("owner", "configured", None, "configured"),
+        ("team", "configured", None, "configured"),
+        ("team", "configured", "explicit", "explicit"),
+    ],
+)
+async def test_prime_tunnel_registration(monkeypatch, mode, configured, explicit, expected):
+    monkeypatch.setenv("PRIME_TEAM_ID", configured)
+    client = TunnelClient(api_key="test-key")
+    response = MagicMock(status_code=201)
+    response.json.return_value = _prime_registration(mode, expected)
+    client._request_with_retry = AsyncMock(return_value=response)
+
+    info = await client.create_tunnel(local_port=8765, team_id=explicit, prime_auth=mode)
+
+    payload = {"local_port": 8765, "prime_auth": mode}
+    if expected:
+        payload["teamId"] = expected
+    client._request_with_retry.assert_awaited_once_with(
+        "POST", f"{client.base_url}/api/v1/tunnel/prime", json=payload
+    )
+    assert info.team_id == expected
+    assert info.prime_auth == mode
+    assert info.http_password is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"prime_auth": "owner", "http_user": "alice"},
+        {"prime_auth": "team"},
+        {"prime_auth": "team", "team_id": " "},
+        {"prime_auth": ""},
+        {"prime_auth": "unknown"},
+    ],
+)
+async def test_invalid_prime_auth_does_not_register(monkeypatch, options):
+    monkeypatch.setenv("PRIME_TEAM_ID", "")
+    client = TunnelClient(api_key="test-key")
+    client._request_with_retry = AsyncMock()
+    with pytest.raises(TunnelError):
+        await client.create_tunnel(local_port=8765, **options)
+    client._request_with_retry.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 405])
+async def test_prime_auth_has_no_public_fallback(status_code):
+    client = TunnelClient(api_key="test-key")
+    client._request_with_retry = AsyncMock(return_value=MagicMock(status_code=status_code))
+    with pytest.raises(TunnelError, match="does not support Prime"):
+        await client.create_tunnel(local_port=8765, prime_auth="owner")
+    client._request_with_retry.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mismatch",
+    [{"prime_auth": None}, {"prime_auth": "owner"}, {"team_id": "other"}, {"tunnel_id": "t-old"}],
+)
+async def test_prime_auth_rejects_mismatches_before_launch(monkeypatch, mismatch):
+    monkeypatch.setenv("PRIME_API_KEY", "test-key")
+    tunnel = Tunnel(local_port=8765, team_id="team-1", prime_auth="team")
+    registration = _prime_registration("team", "team-1") | mismatch
+    response = MagicMock(status_code=201)
+    response.json.return_value = registration
+    tunnel._client._request_with_retry = AsyncMock(return_value=response)
+    tunnel._client.delete_tunnel = AsyncMock()
+    with (
+        patch("prime_tunnel.tunnel.get_frpc_path", return_value="/bin/frpc"),
+        patch("prime_tunnel.tunnel.subprocess.Popen") as launch,
+        pytest.raises(TunnelAuthError, match="did not confirm"),
+    ):
+        await tunnel.start()
+    launch.assert_not_called()
+    tunnel._client.delete_tunnel.assert_awaited_once_with(registration["tunnel_id"])
+
+
+@pytest.mark.asyncio
+async def test_prime_auth_in_status_and_listing():
+    client = TunnelClient(api_key="test-key")
+    status = _prime_registration("team", "team-1")
+    del status["frp_token"], status["binding_secret"]
+    response = MagicMock(status_code=200)
+    response.json.side_effect = [status, {"tunnels": [status]}]
+    client._idempotent_request_with_retry = AsyncMock(return_value=response)
+
+    tunnel = await client.get_tunnel(status["tunnel_id"])
+    assert tunnel.prime_auth == "team"
+    assert (await client.list_tunnels())[0].prime_auth == "team"
+
+
+@pytest.mark.asyncio
+async def test_keep_serving_does_not_restart_for_sign_in_redirects():
+    tunnel = _make_started_tunnel()
+    tunnel.prime_auth = "owner"
+    with pytest.raises(TunnelError, match="Prime sign-in"):
+        await tunnel.keep_serving("/health")
 
 
 @pytest.mark.asyncio

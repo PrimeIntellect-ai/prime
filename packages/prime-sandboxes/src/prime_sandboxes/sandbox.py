@@ -108,6 +108,7 @@ from .models import (
     DeleteSandboxCheckpointsResponse,
     EgressPolicyStatus,
     FileUploadResponse,
+    GPUAvailability,
     HeaderRule,
     LanNetwork,
     LanNetworkCheckpoint,
@@ -3182,6 +3183,29 @@ class SandboxClient:
         )
         return SandboxErrorContext.model_validate(response)
 
+    def get_gpu_availability(
+        self,
+        gpu_type: Optional[str] = None,
+        gpu_count: int = 1,
+        team_id: Optional[str] = None,
+        spot: bool = False,
+    ) -> List[GPUAvailability]:
+        """Whether a GPU sandbox could be placed right now, per GPU type.
+
+        ``gpu_type`` omitted checks every type sandboxes offer. ``spot`` checks for
+        a spot sandbox. A snapshot, not a reservation: a create may still wait or fail.
+        """
+        params: Dict[str, Any] = {"gpu_count": gpu_count}
+        if gpu_type is not None:
+            params["gpu_type"] = gpu_type
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        if team_id is not None:
+            params["team_id"] = team_id
+        if spot:
+            params["spot"] = "true"
+        response = self.client.request("GET", "/sandbox/gpu-availability", params=params)
+        return [GPUAvailability.model_validate(g) for g in response.get("gpus", [])]
+
     def get_events(self, sandbox_id: str) -> List[SandboxEvent]:
         """Get the owner-scoped lifecycle event timeline for a sandbox."""
         response = self.client.request("GET", f"/sandbox/{sandbox_id}/events")
@@ -3496,7 +3520,7 @@ class SandboxClient:
 
         By default the source's disk is checkpointed, the wait runs until the
         checkpoint is DURABLE, and the new sandbox takes the source's team,
-        region, shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
+        shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
         timeout, and labels; the source keeps running.
 
         With ``with_memory=True`` the fork also continues the source's memory
@@ -3531,7 +3555,6 @@ class SandboxClient:
                     name=name or f"{source.name}-fork",
                     checkpoint_id=checkpoint.id,
                     team_id=source.team_id,
-                    region=source.region,
                     cpu_cores=source.cpu_cores if cpu_cores is None else cpu_cores,
                     memory_gb=source.memory_gb if memory_gb is None else memory_gb,
                     gpu_count=source.gpu_count,
@@ -5763,6 +5786,29 @@ class AsyncSandboxClient:
         )
         return SandboxErrorContext.model_validate(response)
 
+    async def get_gpu_availability(
+        self,
+        gpu_type: Optional[str] = None,
+        gpu_count: int = 1,
+        team_id: Optional[str] = None,
+        spot: bool = False,
+    ) -> List[GPUAvailability]:
+        """Whether a GPU sandbox could be placed right now, per GPU type.
+
+        ``gpu_type`` omitted checks every type sandboxes offer. ``spot`` checks for
+        a spot sandbox. A snapshot, not a reservation: a create may still wait or fail.
+        """
+        params: Dict[str, Any] = {"gpu_count": gpu_count}
+        if gpu_type is not None:
+            params["gpu_type"] = gpu_type
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        if team_id is not None:
+            params["team_id"] = team_id
+        if spot:
+            params["spot"] = "true"
+        response = await self.client.request("GET", "/sandbox/gpu-availability", params=params)
+        return [GPUAvailability.model_validate(g) for g in response.get("gpus", [])]
+
     async def get_events(self, sandbox_id: str) -> List[SandboxEvent]:
         """Get the owner-scoped lifecycle event timeline for a sandbox (async)."""
         response = await self.client.request("GET", f"/sandbox/{sandbox_id}/events")
@@ -6093,7 +6139,7 @@ class AsyncSandboxClient:
 
         By default the source's disk is checkpointed, the wait runs until the
         checkpoint is DURABLE, and the new sandbox takes the source's team,
-        region, shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
+        shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
         timeout, and labels; the source keeps running.
 
         With ``with_memory=True`` the fork also continues the source's memory
@@ -6130,7 +6176,6 @@ class AsyncSandboxClient:
                     name=name or f"{source.name}-fork",
                     checkpoint_id=checkpoint.id,
                     team_id=source.team_id,
-                    region=source.region,
                     cpu_cores=source.cpu_cores if cpu_cores is None else cpu_cores,
                     memory_gb=source.memory_gb if memory_gb is None else memory_gb,
                     gpu_count=source.gpu_count,

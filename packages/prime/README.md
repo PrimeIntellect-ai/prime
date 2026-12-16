@@ -271,7 +271,7 @@ is lost, `prime sandbox get <sandbox-id>` shows whether the source became PAUSED
 `prime sandbox resume <sandbox-id>` continues it.
 
 `prime sandbox fork` checkpoints the source's filesystem and restores it into a
-new sandbox that inherits the source's shape, team, region, timeout, and labels;
+new sandbox that inherits the source's shape, team, timeout, and labels;
 the source keeps running. `--with-memory` also forks the source's memory and
 running processes: the source is paused for the snapshot, resumed afterwards
 asynchronously (`prime sandbox get` shows when it runs again), and the fork takes

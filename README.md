@@ -51,9 +51,8 @@ prime env list
 - **Hosted Training** - Train models against verifiers environments and inspect runs, logs, metrics, and checkpoints
 - **Environments** - Access hundreds of verified environments on our community hub
 - **Evaluations** - Run hosted evaluations and push and manage results
-- **Pod Management** - Monitor, SSH into, and terminate existing compute pods
+- **Pod Management** - Monitor and terminate existing compute pods
 - **Sandboxes** - Easily run AI-generated code in the cloud
-- **SSH Access** - Direct SSH access to running pods
 - **Team Support** - Manage resources across team environments
 
 ## Installation
@@ -108,7 +107,7 @@ export PRIME_API_KEY="your-api-key-here"
 #### Other Configuration
 
 ```bash
-# Configure SSH key for pod access
+# Configure SSH key path
 prime config set-ssh-key-path
 
 # View current configuration
@@ -200,7 +199,6 @@ prime pods list
 # Monitor and manage pods
 prime pods status <pod-id>
 prime pods terminate <pod-id>
-prime pods ssh <pod-id>
 ```
 
 ### Evaluations

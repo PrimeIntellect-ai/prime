@@ -30,11 +30,10 @@ Prime is the official CLI and Python SDK for [Prime Intellect](https://primeinte
 
 **What can you do with Prime?**
 
-- Monitor, SSH into, and terminate existing GPU compute pods
+- Monitor and terminate existing GPU compute pods
 - Discover and launch Hosted Training runs against verifiers environments
 - Create and manage isolated sandbox environments for running code
 - Access hundreds of pre-configured development environments
-- SSH directly into your compute instances
 - Manage team resources and permissions
 - Run OpenAI-compatible inference requests
 
@@ -92,9 +91,6 @@ prime train gpus
 
 # Launch a prime-rl config as a Hosted Training run
 prime train rl.toml
-
-# SSH into an existing pod
-prime pods ssh <pod-id>
 
 # Create a sandbox
 prime sandbox create python:3.11
@@ -192,9 +188,6 @@ prime pods list
 
 # Monitor pod status
 prime pods status <pod-id>
-
-# SSH access
-prime pods ssh <pod-id>
 
 # Terminate when done
 prime pods terminate <pod-id>
@@ -404,7 +397,7 @@ Configuration priority: CLI config > Environment variable
 
 ### SSH Key
 
-Configure SSH key for pod access:
+Configure SSH key path:
 
 ```bash
 prime config set-ssh-key-path ~/.ssh/id_rsa.pub

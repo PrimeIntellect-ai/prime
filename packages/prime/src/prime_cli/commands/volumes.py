@@ -408,7 +408,7 @@ def _wait_for_connection(client, name: str, session, team_id, ui=console):
     on a dead session, a timeout, or a status API that keeps failing; a
     single failed poll (network blip, 5xx) is retried.
 
-    Match `prime pods ssh`: poll, then invoke local ssh. The spinner follows
+    Poll until ready, then invoke local ssh. The spinner follows
     the session's phase (creating, then staging with rclone's progress).
     """
     errors = 0

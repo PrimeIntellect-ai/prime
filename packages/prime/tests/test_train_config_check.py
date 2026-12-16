@@ -25,8 +25,9 @@ class _Clock:
         self.now += seconds
 
 
-def _run(status: str, error: str | None = None) -> dict[str, Any]:
+def _run(status: str, error: str | None = None, **extra: Any) -> dict[str, Any]:
     return {
+        **extra,
         "id": "r1",
         "userId": "u1",
         "status": status,
@@ -96,6 +97,22 @@ def test_accepted_config_exits_0_with_monitor_url(launch) -> None:
     assert "Dispatched hosted run r1" in result.output
     assert "Config accepted by the cluster (status RUNNING)" in result.output
     assert "Monitor run at" in result.output
+
+
+def test_creating_run_past_config_stage_is_accepted(launch) -> None:
+    result, gets = launch(
+        [
+            _run("CREATING", stage=None),
+            _run("CREATING", stage="PreparingConfiguration"),
+            _run("CREATING", stage="DownloadingModel"),
+        ],
+        "-o",
+        "json",
+    )
+    assert result.exit_code == 0, result.output
+    assert len(gets) == 3
+    run = json.loads(result.output)["run"]
+    assert (run["status"], run["configCheck"]) == ("CREATING", "accepted")
 
 
 def test_queued_run_stops_waiting(launch) -> None:

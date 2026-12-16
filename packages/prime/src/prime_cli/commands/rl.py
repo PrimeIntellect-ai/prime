@@ -1001,10 +1001,20 @@ def _report_dispatch(
     console.print(f"  [link={dashboard_url}]{dashboard_url}[/link]")
 
 
+def _config_check_pending(run: RLRun) -> bool:
+    """PENDING, or CREATING while the cluster resolves the config. A
+    CREATING run past PreparingConfiguration passed the check; without a
+    stage (older platforms) it only counts as passed once it leaves CREATING."""
+    status = run.status.upper()
+    if status == "CREATING":
+        return run.stage in (None, "", "PreparingConfiguration")
+    return status == "PENDING"
+
+
 def _await_config_check(run_id: str, output: str) -> Optional[RLRun]:
-    """Poll the run until it leaves PENDING / CREATING, where the cluster
-    resolves and validates the config, or until CONFIG_CHECK_MAX_SECONDS
-    pass. Returns the last run read, None if no read succeeded."""
+    """Poll the run until the cluster has checked its config (see
+    _config_check_pending) or CONFIG_CHECK_MAX_SECONDS pass. Returns the
+    last run read, None if no read succeeded."""
     client = RLClient(APIClient())
     run: Optional[RLRun] = None
     deadline = time.monotonic() + CONFIG_CHECK_MAX_SECONDS
@@ -1022,7 +1032,7 @@ def _await_config_check(run_id: str, output: str) -> Optional[RLRun]:
                 run = client.get_run(run_id, timeout=max(1, int(remaining)))
             except APIError:
                 pass  # a failed poll says nothing about the config; try again
-            if run is not None and run.status.upper() not in ("PENDING", "CREATING"):
+            if run is not None and not _config_check_pending(run):
                 return run
             time.sleep(max(0, min(CONFIG_CHECK_POLL_SECONDS, deadline - time.monotonic())))
 
@@ -1035,8 +1045,8 @@ def _check_config(run_id: str, output: str) -> Dict[str, Any]:
         check: Dict[str, Any] = {"configCheck": "pending"}
     else:
         status = run.status.upper()
-        outcome = {"PENDING": "pending", "CREATING": "pending", "QUEUED": "queued"}
-        check = {"status": status, "configCheck": outcome.get(status, "accepted")}
+        outcome = "pending" if _config_check_pending(run) else "accepted"
+        check = {"status": status, "configCheck": "queued" if status == "QUEUED" else outcome}
         if status == "FAILED":
             check.update(configCheck="rejected", errorMessage=run.error_message)
     if output == "json":

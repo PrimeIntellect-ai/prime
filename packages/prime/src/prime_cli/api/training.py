@@ -7,7 +7,7 @@ token; admin role is gated server-side.
 """
 
 import os
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
@@ -30,29 +30,36 @@ CREATE_RUN_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 # R2 bucket ensure) before answering: 40-60s on prod for a busy team wallet
 # (ENG-7624), past the 30s default, while the row still lands server-side.
 VOLUME_WRITE_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
+# Validation compiles the config on the cluster that would run it: up to
+# ~90s on a cold cluster.
+VALIDATE_TIMEOUT = httpx.Timeout(150.0, connect=10.0)
 
 
-class PreparedTrainingRuntime(BaseModel):
-    repository: Literal["ghcr.io/primeintellect-ai/prime-rl"]
-    digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
-    image_commit: str = Field(pattern=r"^[0-9a-f]{40}$")
-    source_commit: Optional[str] = Field(None, pattern=r"^[0-9a-f]{40}$")
-    schema_commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+class RoleFootprint(BaseModel):
+    replicas: int
+    nodes: int
+    gpus: int
 
 
-class SchemaInstallInputs(BaseModel):
-    python: Literal["3.12"]
-    requirements: List[str]
-    constraints: List[str]
+class TrainingFootprint(BaseModel):
+    gpus: int
+    nodes: int
+    roles: Dict[str, RoleFootprint] = Field(default_factory=dict)
 
 
-class LocalValidationPreparation(BaseModel):
-    contract_version: Literal[1]
-    mode: Literal["rl", "sft", "pretrain"]
-    runtime: PreparedTrainingRuntime
-    schema_install: SchemaInstallInputs
-    submission_supported: bool
-    supervised_online_eval_supported: bool = False
+class TrainingValidation(BaseModel):
+    """Response from POST /v1/training/runs/validate: what the cluster
+    resolved the config to, without creating a run."""
+
+    cluster_id: Optional[str] = Field(None, alias="clusterId")
+    image: str
+    source_commit: Optional[str] = Field(None, alias="sourceCommit")
+    footprint: TrainingFootprint
+    model: Optional[str] = None
+    max_steps: Optional[int] = Field(None, alias="maxSteps")
+    envs: Any = None
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class HostedTrainingRunResponse(BaseModel):
@@ -187,37 +194,14 @@ class OnDemandGpuTypeAvailability(BaseModel):
 
 
 class PinnableCluster(BaseModel):
-    """A cluster a run can be pinned to with `clusterId` on create.
+    """One of the caller team's own dedicated clusters, which a run can be
+    pinned to with `clusterId` on create."""
 
-    Only the caller team's own dedicated clusters can be pinned. Older
-    backends also listed shared on-demand pool clusters, marked
-    `on_demand` (and `owned_type` for a GPU type the caller also
-    reserves); both flags are deprecated and such entries are never
-    shown or offered for pinning (see `is_pinnable`).
-    """
-
-    cluster_id: str = Field("", alias="clusterId")
-    cluster_name: str = Field("", alias="clusterName")
+    cluster_id: str = Field(..., alias="clusterId")
+    cluster_name: str = Field(..., alias="clusterName")
     gpu_type: str | None = Field(None, alias="gpuType")
-    on_demand: bool = Field(False, alias="onDemand")
-    owned_type: bool = Field(False, alias="ownedType")
 
     model_config = ConfigDict(populate_by_name=True)
-
-    @field_validator("cluster_id", "cluster_name", mode="before")
-    @classmethod
-    def _null_is_empty(cls, value: Any) -> Any:
-        return "" if value is None else value
-
-    @field_validator("on_demand", "owned_type", mode="before")
-    @classmethod
-    def _null_is_false(cls, value: Any) -> Any:
-        return False if value is None else value
-
-    @property
-    def is_pinnable(self) -> bool:
-        """A dedicated cluster with an ID `--cluster-id` can name."""
-        return not self.on_demand and bool(self.cluster_id.strip())
 
 
 class AvailableFFTModelsResponse(BaseModel):
@@ -362,12 +346,14 @@ class HostedTrainingClient:
     def __init__(self, client: APIClient) -> None:
         self.client = client
 
-    def prepare_local_validation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        response = self.client.post("/training/runs/prepare", json=payload)
-        try:
-            return LocalValidationPreparation.model_validate(response).model_dump()
-        except PydanticValidationError as exc:
-            raise APIError(f"Failed to parse local validation preparation: {exc}") from exc
+    def validate_run(self, payload: Dict[str, Any]) -> TrainingValidation:
+        """POST /v1/training/runs/validate: the platform validates the
+        config on the cluster that would run it. A rejected config is a 4xx
+        whose detail carries the cluster's error."""
+        response = self.client.post(
+            "/training/runs/validate", json=payload, timeout=VALIDATE_TIMEOUT
+        )
+        return TrainingValidation.model_validate(response)
 
     def create_run(self, payload: Dict[str, Any]) -> HostedTrainingRunResponse:
         """POST /v1/training/runs. Backend mints a per-run API token and

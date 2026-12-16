@@ -480,43 +480,27 @@ asyncio.run(main())
 
 - **prime-sandboxes** - Lightweight SDK for sandboxes only (if you don't need the full CLI)
 
-## Local dedicated-training validation (experimental)
+## Dedicated-training validation
 
-Validate a dedicated RL, SFT or pretrain config against the schema of the runtime selected
-by Platform, including its default image:
+Validate a dedicated RL, SFT or pretrain config on the cluster that would run it,
+without creating a run:
 
 ```bash
 prime train validate rl.toml
 prime train validate rl.toml --ref your-branch
 prime train validate @ rl.toml @ gpu/rl/h200.toml @ ../data/rl/swe.toml
-prime train validate sft.toml --artifact-out normalized.json
+prime train validate rl.toml --cluster-id <id>
 ```
 
-The CLI needs `uv` to cache a CPU-only schema environment. An existing matching
-interpreter can be supplied with `--schema-python`. No FFT checkout is required.
-Schema setup precompiles Python bytecode to speed up later validations, and the
-CLI removes cached environments unused for 14 days or beyond the four most recent.
-Platform supplies the pinned image digest and schema commit before local parsing;
-`--image-tag`, `--ref`, and `--pr` override runtime selection when needed. They
+Platform picks the cluster as it would for `prime train rl.toml` (honoring
+`--gpu-type`, `--cluster-id` and `--on-demand`), compiles the config there and
+prints the cluster, image and GPU footprint, or the cluster's error. This can
+take up to a minute or two on a cold cluster. `--image-tag`, `--ref` and `--pr`
 apply only to teams with their own dedicated cluster; on-demand runs always use
-the platform's default prime-rl image, and the platform refuses them with any of
-these set.
-With `--ref`, `--pr`, or a top-level `source_ref`, validation installs and runs
-that prime-rl commit's schema package on your machine, including on `prime train`
-before the confirmation prompt.
+the platform's default prime-rl image.
 
-Validation checks and normalizes the config locally. Platform owns deployment
-adaptation and rendering. Environment plugins and dispatch policy remain deferred.
-Validation creates no run. `--artifact-out` can save the normalized config for
-inspection.
-
-Dedicated submissions (`prime train rl.toml`)
-perform local validation automatically before creating a run or volume. Platform
-checks the runtime pins and deployment policy, applies hosted settings, and
-renders the deployment internally. Queued runs keep the same pinned runtime and
-resolved configs. A changed image tag or source branch requires a fresh retry.
-This requires a Platform deployment with JSON-config chart support enabled;
-unsupported deployments return an error before submission.
+Submitting a run (`prime train rl.toml`) sends the config as written; Platform
+validates it on the cluster and the CLI prints any error it returns.
 
 ## License
 

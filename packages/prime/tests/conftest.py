@@ -8,18 +8,6 @@ def _auto_detect_terminal(monkeypatch):
     monkeypatch.delenv("FORCE_COLOR", raising=False)
 
 
-@pytest.fixture
-def stub_local_schema_validation(monkeypatch):
-    monkeypatch.setattr(
-        "prime_cli.api.training.HostedTrainingClient.prepare_local_validation",
-        lambda self, payload: {"mode": payload["mode"], "submission_supported": True},
-    )
-    monkeypatch.setattr(
-        "prime_cli.utils.training_compiler.compile_locally",
-        lambda config, preparation: {"mode": preparation["mode"], "schema_commit": "a" * 40},
-    )
-
-
 @pytest.fixture(autouse=True)
 def _no_user_identity_agent(monkeypatch):
     """Keep the user's real ~/.ssh/config (ssh -G) out of volume ssh tests."""

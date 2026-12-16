@@ -779,37 +779,6 @@ def test_models_json_carries_at_capacity_sorted_last(monkeypatch: pytest.MonkeyP
     ]
 
 
-def test_models_json_lists_only_dedicated_clusters(monkeypatch: pytest.MonkeyPatch) -> None:
-    """On-demand pool clusters (older backends) and ID-less entries are
-    never offered for pinning; owned_type is dropped with them."""
-    payload = {
-        "models": [],
-        "clusters": [
-            {
-                "clusterId": "od-1",
-                "clusterName": "shared",
-                "gpuType": "B200_180GB",
-                "onDemand": True,
-            },
-            {"clusterId": "", "clusterName": "", "gpuType": "H100_80GB"},
-            {"clusterId": "cluster-a", "clusterName": "athens", "gpuType": "H200_141GB"},
-        ],
-    }
-    monkeypatch.setattr("prime_cli.core.APIClient.get", _discovery_mock(payload))
-
-    result = CliRunner().invoke(app, ["train", "models", "-o", "json"])
-
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["clusters"] == [
-        {
-            "cluster_id": "cluster-a",
-            "cluster_name": "athens",
-            "gpu_type": "H200_141GB",
-            "on_demand": False,
-        }
-    ]
-
-
 @pytest.mark.parametrize("payload", [{"models": []}, {"models": [], "clusters": None}])
 def test_models_json_without_clusters_field_keeps_old_output(
     monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]
@@ -877,21 +846,3 @@ def test_models_parse_anonymous_pool_entries(monkeypatch: pytest.MonkeyPatch) ->
         {"cluster_id": "", "cluster_name": "", "gpu_type": "B200_180GB", "on_demand": True},
         {"cluster_id": "cluster-a", "cluster_name": "athens", "gpu_type": "H200_141GB"},
     ]
-
-
-@pytest.mark.parametrize(
-    ("entry", "pinnable"),
-    [
-        ({"clusterId": "cluster-a", "clusterName": "athens", "gpuType": "H200_141GB"}, True),
-        ({"clusterId": "cluster-a", "gpuType": "H200_141GB"}, True),
-        ({"clusterId": "cluster-a", "clusterName": None, "gpuType": None}, True),
-        ({"clusterId": "", "clusterName": "athens"}, False),
-        ({"clusterId": None, "clusterName": "athens"}, False),
-        ({"clusterName": "athens"}, False),
-        ({"clusterId": "od-1", "onDemand": True}, False),
-    ],
-)
-def test_pinnable_cluster_tolerates_missing_fields(entry: dict[str, Any], pinnable: bool) -> None:
-    from prime_cli.api.training import PinnableCluster
-
-    assert PinnableCluster.model_validate(entry).is_pinnable is pinnable

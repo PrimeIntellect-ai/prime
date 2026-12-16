@@ -28,6 +28,7 @@ from ..api.training import (
     HostedTrainingClient,
     HostedTrainingRunResponse,
     OnDemandGpuTypeAvailability,
+    TrainingValidation,
     build_payload_from_toml,
     resolve_pull_request_head,
 )
@@ -35,8 +36,6 @@ from ..client import (
     APIClient,
     APIError,
     APITimeoutError,
-    MethodNotAllowedError,
-    NotFoundError,
     PaymentRequiredError,
     ServerError,
     UnauthorizedError,
@@ -91,7 +90,7 @@ RL_MODELS_JSON_HELP = json_output_help(
     ".on_demand[]? = {gpu_type, price_per_gpu_hour, available_now, discount_label?, is_beta, "
     "at_capacity, owned_type?}",
     ".on_demand_beta_access? = true | false — deprecated; absent when not reported",
-    ".clusters[]? = {cluster_id, cluster_name, gpu_type?, on_demand} — your team's dedicated "
+    ".clusters[]? = {cluster_id, cluster_name, gpu_type?}: your team's dedicated "
     "clusters `--cluster-id` accepts; absent when the backend predates cluster pinning",
 )
 
@@ -340,45 +339,6 @@ def _env_display_name(env: Dict[str, Any], index: int | None = None) -> str:
     return f"env-{index}" if index is not None else "?"
 
 
-def _remove_deprecated_config_keys(data: Dict[str, Any], out: Any = console) -> None:
-    """Remove deprecated config keys while warning users."""
-    removed = False
-    for key in ("trajectory_strategy", "trajectoryStrategy"):
-        if key in data:
-            data.pop(key, None)
-            removed = True
-
-    if removed:
-        out.print("[yellow]Warning:[/yellow] `trajectory_strategy` is deprecated and ignored.")
-
-    if "buffer" in data:
-        data.pop("buffer", None)
-        out.print(
-            "[yellow]Warning:[/yellow] `\\[buffer]` is deprecated and ignored: "
-            "the difficulty-filtering buffer was removed from the trainer."
-        )
-
-    eval_section = data.get("eval")
-    if isinstance(eval_section, dict) and "eval_base_model" in eval_section:
-        legacy = eval_section.pop("eval_base_model")
-        if "skip_first_step" in eval_section:
-            out.print(
-                "[yellow]Warning:[/yellow] `eval.eval_base_model` is deprecated and "
-                "ignored because `eval.skip_first_step` is also set. Remove "
-                "`eval_base_model` from your config."
-            )
-        else:
-            translated = (not legacy) if isinstance(legacy, bool) else legacy
-            eval_section["skip_first_step"] = translated
-            out.print(
-                "[yellow]Warning:[/yellow] `eval.eval_base_model` is deprecated: "
-                "prime-rl renamed it to `skip_first_step` with inverted meaning "
-                "(`eval_base_model = false` ≡ `skip_first_step = true`). "
-                f"Translating to `skip_first_step = {str(translated).lower()}` — "
-                "update your config to use `skip_first_step` directly."
-            )
-
-
 def _load_toml(config_path: str) -> Dict[str, Any]:
     """Parse one run config. The raw table is shipped to the platform as-is
     (prime-rl's schema is validated server-side), so the CLI only checks
@@ -545,18 +505,6 @@ def _training_mode(cfg: Dict[str, Any], config_path: Any, out: Any = console) ->
     return guessed
 
 
-def _warn_legacy_full_finetune_type(cfg: Dict[str, Any], config_path: str) -> None:
-    """`type = "full_finetune"` used to be how dispatch routing was decided;
-    every RL run is dedicated now, so a leftover `type` key is dead weight.
-    Warn so configs get cleaned up instead of silently accumulating a field
-    nothing reads."""
-    if "type" in cfg:
-        console.print(
-            f'[yellow]Warning:[/yellow] `type = "{cfg["type"]}"` in {config_path} '
-            "is no longer used. Remove it from the config."
-        )
-
-
 # Mirrors the platform's `sourceRef` rules (branch / tag / sha charset, 200
 # chars, no `..`, `//` or `/.`, no trailing `/`) and rl-validator's refusal of
 # pull-request namespaces, so a typo fails at the prompt instead of as a 422.
@@ -654,23 +602,13 @@ _CLI_ONLY_KEYS = frozenset(
         "volume",
         "volume_size",
         "source_ref",
-        "type",
         "mode",
     }
 )
 
 
-def _hosted_config(raw_cfg: Dict[str, Any], out: Any = console) -> Dict[str, Any]:
-    config = {k: v for k, v in raw_cfg.items() if k not in _CLI_ONLY_KEYS}
-    # In the prime-rl-native shape the deprecated keys live one level down,
-    # under `[orchestrator]` — and this config ships verbatim to the dedicated
-    # training endpoint, where orch v2 rejects the removed keys as
-    # "Extra inputs are not permitted".
-    orchestrator = config.get("orchestrator")
-    if isinstance(orchestrator, dict):
-        config["orchestrator"] = orchestrator = copy.deepcopy(orchestrator)
-        _remove_deprecated_config_keys(orchestrator, out)
-    return config
+def _hosted_config(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in raw_cfg.items() if k not in _CLI_ONLY_KEYS}
 
 
 _CONFIG_STRING_FORMS = {"volume_size": 'a string like "500Gi" or "2Ti"'}
@@ -746,24 +684,6 @@ def _selected_source_ref(ref: Optional[str], config_ref: Any, config_path: Any) 
     return ref or config_ref
 
 
-def _schema_input(config: Dict[str, Any]) -> Dict[str, Any]:
-    return {k: v for k, v in config.items() if k != "name"}
-
-
-def _compiles_online_eval(
-    mode: Optional[str], config: Dict[str, Any], preparation: Dict[str, Any]
-) -> bool:
-    """Whether Platform deploys this config's online evals from the locally
-    compiled artifact. A supervised run's [eval], [inference] and
-    [weight_broadcast] need a Platform that runs them from components; older
-    ones validate those blocks themselves on submission."""
-    from ..utils.training_compiler import SFT_ONLINE_EVAL_KEYS
-
-    if mode in (None, "rl") or not SFT_ONLINE_EVAL_KEYS & config.keys():
-        return True
-    return preparation.get("supervised_online_eval_supported") is True
-
-
 def _dispatch_dedicated_run(
     *,
     raw_cfg: Dict[str, Any],
@@ -794,12 +714,6 @@ def _dispatch_dedicated_run(
     backend validates the pin against the caller's pin-able clusters.
     `on_demand` asks for billed on-demand capacity even when the team
     reserves the GPU type; unset, the backend derives the placement."""
-    from ..utils.training_compiler import (
-        CompilationError,
-        SchemaEnvironmentUnavailable,
-        compile_locally,
-    )
-
     name = raw_cfg.get("name")
 
     # Link the dispatched run to the user's active team. Without this, the
@@ -897,10 +811,7 @@ def _dispatch_dedicated_run(
         # round trip (and never burns anonymous API quota).
         resolved_source_ref = _resolve_pr_ref(source_pr)
 
-    config_payload = _hosted_config(
-        raw_cfg, get_console(stderr=True) if output == "json" else console
-    )
-    _warn_legacy_full_finetune_type(raw_cfg, config_label)
+    config_payload = _hosted_config(raw_cfg)
 
     payload = build_payload_from_toml(
         config_payload,
@@ -921,57 +832,7 @@ def _dispatch_dedicated_run(
         init_from_step=init_step,
     )
 
-    api_client = APIClient()
-    client = HostedTrainingClient(api_client)
-    validation_ctx = (
-        console.status("[bold blue]Validating training config...", spinner="dots")
-        if output != "json"
-        else nullcontext()
-    )
-    try:
-        with validation_ctx:
-            selection: dict[str, Any] = {"mode": mode or "rl", "teamId": team_id}
-            if resolved_image_tag:
-                selection["imageTag"] = resolved_image_tag
-            if resolved_source_ref:
-                selection["sourceRef"] = resolved_source_ref
-            preparation = None
-            unavailable: Optional[Exception] = None
-            try:
-                preparation = client.prepare_local_validation(selection)
-            # A Platform without /prepare answers 405: the path matches
-            # DELETE /training/runs/{run_id}.
-            except (NotFoundError, MethodNotAllowedError):
-                pass
-            except (ServerError, APITimeoutError) as exc:
-                unavailable = exc
-            if (
-                preparation is not None
-                and preparation.get("submission_supported") is True
-                and _compiles_online_eval(mode, config_payload, preparation)
-            ):
-                if preparation.get("mode") != selection["mode"]:
-                    raise CompilationError("Preparation returned a different training mode.")
-                try:
-                    payload["normalizedConfig"] = compile_locally(
-                        _schema_input(config_payload), preparation
-                    )
-                except SchemaEnvironmentUnavailable as exc:
-                    unavailable = exc
-    except (APIError, CompilationError) as exc:
-        console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
-        raise typer.Exit(1) from exc
-
-    if output != "json":
-        if "normalizedConfig" in payload:
-            console.print("[green]✓ Run config validation succeeded[/green]")
-        else:
-            console.print(
-                "[yellow]Local validation is unavailable for this run; "
-                "Platform validates it on submission.[/yellow]"
-            )
-            if unavailable is not None:
-                console.print(f"[dim]{rich_escape(str(unavailable))}[/dim]")
+    client = HostedTrainingClient(APIClient())
 
     # Surface the image + source pins before the confirmation so a typo'd
     # ref is caught at the prompt, not by a failed dispatch. Skipped for
@@ -1029,7 +890,10 @@ def _dispatch_dedicated_run(
         with status_ctx:
             result = client.create_run(payload)
     except APIError as e:
-        if resolved_cluster_id:
+        if str(e).startswith("HTTP 422: "):
+            # The cluster rejected the config: its error is the whole story.
+            console.print(f"[red]Error:[/red] {rich_escape(api_detail(e))}")
+        elif resolved_cluster_id:
             # A rejected pin (unknown cluster, GPU type mismatch) is a 400
             # whose detail names the problem; the GPU-type capacity
             # rewrite would point at the wrong fix.
@@ -1053,8 +917,6 @@ def _dispatch_dedicated_run(
         result,
         output=output,
         source_ref=resolved_source_ref,
-        requested_cluster_id=resolved_cluster_id,
-        requested_on_demand=resolved_on_demand,
     )
 
 
@@ -1069,56 +931,13 @@ def _print_on_demand_notice(out: Any) -> None:
     )
 
 
-def _warn_unhonored_on_demand(result: HostedTrainingRunResponse, requested_on_demand: bool) -> None:
-    """Older backends drop an unknown `placement` and derive it as usual,
-    so a team with reserved capacity of the GPU type lands there. Always
-    on stderr so it is seen in both output modes; the run exists, so like
-    an unhonored pin this warns rather than failing."""
-    if not requested_on_demand or result.on_demand:
-        return
-    get_console(stderr=True).print(
-        f"[bold yellow]Warning:[/bold yellow] on-demand placement was not honored: "
-        f"run {result.run_id} was placed on reserved capacity, likely because this "
-        "backend does not support on-demand placement yet. If that is not what "
-        f"you want, stop it with `prime train stop {result.run_id}`.",
-        highlight=False,
-    )
-
-
-def _warn_unhonored_pin(
-    result: HostedTrainingRunResponse, requested_cluster_id: Optional[str], out: Any
-) -> None:
-    """Older backends drop an unknown `clusterId` and schedule as usual, so
-    a pin only took effect if the response names the same cluster."""
-    if not requested_cluster_id or result.cluster_id == requested_cluster_id:
-        return
-    requested = rich_escape(requested_cluster_id)
-    if result.cluster_id is None:
-        out.print(
-            f"[yellow]Warning:[/yellow] the backend did not confirm the pin to cluster "
-            f"{requested}; it may not support cluster pinning, so the run may be on "
-            f"another cluster. Check with `prime train get {result.run_id}`.",
-            highlight=False,
-        )
-    else:
-        out.print(
-            f"[yellow]Warning:[/yellow] requested cluster {requested} but the run "
-            f"landed on {rich_escape(result.cluster_id)}.",
-            highlight=False,
-        )
-
-
 def _report_dispatch(
     result: HostedTrainingRunResponse,
     *,
     output: str,
     source_ref: Optional[str] = None,
-    requested_cluster_id: Optional[str] = None,
-    requested_on_demand: bool = False,
 ) -> None:
     if output == "json":
-        _warn_unhonored_pin(result, requested_cluster_id, get_console(stderr=True))
-        _warn_unhonored_on_demand(result, requested_on_demand)
         # Don't expose token_value in JSON output either — the chart
         # binds it via secretKeyRef and printing it leaks credentials
         # into automation logs.
@@ -1145,8 +964,6 @@ def _report_dispatch(
     console.print(f"[green]Dispatched[/green] hosted run [bold]{result.run_id}[/bold]")
     if result.cluster_id:
         console.print(f"Cluster: {rich_escape(result.cluster_id)}", highlight=False)
-    _warn_unhonored_pin(result, requested_cluster_id, console)
-    _warn_unhonored_on_demand(result, requested_on_demand)
 
     # Placement is derived server-side, so state what it resolved to and
     # what it costs. Without this the first time anyone sees the rate is
@@ -1420,13 +1237,6 @@ def validate_training_config(
         "prime-rl's `uv run rl @ a.toml @ b.toml`. `recipe:<model>[/<data>]` reads a "
         "recipe from prime-rl's latest release (see `prime train recipes`).",
     ),
-    schema_python: Optional[Path] = typer.Option(
-        None,
-        "--schema-python",
-        exists=True,
-        dir_okay=False,
-        help="Reuse an existing schema interpreter; its commit must match the hosted runtime.",
-    ),
     image_tag: Optional[str] = typer.Option(
         None,
         "--image-tag",
@@ -1434,30 +1244,32 @@ def validate_training_config(
         "their own dedicated cluster; on-demand runs use the default image.",
     ),
     ref: Optional[str] = typer.Option(
-        None,
-        "--ref",
-        help="prime-rl branch, tag or commit to validate against. Its schema package "
-        "is installed and run on this machine.",
+        None, "--ref", help="prime-rl branch, tag or commit to validate against."
     ),
     pr: Optional[int] = typer.Option(
         None,
         "--pr",
         min=1,
-        help="prime-rl pull request whose head commit to validate against. Its schema "
-        "package is installed and run on this machine.",
+        help="prime-rl pull request whose head commit to validate against.",
     ),
-    artifact_out: Optional[Path] = typer.Option(None, "--artifact-out"),
+    gpu_type: Optional[str] = typer.Option(
+        None, "--gpu-type", help="GPU type the run would dispatch on, as for submit."
+    ),
+    cluster_id: Optional[str] = typer.Option(
+        None, "--cluster-id", help="Dedicated cluster the run would be pinned to, as for submit."
+    ),
+    on_demand: Optional[bool] = typer.Option(
+        None, "--on-demand/--no-on-demand", help="Validate for on-demand placement."
+    ),
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
-    """Validate a dedicated RL, SFT or pretrain config locally against the selected hosted runtime.
+    """Validate a dedicated RL, SFT or pretrain config on the cluster that would run it.
 
-    Experimental: creates no training run. Environment plugins and platform
-    dispatch policy are checked when submitting a run.
+    Creates no run. Prints the cluster, image and GPU footprint the run
+    would get, or the cluster's error.
     """
-    from ..api.training import HostedTrainingClient
-    from ..utils.training_compiler import CompilationError, compile_locally
-
     validate_output_format(output, console)
+    notices = get_console(stderr=True) if output == "json" else console
     try:
         if ref is not None and pr is not None:
             raise ValueError("--ref and --pr are mutually exclusive.")
@@ -1465,61 +1277,67 @@ def validate_training_config(
         source_ref = _selected_source_ref(ref, raw.get("source_ref"), config_label)
         if pr is not None:
             source_ref = resolve_pull_request_head(pr)
-        config_image_tag = _config_string(raw, "image_tag", config_label)
-        _config_string(raw, "gpu_type", config_label)
-        _selected_cluster_id(None, _config_string(raw, "cluster_id", config_label), config_label)
-        _selected_on_demand(None, raw, config_label)
-        config_volume = _config_string(raw, "volume", config_label)
-        config_volume_size = _config_string(raw, "volume_size", config_label)
-        selected_image = image_tag or config_image_tag
-        notices = get_console(stderr=True) if output == "json" else console
-        if config_volume_size and not config_volume:
-            notices.print(
-                "[yellow]Warning:[/yellow] top-level `volume_size` needs a volume: "
-                "submit with --volume (or set top-level `volume`)."
-            )
-        config = _schema_input(_hosted_config(raw, notices))
+        selected_image = image_tag or _config_string(raw, "image_tag", config_label)
+        selected_gpu = gpu_type or _config_string(raw, "gpu_type", config_label)
+        selected_cluster = _selected_cluster_id(
+            cluster_id, _config_string(raw, "cluster_id", config_label), config_label
+        )
+        selected_on_demand, _ = _selected_on_demand(on_demand, raw, config_label)
         mode = _training_mode(raw, config_label, notices)
-        payload: dict[str, Any] = {"mode": mode, "teamId": Config().team_id}
-        if selected_image:
-            payload["imageTag"] = selected_image
-        if source_ref is not None:
-            payload["sourceRef"] = source_ref
-        client = HostedTrainingClient(APIClient())
+        payload = build_payload_from_toml(
+            _hosted_config(raw),
+            team_id=Config().team_id,
+            image_tag=selected_image,
+            gpu_type=selected_gpu,
+            cluster_id=selected_cluster,
+            on_demand=selected_on_demand,
+            mode=mode,
+            source_ref=source_ref,
+        )
+        target = f"cluster {selected_cluster}" if selected_cluster else "the cluster"
         status_ctx = (
-            console.status("[bold blue]Validating training config...", spinner="dots")
+            console.status(f"[bold blue]Validating on {rich_escape(target)}...", spinner="dots")
             if output != "json"
             else nullcontext()
         )
         with status_ctx:
-            preparation = client.prepare_local_validation(payload)
-            if preparation.get("mode") != payload["mode"]:
-                raise CompilationError("Preparation returned a different training mode.")
-            artifact = compile_locally(config, preparation, schema_python=schema_python)
-            if artifact_out:
-                artifact_out.write_text(json.dumps(artifact, indent=2) + "\n")
+            result = HostedTrainingClient(APIClient()).validate_run(payload)
+    except (APIError, OSError, ValueError) as exc:
+        message = api_detail(exc) if isinstance(exc, APIError) else str(exc)
         if output == "json":
-            output_data_as_json(artifact, console)
+            output_data_as_json({"error": message}, console)
         else:
-            console.print(f"Config validated locally against {artifact['schema_commit']}.")
-            console.print(
-                "Environment plugins and deployment policy remain deferred; no run submitted."
-            )
-            if not _compiles_online_eval(mode, config, preparation):
-                console.print(
-                    rich_escape(
-                        "Online eval ([eval], [inference], [weight_broadcast]) is validated by "
-                        "Platform when you submit."
-                    )
-                )
-            if artifact_out:
-                console.print(f"Artifact written to {artifact_out}.")
-    except (APIError, CompilationError, OSError, ValueError, TypeError) as exc:
-        if output == "json":
-            output_data_as_json({"error": str(exc)}, console)
-        else:
-            console.print(f"[red]Error:[/red] {rich_escape(str(exc))}")
+            console.print(f"[red]Error:[/red] {rich_escape(message)}")
         raise typer.Exit(1) from exc
+
+    if output == "json":
+        output_data_as_json(result.model_dump(by_alias=True), console)
+        return
+    _print_validation(result)
+
+
+def _print_validation(result: TrainingValidation) -> None:
+    footprint = result.footprint
+    rows = [
+        ("Cluster", result.cluster_id),
+        ("Image", result.image),
+        ("Source commit", result.source_commit),
+        ("Model", result.model),
+        ("Max steps", result.max_steps),
+        ("Envs", ", ".join(map(str, result.envs)) if result.envs else None),
+        ("GPUs", f"{footprint.gpus} on {footprint.nodes} node(s)"),
+    ]
+    console.print("[green]Config is valid.[/green] No run was created.")
+    for label, value in rows:
+        if value is not None:
+            console.print(f"  {label + ':':<15}{rich_escape(str(value))}", highlight=False)
+    if footprint.roles:
+        table = Table(title="Footprint by role", title_justify="left")
+        for column in ("Role", "Replicas", "Nodes", "GPUs"):
+            table.add_column(column)
+        for role, used in footprint.roles.items():
+            table.add_row(role, str(used.replicas), str(used.nodes), str(used.gpus))
+        console.print(table)
 
 
 @app.command("run", rich_help_panel="Commands", hidden=True, epilog=RL_DISPATCH_JSON_HELP)
@@ -1881,9 +1699,7 @@ def list_models(
         if response.on_demand_beta_access is not None:
             payload["on_demand_beta_access"] = response.on_demand_beta_access
         if response.clusters is not None:
-            payload["clusters"] = [
-                c.model_dump(exclude={"owned_type"}) for c in _pinnable(response.clusters)
-            ]
+            payload["clusters"] = [c.model_dump() for c in response.clusters]
         output_data_as_json(payload, console)
         return
 
@@ -1913,14 +1729,6 @@ def _dump_fft_model(model: AvailableFFTModel) -> dict[str, Any]:
 def _sorted_on_demand(on_demand: list) -> list:
     """Sellable GPU types first, then the at-capacity ones, each in backend order."""
     return sorted(on_demand, key=lambda entry: entry.at_capacity)
-
-
-def _pinnable(clusters: Optional[list]) -> list:
-    """The clusters `--cluster-id` can name: the team's own dedicated ones.
-
-    Older backends also listed shared on-demand pool clusters, which can no
-    longer be pinned; entries without an ID cannot be named at all."""
-    return [c for c in clusters or [] if c.is_pinnable]
 
 
 def _render_discovery_empty_state(on_demand_beta_access: bool | None) -> None:
@@ -2178,7 +1986,7 @@ def list_gpus(
 
     on_demand = _sorted_on_demand(discovery.on_demand) if discovery else []
     clusters = discovery.clusters if discovery else None
-    pinnable = _pinnable(clusters)
+    pinnable = clusters or []
 
     if output == "json":
         payload: dict[str, Any] = {
@@ -2190,10 +1998,7 @@ def list_gpus(
                 _dump_without_false(o, "owned_type", by_alias=True) for o in on_demand
             ]
         if clusters is not None:
-            payload["clusters"] = [
-                c.model_dump(by_alias=True, include={"cluster_id", "cluster_name", "gpu_type"})
-                for c in pinnable
-            ]
+            payload["clusters"] = [c.model_dump(by_alias=True) for c in pinnable]
         output_data_as_json(payload, console)
         return
 
@@ -2661,7 +2466,7 @@ def resume_run(
         _report_dispatch_error(e, client, gpu_type, Config().team_id)
         raise typer.Exit(1)
 
-    _report_dispatch(result, output=output, requested_on_demand=on_demand)
+    _report_dispatch(result, output=output)
 
 
 @app.command("delete", rich_help_panel="Commands")

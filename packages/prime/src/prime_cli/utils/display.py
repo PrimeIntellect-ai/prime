@@ -38,8 +38,8 @@ def output_data_as_json(data: Any, console: Console) -> None:
 
 
 def api_detail(exc: APIError) -> str:
-    """The route's detail without the "HTTP 400: " / "HTTP 409: " prefix."""
-    return re.sub(r"^HTTP (400|409): ", "", str(exc))
+    """The route's detail without its "HTTP 400: " / "HTTP 409: " / "HTTP 422: " prefix."""
+    return re.sub(r"^HTTP (400|409|422): ", "", str(exc))
 
 
 def build_table(title: str, columns: List[Tuple[str, str]], show_lines: bool = True) -> Table:

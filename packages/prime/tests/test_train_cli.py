@@ -8,8 +8,6 @@ from prime_cli.core import APIError, NotFoundError, ValidationError
 from prime_cli.main import app
 from typer.testing import CliRunner
 
-pytestmark = pytest.mark.usefixtures("stub_local_schema_validation")
-
 runner = CliRunner()
 
 TEST_ENV = {"PRIME_DISABLE_VERSION_CHECK": "1"}
@@ -1052,7 +1050,6 @@ def test_train_resume_from_a_pausing_run_shows_the_detail(monkeypatch, tmp_path:
 
     assert result.exit_code == 1, result.output
     assert result.output.splitlines() == [
-        "✓ Run config validation succeeded",
         f"Error: {detail}",
         "Tip: a run resumes once `prime train get paused-1` shows PAUSED",
     ]
@@ -2094,32 +2091,6 @@ def test_train_dispatch_json_carries_cluster_id(monkeypatch, tmp_path: Path) -> 
     assert result.stderr == ""
 
 
-@pytest.mark.parametrize("output", ["table", "json"])
-def test_train_pin_unconfirmed_by_an_older_backend_warns(
-    monkeypatch, tmp_path: Path, output
-) -> None:
-    _mock_run_post(monkeypatch, {"runId": "r1", "tokenValue": "t"})
-
-    result = _pin_dispatch(tmp_path, "--cluster-id", "c1", "-o", output)
-
-    assert result.exit_code == 0, result.output
-    warning = result.output if output == "table" else result.stderr
-    plain = " ".join(warning.split())
-    assert "did not confirm the pin to cluster c1" in plain
-    assert "prime train get r1" in plain
-    if output == "json":
-        assert json.loads(result.stdout) == {"run": {"runId": "r1"}}
-
-
-def test_train_pin_landing_elsewhere_warns(monkeypatch, tmp_path: Path) -> None:
-    _mock_run_post(monkeypatch, {"runId": "r1", "tokenValue": "t", "clusterId": "c2"})
-
-    result = _pin_dispatch(tmp_path, "--cluster-id", "c1")
-
-    assert result.exit_code == 0, result.output
-    assert "requested cluster c1 but the run landed on c2" in " ".join(result.output.split())
-
-
 def test_train_rejected_pin_shows_the_backend_detail(monkeypatch, tmp_path: Path) -> None:
     detail = "gpuType B200_180GB does not match cluster c1 (H100_80GB)."
     _fail_create_run(monkeypatch, APIError(f"HTTP 400: {detail}"))
@@ -2243,7 +2214,6 @@ def test_train_on_demand_prints_billing_notice_and_rate(monkeypatch, tmp_path: P
     plain = " ".join(result.output.split())
     assert "billed per GPU-hour even if your team has reserved capacity" in plain
     assert "$1.50/GPU-hr" in plain
-    assert "not honored" not in plain
 
 
 def test_train_on_demand_json_keeps_stdout_clean(monkeypatch, tmp_path: Path) -> None:
@@ -2255,43 +2225,6 @@ def test_train_on_demand_json_keeps_stdout_clean(monkeypatch, tmp_path: Path) ->
     assert json.loads(result.stdout)["run"]["onDemand"] is True
     stderr = " ".join(result.stderr.split())
     assert "billed per GPU-hour" in stderr
-    assert "not honored" not in stderr
-
-
-@pytest.mark.parametrize("output", ["table", "json"])
-def test_train_on_demand_unhonored_by_an_older_backend_warns(
-    monkeypatch, tmp_path: Path, output
-) -> None:
-    # An older backend drops `placement` and lands the run on reserved capacity.
-    _mock_run_post(monkeypatch, {"runId": "r1", "tokenValue": "t"})
-
-    result = _pin_dispatch(tmp_path, "--on-demand", "-o", output)
-
-    assert result.exit_code == 0, result.output
-    warning = " ".join(result.stderr.split())
-    assert (
-        "Warning: on-demand placement was not honored: run r1 was placed on reserved capacity"
-        in warning
-    )
-    assert "prime train stop r1" in warning
-    if output == "json":
-        assert json.loads(result.stdout) == {"run": {"runId": "r1"}}
-    else:
-        assert "not honored" not in " ".join(result.stdout.split())
-
-
-def test_train_on_demand_rejected_by_an_older_backend_shows_the_error(
-    monkeypatch, tmp_path: Path
-) -> None:
-    detail = "placement: Extra inputs are not permitted"
-    _fail_create_run(monkeypatch, APIError(f"HTTP 422: {detail}"))
-
-    result = _pin_dispatch(tmp_path, "--on-demand")
-
-    assert result.exit_code == 1, result.output
-    plain = " ".join(result.output.split())
-    assert detail in plain
-    assert "not honored" not in plain
 
 
 def _mock_resume_post(monkeypatch, response: dict[str, Any]) -> list[tuple[str, Any]]:
@@ -2339,16 +2272,6 @@ def test_train_resume_on_demand_rejects_image_tag(monkeypatch) -> None:
     assert calls == []
 
 
-def test_train_resume_on_demand_unhonored_warns(monkeypatch) -> None:
-    _mock_resume_post(monkeypatch, {"runId": "run-2", "tokenValue": "t"})
-
-    result = _resume("--on-demand", "-o", "json")
-
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == {"run": {"runId": "run-2"}}
-    assert "prime train stop run-2" in " ".join(result.stderr.split())
-
-
 def test_train_validate_rejects_non_bool_on_demand(tmp_path: Path) -> None:
     cfg = tmp_path / "rl.toml"
     cfg.write_text('on_demand = "true"\n' + _FFT_BODY)
@@ -2357,3 +2280,109 @@ def test_train_validate_rejects_non_bool_on_demand(tmp_path: Path) -> None:
 
     assert result.exit_code == 1, result.output
     assert "must be true or false" in " ".join(result.output.split())
+
+
+def _mock_validate(monkeypatch, response: Any) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+
+    def mock_post(self: Any, endpoint: str, json: dict[str, Any] | None = None, **kwargs: Any):
+        calls.append({"endpoint": endpoint, "json": json, "timeout": kwargs.get("timeout")})
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr("prime_cli.core.APIClient.post", mock_post)
+    return calls
+
+
+def _validate(tmp_path: Path, *args: str):
+    cfg = tmp_path / "rl.toml"
+    cfg.write_text('gpu_type = "H200_141GB"\nname = "exp"\n' + _FFT_BODY)
+    return runner.invoke(
+        app,
+        ["train", "validate", str(cfg), *args],
+        env={**TEST_ENV, "PRIME_API_KEY": "test-key", "COLUMNS": "200"},
+    )
+
+
+def test_train_validate_prints_cluster_image_and_footprint(monkeypatch, tmp_path: Path) -> None:
+    calls = _mock_validate(
+        monkeypatch,
+        {
+            "clusterId": "c1",
+            "image": "ghcr.io/primeintellect-ai/prime-rl@sha256:abc",
+            "sourceCommit": "a" * 40,
+            "footprint": {
+                "gpus": 16,
+                "nodes": 2,
+                "roles": {
+                    "trainer": {"replicas": 1, "nodes": 1, "gpus": 8},
+                    "inference": {"replicas": 1, "nodes": 1, "gpus": 8},
+                },
+            },
+            "model": "Qwen/Qwen3-0.6B",
+            "maxSteps": 100,
+            "envs": ["reverse-text"],
+        },
+    )
+
+    result = _validate(tmp_path, "--cluster-id", "c1", "--on-demand")
+
+    assert result.exit_code == 0, result.output
+    [call] = calls
+    assert call["endpoint"] == "/training/runs/validate"
+    assert call["timeout"].read >= 120
+    body = call["json"]
+    assert body["mode"] == "rl"
+    assert (body["gpuType"], body["clusterId"], body["placement"]) == (
+        "H200_141GB",
+        "c1",
+        "on_demand",
+    )
+    assert body["config"] == {
+        "name": "exp",
+        "model": {"name": "Qwen/Qwen3-0.6B"},
+        "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1},
+    }
+    out = result.output
+    assert "Cluster:       c1" in out
+    assert "Image:         ghcr.io/primeintellect-ai/prime-rl@sha256:abc" in out
+    assert "GPUs:          16 on 2 node(s)" in out
+    assert re.search(r"trainer\s+│\s+1\s+│\s+1\s+│\s+8", out)
+
+
+@pytest.mark.parametrize("output", ["table", "json"])
+def test_train_validate_prints_the_cluster_error(monkeypatch, tmp_path: Path, output) -> None:
+    detail = "trainer.optim.lr: Input should be greater than 0"
+    _mock_validate(monkeypatch, APIError(f"HTTP 422: {detail}"))
+
+    result = _validate(tmp_path, "-o", output)
+
+    assert result.exit_code == 1, result.output
+    if output == "json":
+        assert json.loads(result.stdout) == {"error": detail}
+    else:
+        assert result.output.strip() == f"Error: {detail}"
+
+
+def test_train_submit_sends_the_raw_config_and_prints_a_422_plainly(
+    monkeypatch, tmp_path: Path
+) -> None:
+    detail = "trainer.optim.lr: Input should be greater than 0"
+    sent: list[dict[str, Any]] = []
+
+    def create_run(self, payload):
+        sent.append(payload)
+        raise APIError(f"HTTP 422: {detail}")
+
+    monkeypatch.setattr("prime_cli.api.training.HostedTrainingClient.create_run", create_run)
+
+    result = _pin_dispatch(tmp_path, "--cluster-id", "c1")
+
+    assert result.exit_code == 1, result.output
+    assert result.output.splitlines()[-1] == f"Error: {detail}"
+    assert "can be pinned" not in result.output
+    [payload] = sent
+    assert "normalizedConfig" not in payload
+    assert payload["clusterId"] == "c1"
+    assert payload["config"]["deployment"] == {"num_train_gpus": 1, "num_infer_gpus": 1}

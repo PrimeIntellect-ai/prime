@@ -479,8 +479,52 @@ class _AsyncPollLeaseRegistry:
             await changed.wait()
 
 
-@functools.lru_cache(maxsize=1)
+_PEM_CERT_MARKER = b"-----BEGIN CERTIFICATE-----"
+
+
+def _load_ca_dir(cert_dir: str) -> bytes:
+    """Read PEM CA certificates from an OpenSSL SSL_CERT_DIR path list."""
+    chunks: List[bytes] = []
+    seen_paths: set[str] = set()
+    for raw_dir in cert_dir.split(os.pathsep):
+        if not raw_dir:
+            continue
+        if not os.path.isdir(raw_dir):
+            raise FileNotFoundError(f"SSL_CERT_DIR entry is not a directory: {raw_dir}")
+        for name in sorted(os.listdir(raw_dir)):
+            entry = os.path.join(raw_dir, name)
+            if not os.path.isfile(entry):
+                continue
+            real = os.path.realpath(entry)
+            if real in seen_paths:
+                continue
+            seen_paths.add(real)
+            with open(real, "rb") as ca_file:
+                data = ca_file.read()
+            if _PEM_CERT_MARKER in data:
+                chunks.append(data)
+    if not chunks:
+        raise ValueError(f"SSL_CERT_DIR did not contain any PEM certificates: {cert_dir}")
+    return b"\n".join(chunks)
+
+
 def _ca_bundle() -> bytes:
+    """Resolve the PEM CA bundle for pyqwest transports.
+
+    Matches httpx's default trust_env=True precedence (SSL_CERT_FILE, then
+    SSL_CERT_DIR, then certifi) so Connect RPC transports share APIClient's
+    trust configuration. Explicit env overrides replace certifi and fail closed.
+    """
+    cert_file = os.environ.get("SSL_CERT_FILE")
+    if cert_file:
+        with open(cert_file, "rb") as ca_file:
+            data = ca_file.read()
+        if _PEM_CERT_MARKER not in data:
+            raise ValueError(f"SSL_CERT_FILE did not contain any PEM certificates: {cert_file}")
+        return data
+    cert_dir = os.environ.get("SSL_CERT_DIR")
+    if cert_dir:
+        return _load_ca_dir(cert_dir)
     with open(certifi.where(), "rb") as ca_file:
         return ca_file.read()
 
@@ -628,8 +672,8 @@ def _plaintext_transport() -> HTTPTransport:
     # conduitd authorizes every new LAN connection with a gateway round trip,
     # so idle connections stay pooled as long as direct LAN keeps them.
     # A bare HTTPTransport carries no trust roots on some pyqwest versions
-    # (only the default singleton does), so pass certifi's bundle explicitly:
-    # a process that fell back from the LAN reconnects through the gateway.
+    # (only the default singleton does), so pass the resolved CA bundle
+    # explicitly: a process that fell back from the LAN reconnects through the gateway.
     return HTTPTransport(
         tls_ca_cert=_ca_bundle(),
         tcp_keepalive_interval=_PLAINTEXT_TCP_KEEPALIVE_SECONDS,

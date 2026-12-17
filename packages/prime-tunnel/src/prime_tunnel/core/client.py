@@ -214,7 +214,16 @@ class TunnelClient:
             payload["teamId"] = team_id
         if labels:
             payload["labels"] = labels
-        if http_user:
+        if http_user is not None:
+            if (
+                not isinstance(http_user, str)
+                or not 1 <= len(http_user) <= 64
+                or ":" in http_user
+                or not all("!" <= ch <= "~" for ch in http_user)
+            ):
+                raise TunnelError(
+                    "http_user must be 1–64 printable ASCII characters without spaces or ':'"
+                )
             payload["http_user"] = http_user
 
         try:
@@ -231,14 +240,21 @@ class TunnelClient:
             raise TunnelError("Failed to create tunnel: unexpected empty response")
 
         info = TunnelInfo(**data)
-        if access is not None and (
+        prime_mismatch = access is not None and (
             info.access != access
             or info.team_id != (team_id or None)
             or not re.fullmatch(rf"p-{access}-[0-9a-f]{{32}}", info.tunnel_id)
-        ):
+        )
+        basic_mismatch = http_user is not None and (
+            info.access is not None
+            or info.http_user != http_user
+            or not (info.http_password or "").strip()
+        )
+        if prime_mismatch or basic_mismatch:
             with suppress(TunnelError):
                 await self.delete_tunnel(info.tunnel_id)
-            raise TunnelAuthError("Server did not confirm the requested Prime tunnel access")
+            mode = "HTTP Basic auth" if basic_mismatch else "Prime tunnel access"
+            raise TunnelAuthError(f"Server did not confirm the requested {mode}")
         return info
 
     async def get_tunnel(self, tunnel_id: str) -> Optional[TunnelInfo]:

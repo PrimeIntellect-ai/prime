@@ -573,7 +573,8 @@ async def test_client_create_tunnel_sends_labels(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_client_create_tunnel_sends_http_auth(monkeypatch):
+@pytest.mark.parametrize("username", ["alice", "!", "~" * 64])
+async def test_client_create_tunnel_sends_http_auth(monkeypatch, username):
     client = TunnelClient(api_key="test-key")
     captured = {}
 
@@ -593,21 +594,21 @@ async def test_client_create_tunnel_sends_http_auth(monkeypatch):
             "server_port": 7000,
             "expires_at": datetime.now(timezone.utc).isoformat(),
             "labels": [],
-            "http_user": "alice",
+            "http_user": username,
             "http_password": "s3cret",
         }
 
     monkeypatch.setattr(client, "_request_with_retry", fake_request)
     monkeypatch.setattr(client, "_handle_response", fake_handle_response)
 
-    tunnel_info = await client.create_tunnel(local_port=8765, http_user="alice")
+    tunnel_info = await client.create_tunnel(local_port=8765, http_user=username)
 
     assert captured["url"] == f"{client.base_url}/api/v1/tunnel"
-    assert captured["json"]["http_user"] == "alice"
+    assert captured["json"]["http_user"] == username
     assert "access" not in captured["json"]
     # The password is never client-supplied; only the backend generates it.
     assert "http_password" not in captured["json"]
-    assert tunnel_info.http_user == "alice"
+    assert tunnel_info.http_user == username
     assert tunnel_info.http_password == "s3cret"
 
 
@@ -679,6 +680,16 @@ async def test_invalid_access_does_not_register(monkeypatch, options):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("username", ["", " ", "a b", "a:b", "a\t", "a\n", "é", "x" * 65])
+async def test_invalid_basic_username_does_not_register(username):
+    client = TunnelClient(api_key="test-key")
+    client._request_with_retry = AsyncMock()
+    with pytest.raises(TunnelError, match="http_user"):
+        await client.create_tunnel(local_port=8765, http_user=username)
+    client._request_with_retry.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "registration",
     [
@@ -690,8 +701,30 @@ async def test_invalid_access_does_not_register(monkeypatch, options):
     ],
 )
 async def test_access_rejects_mismatches_before_launch(monkeypatch, registration):
+    await _assert_rejected_before_launch(monkeypatch, registration, team_id="team-1", access="team")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        pytest.param({}, id="public"),
+        {"http_password": "secret"},
+        {"http_user": "bob", "http_password": "secret"},
+        {"http_user": "alice"},
+        {"http_user": "alice", "http_password": ""},
+        {"http_user": "alice", "http_password": " "},
+        {"http_user": "alice", "http_password": "secret", "access": "owner"},
+    ],
+)
+async def test_basic_auth_rejects_mismatches_before_launch(monkeypatch, credentials):
+    registration = _registration_response(None, None) | credentials
+    await _assert_rejected_before_launch(monkeypatch, registration, http_user="alice")
+
+
+async def _assert_rejected_before_launch(monkeypatch, registration, **options):
     monkeypatch.setenv("PRIME_API_KEY", "test-key")
-    tunnel = Tunnel(local_port=8765, team_id="team-1", access="team")
+    tunnel = Tunnel(local_port=8765, **options)
     response = MagicMock(status_code=201)
     response.json.return_value = registration
     tunnel._client._request_with_retry = AsyncMock(return_value=response)

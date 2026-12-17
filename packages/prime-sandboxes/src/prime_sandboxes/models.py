@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -28,6 +29,55 @@ class SandboxStatus(str, Enum):
     ERROR = "ERROR"
     TERMINATED = "TERMINATED"
     TIMEOUT = "TIMEOUT"
+
+
+class SandboxErrorCode(str, Enum):
+    """Canonical VM sandbox error codes carried end-to-end."""
+
+    PLACEMENT_FAILED = "PLACEMENT_FAILED"
+    INVALID_REQUEST = "INVALID_REQUEST"
+    IMAGE_BUILD_FAILED = "IMAGE_BUILD_FAILED"
+    IMAGE_UNBOOTABLE = "IMAGE_UNBOOTABLE"
+    DISK_GROW_FAILED = "DISK_GROW_FAILED"
+    CHECKPOINT_RESTORE_FAILED = "CHECKPOINT_RESTORE_FAILED"
+    GPU_SETUP_FAILED = "GPU_SETUP_FAILED"
+    START_COMMAND_FAILED = "START_COMMAND_FAILED"
+    OOM_KILLED = "OOM_KILLED"
+    GUEST_SHUTDOWN = "GUEST_SHUTDOWN"
+    GUEST_CRASHED = "GUEST_CRASHED"
+    SANDBOX_UNRESPONSIVE = "SANDBOX_UNRESPONSIVE"
+    PLATFORM_FAILURE = "PLATFORM_FAILURE"
+    TIMEOUT = "TIMEOUT"
+    IDLE_TIMEOUT = "IDLE_TIMEOUT"
+    CREATE_FAILED = "CREATE_FAILED"
+    INTERNAL = "INTERNAL"
+    PREEMPTED = "PREEMPTED"
+
+
+class TerminationReason(str, Enum):
+    """Canonical sandbox termination reasons."""
+
+    USER_DELETED = "user_deleted"
+    TIMEOUT = "timeout"
+    IDLE_TIMEOUT = "idle_timeout"
+    START_COMMAND_EXITED = "start_command_exited"
+    SANDBOX_EXITED = "sandbox_exited"
+    PLATFORM_INTERRUPTED = "platform_interrupted"
+    CREATE_FAILED = "create_failed"
+    GANG_ROLLBACK = "gang_rollback"
+    ADMIN = "admin"
+    PLATFORM_CANCELLED = "platform_cancelled"
+
+
+class CheckpointFailureReason(str, Enum):
+    """Canonical checkpoint failure reasons."""
+
+    FREEZE_FAILED = "freeze_failed"
+    UPLOAD_FAILED = "upload_failed"
+    REFUSED = "refused"
+    EXT4_UNSUPPORTED = "ext4_unsupported"
+    TIMEOUT = "timeout"
+    PLATFORM_INTERRUPTED = "platform_interrupted"
 
 
 MAX_EGRESS_POLICY_ENTRIES = 1024
@@ -363,6 +413,16 @@ class EgressPolicyStatus(BaseModel):
     generation: int
     applied_generation: int
     applied: bool
+    error: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "error",
+            "last_error",
+            "lastError",
+            "rejection_reason",
+            "rejectionReason",
+        ),
+    )
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -458,6 +518,9 @@ class SSHSession(BaseModel):
     port: int
     expires_at: datetime
     ttl_seconds: int
+    # The sandbox SSH server's host key (authorized_keys format) to pin. None
+    # for sandboxes that predate reporting it.
+    host_public_key: Optional[str] = None
 
 
 class AdvancedConfigs(BaseModel):
@@ -518,8 +581,8 @@ class Sandbox(BaseModel):
     error_message: Optional[str] = Field(None, alias="errorMessage")
     user_id: Optional[str] = Field(None, alias="userId")
     team_id: Optional[str] = Field(None, alias="teamId")
-    region: Optional[str] = None
     pending_image_build_id: Optional[str] = Field(default=None, alias="pendingImageBuildId")
+    resume_at: Optional[datetime] = Field(default=None, alias="resumeAt")
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -587,6 +650,21 @@ class SandboxCheckpoint(BaseModel):
         return self.stored_bytes + (self.snapshot_bytes or 0)
 
 
+class CheckpointStorage(BaseModel):
+    """Retained (DURABLE) checkpoints a list matches across all pages (the
+    whole account when unfiltered), against the account's storage limit.
+
+    Unfiltered values come from a snapshot refreshed every few minutes, as of
+    computed_at; filtered ones are live (computed_at None). used_bytes and
+    checkpoint_count are None when unavailable: no snapshot yet, a timed-out
+    filtered total, or a server without storage totals."""
+
+    used_bytes: Optional[int] = None
+    checkpoint_count: Optional[int] = None
+    limit_gb: Optional[int] = None
+    computed_at: Optional[datetime] = None
+
+
 class CheckpointLookupError(BaseModel):
     """A missing or inaccessible checkpoint in a batch lookup."""
 
@@ -622,9 +700,13 @@ class SandboxStatusSnapshot(BaseModel):
 
     sandbox_id: str
     status: SandboxStatus
-    error_type: Optional[str] = None
-    error_message: Optional[str] = None
-    pending_image_build_id: Optional[str] = None
+    error_type: Optional[str] = Field(default=None, alias="errorType")
+    error_message: Optional[str] = Field(default=None, alias="errorMessage")
+    exit_code: Optional[int] = Field(default=None, alias="exitCode")
+    termination_reason: Optional[str] = Field(default=None, alias="terminationReason")
+    pending_image_build_id: Optional[str] = Field(default=None, alias="pendingImageBuildId")
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class SandboxStatusLookupError(BaseModel):
@@ -759,17 +841,30 @@ class CreateSandboxRequest(BaseModel):
     disk_size_gb: Optional[float] = None
     gpu_count: int = 0
     gpu_type: Optional[str] = None
+    # Spot GPU capacity at a discounted GPU rate. An on-demand GPU sandbox that
+    # fits nowhere else may preempt it: SIGTERM, a grace period, then TERMINATED
+    # with error_type PREEMPTED. Requires gpu_count > 0. None omits the field.
+    spot: Optional[bool] = None
     network_allowlist: Optional[List[str]] = None
     network_denylist: Optional[List[str]] = None
     # Per-host HTTPS header substitution rules; a rule never grants egress.
     network_rules: Optional[Dict[str, HeaderRule]] = None
     timeout_minutes: int = 60
     idle_timeout_minutes: Optional[int] = None
+    # "always" re-creates the sandbox under the same ID from its newest automatic
+    # checkpoint after preemption, platform failure, guest crash, OOM or an
+    # unresponsive guest, and reruns start_command. Restarts continue until the
+    # sandbox is deleted or reaches timeout_minutes. Requires
+    # checkpoint_interval_minutes. None omits the fields.
+    restart_policy: Optional[Literal["never", "always"]] = None
+    # Minutes between automatic filesystem-only checkpoints (restart_policy="always").
+    checkpoint_interval_minutes: Optional[int] = Field(None, ge=5, le=1440)
+    # Automatic checkpoints to keep, newest first (server default 2).
+    checkpoint_retention: Optional[int] = Field(None, ge=1, le=10)
     environment_vars: Optional[Dict[str, str]] = None
     secrets: Optional[Dict[str, str]] = None
     labels: List[str] = Field(default_factory=list)
     team_id: Optional[str] = None
-    region: Optional[str] = None
     advanced_configs: Optional[AdvancedConfigs] = None
     idempotency_key: Optional[str] = None
     # Client-side only: when set, the sandbox joins this LAN network with these
@@ -800,6 +895,8 @@ class CreateSandboxRequest(BaseModel):
             raise ValueError("gpu_type is required when gpu_count is greater than 0")
         if self.gpu_count == 0 and self.gpu_type is not None:
             raise ValueError("gpu_type requires gpu_count greater than 0")
+        if self.spot and self.gpu_count == 0:
+            raise ValueError("spot requires gpu_count greater than 0")
         return self
 
     @model_validator(mode="after")
@@ -808,6 +905,18 @@ class CreateSandboxRequest(BaseModel):
         self.network_rules = validate_header_rules(self.network_rules)
         if self.lan_tags is not None and self.lan_network_id is None:
             raise ValueError("lan_tags requires lan_network_id")
+        return self
+
+    @model_validator(mode="after")
+    def validate_restart_policy(self) -> "CreateSandboxRequest":
+        if self.restart_policy == "always":
+            if self.checkpoint_interval_minutes is None:
+                raise ValueError("restart_policy='always' requires checkpoint_interval_minutes")
+        elif self.checkpoint_interval_minutes is not None or self.checkpoint_retention is not None:
+            raise ValueError(
+                "checkpoint_interval_minutes and checkpoint_retention "
+                "require restart_policy='always'"
+            )
         return self
 
     @model_validator(mode="after")
@@ -830,6 +939,9 @@ class CommandResponse(BaseModel):
     stdout: str
     stderr: str
     exit_code: int
+    kill_cause: Optional[str] = None
+    status: Optional[str] = None
+    output_truncated: bool = False
 
 
 class FileUploadResponse(BaseModel):
@@ -856,6 +968,45 @@ class SandboxLogsResponse(BaseModel):
     """Sandbox logs response model"""
 
     logs: str
+
+
+class GPUAvailability(BaseModel):
+    """Whether a sandbox asking for that many GPUs of ``gpu_type`` could be
+    placed now, from GET /sandbox/gpu-availability. A snapshot, not a reservation."""
+
+    gpu_type: str
+    available: bool
+    sxm: bool = False  # NVSwitch node: a sandbox takes 1 GPU or the whole node
+
+
+class SandboxEvent(BaseModel):
+    """One lifecycle event from GET /sandbox/{id}/events."""
+
+    timestamp: Optional[datetime] = None
+    event_type: str = Field(..., alias="eventType")
+    error_type: Optional[str] = Field(default=None, alias="errorType")
+    error_message: Optional[str] = Field(default=None, alias="errorMessage")
+    termination_reason: Optional[str] = Field(default=None, alias="terminationReason")
+    exit_code: Optional[int] = Field(default=None, alias="exitCode")
+    details: Optional[Dict[str, Any]] = None
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class SandboxErrorContext(BaseModel):
+    """Structured response from GET /sandbox/{id}/error-context."""
+
+    status: Optional[str] = None
+    error_type: Optional[str] = Field(default=None, alias="errorType")
+    error_message: Optional[str] = Field(default=None, alias="errorMessage")
+    exit_code: Optional[int] = Field(default=None, alias="exitCode")
+    termination_reason: Optional[str] = Field(default=None, alias="terminationReason")
+    fault: Optional[str] = None
+    retryable: Optional[bool] = None
+    # Ingress sends an object (or, from older servers, a string).
+    last_operation_error: Optional[Any] = Field(default=None, alias="lastOperationError")
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class BulkDeleteSandboxRequest(BaseModel):

@@ -11,7 +11,7 @@ authors = [
 ]
 dependencies = [
     "httpx>=0.25.0",
-    "orjson>=3.11.6",
+    "msgspec>=0.19.0",
     "pydantic>=2.0.0",
 ]
 keywords = ["traces", "observability", "evals", "rollouts"]
@@ -41,7 +41,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.version]

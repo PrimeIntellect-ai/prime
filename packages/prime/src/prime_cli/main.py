@@ -5,9 +5,7 @@ import typer
 
 from . import __version__
 from .commands.auth import app as auth_app
-from .commands.availability import app as availability_app
 from .commands.config import app as config_app
-from .commands.disks import app as disks_app
 from .commands.env import app as env_app
 from .commands.evals import app as evals_app
 from .commands.factory import app as factory_app
@@ -19,6 +17,7 @@ from .commands.inference import app as inference_app
 from .commands.lab import app as lab_app
 from .commands.login import app as login_app
 from .commands.logout import app as logout_app
+from .commands.pipelines import app as pipelines_app
 from .commands.pods import app as pods_app
 from .commands.rl import app as train_app
 from .commands.sandbox import app as sandbox_app
@@ -47,6 +46,8 @@ app.add_typer(inference_app, name="inference", rich_help_panel="Inference")
 
 # Data Factory commands
 app.add_typer(traces_app, name="traces", rich_help_panel="Data Factory")
+# Hidden while pipelines are behind their flag on the platform.
+app.add_typer(pipelines_app, name="pipelines", rich_help_panel="Data Factory", hidden=True)
 app.add_typer(env_app, name="env", rich_help_panel="Data Factory")
 app.command(
     "fork",
@@ -73,8 +74,6 @@ app.add_typer(
 app.add_typer(sandbox_app, name="sandbox", rich_help_panel="Compute")
 app.add_typer(images_app, name="images", rich_help_panel="Compute")
 app.add_typer(pods_app, name="pods", rich_help_panel="Compute")
-app.add_typer(availability_app, name="availability", rich_help_panel="Compute")
-app.add_typer(disks_app, name="disks", rich_help_panel="Compute")
 app.add_typer(tunnel_app, name="tunnel", rich_help_panel="Compute")
 
 # Account commands

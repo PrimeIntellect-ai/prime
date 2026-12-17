@@ -52,6 +52,7 @@ def test_environment_package_download_url_falls_back_to_package_url_when_untrack
 def test_pull_prefers_tracked_url_and_follows_redirects(tmp_path, monkeypatch):
     class FakeAPIClient:
         api_key = "test-token"
+        base_url = "https://api.primeintellect.ai"
 
         def __init__(self, require_auth: bool = False) -> None:
             assert require_auth is False
@@ -105,14 +106,30 @@ def test_pull_prefers_tracked_url_and_follows_redirects(tmp_path, monkeypatch):
     ) -> FakeStream:
         assert method == "GET"
         assert url == "https://example.test/tracked"
-        assert headers == {"Authorization": "Bearer test-token"}
+        # example.test is a foreign origin: the API key must not be attached.
+        assert headers == {}
         assert timeout == 60.0
         assert follow_redirects is True
         return FakeStream()
 
+    class FakeDLClient:
+        def __init__(self, follow_redirects: bool = False, event_hooks: dict | None = None) -> None:
+            assert follow_redirects is True
+
+        def __enter__(self) -> "FakeDLClient":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def stream(
+            self, method: str, url: str, headers: dict[str, str], timeout: float
+        ) -> FakeStream:
+            return fake_stream(method, url, headers, timeout, follow_redirects=True)
+
     target = tmp_path / "demo"
     monkeypatch.setattr(env_commands, "APIClient", FakeAPIClient)
-    monkeypatch.setattr(env_commands.httpx, "stream", fake_stream)
+    monkeypatch.setattr(env_commands.httpx, "Client", FakeDLClient)
     monkeypatch.setattr(env_commands.tarfile, "open", lambda *_args, **_kwargs: FakeTar())
 
     env_commands.pull("alice/demo", target=str(target), version="latest")
@@ -149,6 +166,7 @@ def _stub_pull_download(
 
     class FakeAPIClient:
         api_key = "test-token"
+        base_url = "https://api.primeintellect.ai"
 
         def __init__(self, require_auth: bool = False) -> None:
             assert require_auth is False
@@ -172,8 +190,21 @@ def _stub_pull_download(
     def fake_stream(*_args: Any, **_kwargs: Any) -> FakeStream:
         return FakeStream()
 
+    class FakeDLClient:
+        def __init__(self, follow_redirects: bool = False, event_hooks: dict | None = None) -> None:
+            return None
+
+        def __enter__(self) -> "FakeDLClient":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def stream(self, *_args: Any, **_kwargs: Any) -> FakeStream:
+            return fake_stream()
+
     monkeypatch.setattr(env_commands, "APIClient", FakeAPIClient)
-    monkeypatch.setattr(env_commands.httpx, "stream", fake_stream)
+    monkeypatch.setattr(env_commands.httpx, "Client", FakeDLClient)
 
 
 def test_pull_rejects_path_traversal_archive(

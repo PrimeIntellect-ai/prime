@@ -45,7 +45,9 @@ FACTORY_STATUS_JSON_HELP = json_output_help(
     ". = {schema_version, as_of, clusters[]}",
     ".clusters[] = {display_name, gpu_type, total_gpus, status,",
     "                 unassigned_gpus, unknown_gpus, allocations[], sources[]}",
-    ".allocations[] = {type, reserved_gpus, in_use_gpus, idle_inside_gpus, unknown_gpus}",
+    ".allocations[] = {type, reserved_gpus, in_use_gpus, idle_inside_gpus, unknown_gpus,",
+    "                  no_partition_gpus — slurm only: GPUs on nodes in no",
+    "                  Slurm partition, never counted in idle_inside_gpus}",
     ".sources[] = {kind, status, observed_at}",
     "(legacy servers emit .clusters[].pools[] with the same fields)",
     "--team: use a different team than the selected account context",
@@ -54,7 +56,12 @@ FACTORY_STATUS_JSON_HELP = json_output_help(
 FACTORY_NODES_JSON_HELP = json_output_help(
     ". = {schema_version, as_of, clusters[], sources[]}",
     ".clusters[] = {display_name, status, nodes[]}",
-    ".nodes[] = {name, state, gpu_type, gpus_total, gpus_used, assigned_to}",
+    ".nodes[] = {name, state, gpu_type, gpus_total, gpus_used, assigned_to,",
+    "            slurm_bucket, partitions, taint_reason, power_cycle_requested_at}",
+    ".partitions = [<name>] — [] means in no partition (state no_partition)",
+    ".taint_reason = {taints, validation, validation_failure, validation_failure_at}",
+    ".power_cycle_requested_at = when a reboot was requested (ISO 8601 UTC), or",
+    "                            'pending'; null when no reboot is pending",
     ".sources[] = {kind, status, observed_at} — one capacity entry per cluster,",
     "                                     in the same order as clusters[]",
     "--team: use a different team than the selected account context",
@@ -145,6 +152,7 @@ class _Usage(NamedTuple):
     - slurm_allocated: estimated allocated nodes within Slurm (from running jobs)
     - slurm_idle: ready spare nodes within Slurm (NOT counted in free)
     - slurm_draining: approximated from non-ready Slurm nodes (cordoned/offline)
+    - slurm_no_partition: Slurm nodes in no partition (unschedulable, never idle)
     These do NOT participate in the four-bucket sum (they're subdivisions of `slurm`).
     """
 
@@ -156,6 +164,7 @@ class _Usage(NamedTuple):
     slurm_allocated: int = 0
     slurm_idle: int = 0
     slurm_draining: int = 0
+    slurm_no_partition: int = 0
 
 
 def _gpus_per_node(nodes: List[FactoryNode]) -> int:
@@ -197,6 +206,7 @@ def _pool_usage(
         slurm_allocated = sum(1 for n in slurm if n.state == "ready" and (n.gpus_used or 0) > 0)
         slurm_idle = sum(1 for n in slurm if n.state == "ready" and (n.gpus_used or 0) == 0)
         slurm_draining = sum(1 for n in slurm if n.state == "draining")
+    slurm_no_partition = sum(1 for n in slurm if n.state == "no_partition")
 
     names = sorted({job.scheduler_display_name for job in slurm_jobs if job.scheduler_display_name})
     slurm_label = f"slurm ({', '.join(names)})" if names else "slurm"
@@ -205,7 +215,17 @@ def _pool_usage(
     pools = [
         (
             slurm_label,
-            _Usage(len(slurm), 0, len(slurm), 0, 0, slurm_allocated, slurm_idle, slurm_draining),
+            _Usage(
+                len(slurm),
+                0,
+                len(slurm),
+                0,
+                0,
+                slurm_allocated,
+                slurm_idle,
+                slurm_draining,
+                slurm_no_partition,
+            ),
         )
     ]
 
@@ -316,6 +336,27 @@ def _cluster_warning(
     return " · ".join(problems) if problems else None
 
 
+def _no_partition_note(cluster: FactoryCluster, pools: List[Tuple[str, _Usage]]) -> Optional[str]:
+    """`2 Slurm nodes (16 GPUs) in no partition — not schedulable`, or None.
+
+    Nodes come from the node inventory, GPUs from the slurm allocation's
+    ``no_partition_gpus``; older servers send neither.
+    """
+    nodes = sum(usage.slurm_no_partition for _, usage in pools)
+    gpus = next(
+        (a.no_partition_gpus for a in cluster.pools if a.type == "slurm" and a.no_partition_gpus),
+        0,
+    )
+    if not nodes and not gpus:
+        return None
+    parts = []
+    if nodes:
+        parts.append(f"{nodes} Slurm node{'s' if nodes != 1 else ''}")
+    if gpus:
+        parts.append(f"({gpus} GPUs)" if nodes else f"{gpus} Slurm GPUs")
+    return f"{' '.join(parts)} in no partition — not schedulable"
+
+
 def _duplicated_names(names: List[str]) -> set:
     counts: Dict[str, int] = {}
     for name in names:
@@ -374,10 +415,13 @@ def _render_status_table(
         warning = _cluster_warning(cluster, paired, slurm_jobs)
         if warning:
             warnings.append(f"{name_cell}: {warning}")
+        pools = _cluster_pools(cluster, paired[0], slurm_jobs) if paired is not None else []
+        no_partition = _no_partition_note(cluster, pools)
+        if no_partition:
+            warnings.append(f"{name_cell}: {no_partition}")
         if paired is None:
             table.add_row(name_cell, gpu_cell, *["—"] * 5)
             continue
-        pools = _cluster_pools(cluster, paired[0], slurm_jobs)
         table.add_row(name_cell, gpu_cell, *map(_count_cell, _bucket_counts(_usage_total(pools))))
         if verbose:
             for label, usage in pools:
@@ -903,6 +947,9 @@ def _slurm_usage_text(usage: _Usage) -> Text:
     if usage.slurm_draining > 0:
         text.append(" · ", style="dim")
         text.append(f"{usage.slurm_draining} draining", style="red")
+    if usage.slurm_no_partition > 0:
+        text.append(" · ", style="dim")
+        text.append(f"{usage.slurm_no_partition} no partition", style="yellow")
 
     return text
 
@@ -1405,8 +1452,11 @@ def _print_empty_workloads_result(
 # (takes no new work; GPU counts still show what is ON it).
 # `tainted` = the node carries a blocking taint (e.g. pending hardware
 # validation) and is not schedulable.
-NODE_STATES = ("ready", "cordoned", "tainted", "draining", "offline", "unknown")
+# `no_partition` = an otherwise ready Slurm node listed in no partition, so
+# no job can be scheduled on it.
+NODE_STATES = ("ready", "cordoned", "tainted", "draining", "no_partition", "offline", "unknown")
 UNDER_INSPECTION_LEGEND = "under inspection = pulled from scheduling by Prime"
+NO_PARTITION_LEGEND = "no partition = in Slurm but in no partition, so no job can run on it"
 # The backend only ever populates slurm claims in v1.5; per-node
 # training/inference placement is NOT observed and must not be filterable
 # until it exists.
@@ -1441,6 +1491,7 @@ def _node_state_cell(node: FactoryNode) -> str:
         # new work but still holds its GPUs/jobs — a caution note, not
         # the red of a dead node.
         "draining": "dim",
+        "no_partition": "yellow",
         "offline": "red",
         "unknown": "dim",
     }
@@ -1448,11 +1499,60 @@ def _node_state_cell(node: FactoryNode) -> str:
     # Customer-facing display: "cordoned" is infra-speak — the public phrase
     # is "under inspection", as in the web app. The contract enum value
     # never renders.
-    display = "under inspection" if state == "cordoned" else state
+    display = "under inspection" if state == "cordoned" else state.replace("_", " ")
     if state in state_styles:
         style = state_styles[state]
-        return f"[{style}]{rich_escape(display)}[/{style}]"
-    return rich_escape(display)
+        cell = f"[{style}]{rich_escape(display)}[/{style}]"
+    else:
+        cell = rich_escape(display)
+    notes = [_taint_reason_label(node)] if state == "tainted" else []
+    # A pending reboot is not a state: the node keeps taking work until the
+    # drain starts, so it rides along with whatever state it is in.
+    if node.power_cycle_requested_at:
+        notes.append("reboot pending")
+    notes = [note for note in notes if note]
+    if notes:
+        cell += f" [dim]({rich_escape(', '.join(notes))})[/dim]"
+    return cell
+
+
+def _taint_reason_label(node: FactoryNode) -> Optional[str]:
+    """`validation=pending`, else the blocking taints themselves."""
+    reason = node.taint_reason
+    if reason is None:
+        return None
+    if reason.validation:
+        return f"validation={reason.validation}"
+    if not reason.taints:
+        return None
+    label = ", ".join(reason.taints[:2])
+    if len(reason.taints) > 2:
+        label += f", +{len(reason.taints) - 2} more"
+    return label
+
+
+def _partitions_cell(node: FactoryNode) -> str:
+    if node.partitions is None:
+        return "[dim]-[/dim]"
+    if not node.partitions:
+        return "[yellow]none[/yellow]"
+    return rich_escape(", ".join(node.partitions))
+
+
+def _validation_failure_lines(nodes: List[FactoryNode]) -> List[str]:
+    """One line per node whose hardware validation failed, with the recorded failure."""
+    lines = []
+    for node in nodes:
+        reason = node.taint_reason
+        if reason is None or not (reason.validation_failure or reason.validation == "failed"):
+            continue
+        line = f"{rich_escape(node.name)}: validation failed"
+        if reason.validation_failure:
+            line += f" — {rich_escape(reason.validation_failure)}"
+        if reason.validation_failure_at:
+            line += f" [dim]({rich_escape(reason.validation_failure_at)})[/dim]"
+        lines.append(line)
+    return lines
 
 
 def _node_gpu_cell(node: FactoryNode) -> str:
@@ -1480,6 +1580,10 @@ def _render_nodes_table(nodes: List[FactoryNode]) -> Table:
     table.add_column("STATE", style="white")
     table.add_column("HELD", justify="right")
     table.add_column("ASSIGNED TO")
+    # Older servers never send partitions; the column appears once one does.
+    show_partitions = any(n.partitions is not None for n in nodes)
+    if show_partitions:
+        table.add_column("PARTITIONS")
 
     for node in nodes:
         if node.assigned_to:
@@ -1488,12 +1592,15 @@ def _render_nodes_table(nodes: List[FactoryNode]) -> Table:
             # Null means placement is NOT observed in v1.5 — the node is
             # not proven unassigned, so never label it that way.
             assigned = "[dim]unknown[/dim]"
-        table.add_row(
+        row = [
             rich_escape(node.name),
             _node_state_cell(node),
             _node_gpu_cell(node),
             assigned,
-        )
+        ]
+        if show_partitions:
+            row.append(_partitions_cell(node))
+        table.add_row(*row)
     return table
 
 
@@ -1538,7 +1645,10 @@ def factory_nodes(
     state: Optional[str] = typer.Option(
         None,
         "--state",
-        help="Filter nodes by state: ready, cordoned, tainted, draining, offline, or unknown",
+        help=(
+            "Filter nodes by state: ready, cordoned, tainted, draining, no_partition, "
+            "offline, or unknown"
+        ),
     ),
     assigned_to: Optional[str] = typer.Option(
         None,
@@ -1668,9 +1778,13 @@ def factory_nodes(
         rows = _filter_nodes(c.nodes, state, assigned_to)
         if rows:
             console.print(_render_nodes_table(rows))
+            for line in _validation_failure_lines(rows):
+                console.print(f"[yellow]{line}[/yellow]")
             if any(n.state == "cordoned" for n in rows):
                 # Footnotes only under a table, and only when the term shows.
                 console.print(f"[dim]{UNDER_INSPECTION_LEGEND}[/dim]")
+            if any(n.state == "no_partition" for n in rows):
+                console.print(f"[dim]{NO_PARTITION_LEGEND}[/dim]")
         elif state is not None or assigned_to is not None:
             # Distinguish an honestly node-less cluster from filters that
             # matched nothing.
@@ -1688,6 +1802,10 @@ app.add_typer(slurm_app, name="slurm", rich_help_panel="Model Factory")
 from .factory_clusters import METRICS_JSON_HELP, cluster_metrics  # noqa: E402
 
 app.command(name="metrics", no_args_is_help=True, epilog=METRICS_JSON_HELP)(cluster_metrics)
+
+from .factory_node_reboot import REBOOT_JSON_HELP, node_reboot  # noqa: E402
+
+app.command(name="reboot", no_args_is_help=True, epilog=REBOOT_JSON_HELP)(node_reboot)
 
 # Researcher kubeconfig setup for the team's Kubernetes reservations.
 from .factory_k8s import app as k8s_app  # noqa: E402

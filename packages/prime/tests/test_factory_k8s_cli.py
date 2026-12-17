@@ -530,7 +530,7 @@ class TestFactoryK8sLogin:
     def test_platform_refusal_is_reported(self, login, tmp_path):
         from prime_cli.core.client import NotFoundError
 
-        _FakeAPIClient.error = NotFoundError("HTTP 404: No active grant for 'c1'")
+        _FakeAPIClient.error = NotFoundError("No active grant for 'c1'", status_code=404)
 
         result = login("c1")
 
@@ -541,7 +541,7 @@ class TestFactoryK8sLogin:
     def test_no_grant_shows_the_platform_message_and_points_at_list(self, login, tmp_path):
         from prime_cli.core.client import APIError
 
-        _FakeAPIClient.error = APIError(f"HTTP 403: {NO_GRANT_DETAIL}")
+        _FakeAPIClient.error = APIError(f"{NO_GRANT_DETAIL}", status_code=403)
 
         result = login("c1")
 
@@ -562,7 +562,7 @@ class TestFactoryK8sLogin:
         other.write_text("untouched")
         assert path.exists()
 
-        _FakeAPIClient.error = APIError(f"HTTP 403: {NO_GRANT_DETAIL}")
+        _FakeAPIClient.error = APIError(f"{NO_GRANT_DETAIL}", status_code=403)
         result = login("c1")
 
         assert result.exit_code == 1
@@ -578,7 +578,7 @@ class TestFactoryK8sLogin:
         path = tmp_path / "kube" / "c1.yaml"
         before = path.read_text()
 
-        _FakeAPIClient.error = ServerError("HTTP 503: try later")
+        _FakeAPIClient.error = ServerError("try later", status_code=503)
         result = login("c1")
 
         assert result.exit_code == 1
@@ -1453,7 +1453,7 @@ class TestFactoryK8sLoginClearsCachedTokens:
     def test_a_failed_login_still_clears_them(self, seeded):
         from prime_cli.core.client import NotFoundError
 
-        _FakeAPIClient.error = NotFoundError("HTTP 404: No active grant for 'c1'")
+        _FakeAPIClient.error = NotFoundError("No active grant for 'c1'", status_code=404)
 
         assert self._login("c1").exit_code == 1
         assert not any(path.exists() for key, path in seeded.items() if key[0] == "c1")

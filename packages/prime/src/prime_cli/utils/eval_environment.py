@@ -199,10 +199,7 @@ def _fetch_remote_env_details(
         if isinstance(details, dict):
             return details
         return {}
-    except APIError as exc:
-        message = str(exc).lower()
-        if "404" in message or "not found" in message:
-            return None
+    except APIError:
         return None
 
 

@@ -1265,3 +1265,43 @@ def test_factory_nodes_state_filter_accepts_draining() -> None:
     from prime_cli.commands.factory import NODE_STATES
 
     assert "draining" in NODE_STATES
+
+
+def test_factory_status_counts_no_partition_separately_from_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from prime_cli.api.factory import FactoryNode
+    from prime_cli.commands.factory import _pool_usage, _slurm_usage_text
+
+    nodes = [
+        _node("slurm-1", assigned_to="slurm", gpus_used=0),
+        _node("slurm-2", state="no_partition", assigned_to="slurm", gpus_used=0),
+        _node("slurm-3", state="no_partition", assigned_to="slurm", gpus_used=0),
+    ]
+    slurm = _pool_usage([FactoryNode(**n) for n in nodes], [], [])[0][1]
+    assert (slurm.slurm, slurm.slurm_idle, slurm.slurm_no_partition) == (3, 1, 2)
+    assert "1 idle" in _slurm_usage_text(slurm).plain
+    assert "2 no partition" in _slurm_usage_text(slurm).plain
+
+    pools = [_pool("slurm", 24, 0, 8, 0) | {"no_partition_gpus": 16}]
+    _install(
+        monkeypatch,
+        _status_payload(pools=pools),
+        nodes_payload=_nodes_payload(("cluster-a", nodes)),
+    )
+    result = runner.invoke(app, ["factory", "status"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert "cluster-a: 2 Slurm nodes (16 GPUs) in no partition — not schedulable" in output
+
+
+def test_factory_status_old_server_without_no_partition_shows_no_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, _status_payload())
+
+    result = runner.invoke(app, ["factory", "status"], env=TEST_ENV)
+
+    assert result.exit_code == 0, result.output
+    assert "no partition" not in strip_ansi(result.output)

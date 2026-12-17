@@ -38,8 +38,7 @@ from typing import (
 )
 from urllib.parse import quote
 
-import orjson
-
+from ._json import encode_line
 from .batching import (
     DEFAULT_TARGET_BATCH_BYTES,
     Batch,
@@ -86,8 +85,6 @@ TraceRecord = Union[Mapping[str, Any], SupportsToRecord, bytes]
 """A JSON mapping, an object that produces one, or a record its producer already
 encoded as one JSON line."""
 
-RECORD_OPTIONS = orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_NON_STR_KEYS | orjson.OPT_APPEND_NEWLINE
-
 
 def _encode_record(record: TraceRecord, record_number: int) -> bytes:
     """Serialize one in-memory record as a compact UTF-8 JSONL line.
@@ -110,9 +107,9 @@ def _encode_record(record: TraceRecord, record_number: int) -> bytes:
         if not isinstance(value, Mapping):
             raise TypeError(f"Record {record_number} to_record() must return a mapping")
 
-    # orjson writes compact UTF-8 and encodes NaN/Infinity as null, which
+    # The encoder writes compact UTF-8 and encodes NaN/Infinity as null, which
     # strict JSON parsers accept. Numpy arrays let callers skip a list copy.
-    return orjson.dumps(dict(value), option=RECORD_OPTIONS)
+    return encode_line(dict(value))
 
 
 def _record_lines(records: Iterable[TraceRecord]) -> Iterator[bytes]:
@@ -301,6 +298,15 @@ class TracesClient:
             compress=compress,
             max_attempts=max_attempts,
         )
+        if max_in_flight == 1:
+            results: List[UploadReceipt] = []
+            for batch in iter_batches(lines, target_bytes=target_batch_bytes):
+                receipt = UploadReceipt.model_validate(send(batch))
+                results.append(receipt)
+                if on_batch is not None:
+                    on_batch(batch, receipt)
+            return results
+
         receipts: Dict[int, UploadReceipt] = {}
         in_flight: Dict["Future[dict]", Batch] = {}
         errors: List[BaseException] = []

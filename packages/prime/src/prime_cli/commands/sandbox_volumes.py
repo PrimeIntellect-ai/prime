@@ -27,6 +27,7 @@ from prime_sandboxes import (
 )
 from rich.markup import escape
 
+from ..core import is_http_status
 from ..utils import (
     PlainTyper,
     build_table,
@@ -185,13 +186,8 @@ def _rsync_command(transport: SandboxSshTransport, path: Path) -> List[str]:
             *transport.identity_args(),
             "-o",
             f"ProxyCommand={transport.proxy_command}",
-            # The sandbox API returns no host key to pin for a session, and the
-            # ProxyCommand reaches the gateway over TLS, which authorizes this
-            # session's key. LogLevel hides the "Permanently added" notice.
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
+            *transport.host_key_args(),
+            # Hides the "Permanently added" notice when no host key is pinned.
             "-o",
             "LogLevel=ERROR",
         ]
@@ -275,9 +271,7 @@ def _import_volume(
     try:
         sandbox_client.volumes.create(name, team_id=team_id, size_gb=size_gb)
     except APIError as error:
-        # Prefix match on the SDK's exact format ("HTTP <status>: <body>"):
-        # a detail string that merely mentions "HTTP 409" is not a conflict.
-        if not str(error).startswith("HTTP 409:"):
+        if not is_http_status(error, 409):
             raise
         # 409 from create is C3's name-taken: the volume already exists in
         # this scope. The importer attaches at the volume's current durable

@@ -38,6 +38,8 @@ class FactoryPool(BaseModel):
     in_use_gpus: Optional[int] = None
     idle_inside_gpus: Optional[int] = None
     unknown_gpus: Optional[int] = None
+    # Slurm only: reserved GPUs on nodes Slurm lists in no partition (never idle_inside).
+    no_partition_gpus: Optional[int] = None
 
 
 class FactorySource(BaseModel):
@@ -66,6 +68,9 @@ class FactoryCluster(BaseModel):
     status: Optional[str] = None
     unassigned_gpus: Optional[int] = None
     unknown_gpus: Optional[int] = None
+    # Whether `prime factory reboot` is available on this cluster. Older
+    # servers omit it: None is unknown, not unsupported.
+    reboot_supported: Optional[bool] = None
     # Both contract fields are required: a 200 response without them is a
     # malformed payload, not an empty allocation summary. The backend renamed
     # the envelope key from `pools` to `allocations` (user vocabulary); accept
@@ -158,16 +163,34 @@ class FactoryWorkloads(BaseModel):
         return self._raw_response
 
 
+class FactoryTaintReason(BaseModel):
+    """Why a node carries a blocking taint.
+
+    ``taints`` lists each blocking taint as ``key=value`` (or ``key``);
+    ``validation`` is the hardware-validation taint's value (pending/failed).
+    """
+
+    taints: List[str] = []
+    validation: Optional[str] = None
+    validation_failure: Optional[str] = None
+    validation_failure_at: Optional[str] = None
+
+
 class FactoryNode(BaseModel):
     """One node in a dedicated factory cluster.
 
     ``state`` is the coarse public state
-    (ready/cordoned/tainted/draining/offline/unknown);
+    (ready/cordoned/tainted/draining/no_partition/offline/unknown);
     ``assigned_to`` is the workload group the node is claimed by
     (training/inference/slurm) or ``None`` when unassigned. ``None`` GPU
     counts mean unobserved, never zero. ``slurm_bucket`` is the Slurm-specific
     capacity bucket (allocated/idle/draining) when assigned_to == "slurm" and
-    Slurm states are readable; ``None`` for non-Slurm nodes or when missing.
+    Slurm states are readable; ``None`` for non-Slurm nodes, no-partition
+    nodes, or when missing. ``partitions`` is ``[]`` for a Slurm node in no
+    partition and ``None`` when not Slurm-claimed or not read.
+    ``power_cycle_requested_at`` is the pending reboot request's ISO-8601
+    timestamp, ``"pending"`` when the request carries no usable time, and
+    ``None`` when no reboot is pending or the server does not report one.
     """
 
     name: str
@@ -177,6 +200,9 @@ class FactoryNode(BaseModel):
     gpus_used: Optional[int] = None
     assigned_to: Optional[str] = None
     slurm_bucket: Optional[str] = None
+    partitions: Optional[List[str]] = None
+    taint_reason: Optional[FactoryTaintReason] = None
+    power_cycle_requested_at: Optional[str] = None
 
 
 class FactoryNodesCluster(BaseModel):

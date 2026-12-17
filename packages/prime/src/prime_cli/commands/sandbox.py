@@ -15,6 +15,7 @@ from prime_sandboxes import (
     APIClient,
     APIError,
     BulkDeleteSandboxResponse,
+    CheckpointStorage,
     CommandTimeoutError,
     Config,
     CreateSandboxRequest,
@@ -28,6 +29,7 @@ from prime_sandboxes import (
     Sandbox,
     SandboxCheckpoint,
     SandboxClient,
+    SandboxError,
     SandboxNotRunningError,
     StartCommand,
     UnauthorizedError,
@@ -64,6 +66,73 @@ from .sandbox_volumes import parse_volume_mount_specs
 
 app = PlainTyper(help="Manage sandboxes", no_args_is_help=True)
 console = get_console()
+err_console = get_console(stderr=True)
+
+
+def _error_console(output: str = "table"):
+    """Route error output to stderr in JSON mode so stdout remains valid JSON."""
+    return err_console if output == "json" else console
+
+
+_TERMINATION_REASON_LABELS: Dict[str, str] = {
+    "user_deleted": "User deleted",
+    "timeout": "Timeout",
+    "idle_timeout": "Idle timeout",
+    "start_command_exited": "Start command exited",
+    "sandbox_exited": "Sandbox exited",
+    "platform_interrupted": "Platform interrupted",
+    "create_failed": "Create failed",
+    "gang_rollback": "Gang rollback",
+    "admin": "Admin",
+    "platform_cancelled": "Platform cancelled",
+    # Legacy reasons still stored on older sandboxes
+    "vm_died": "Sandbox exited",
+    "node_lost": "Platform interrupted",
+    "node_drained": "Platform interrupted",
+}
+
+
+def _format_termination_reason(reason: Optional[str]) -> Optional[str]:
+    """Format snake_case termination reasons cleanly for human display."""
+    if not reason:
+        return None
+    if reason in _TERMINATION_REASON_LABELS:
+        return _TERMINATION_REASON_LABELS[reason]
+    return reason.replace("_", " ").capitalize()
+
+
+# Legacy error types still stored on older sandboxes, shown as their current names.
+_LEGACY_ERROR_TYPES: Dict[str, str] = {
+    "NODE_FAILURE": "PLATFORM_FAILURE",
+    "PLACEMENT_UNSATISFIABLE": "PLACEMENT_FAILED",
+    "PLACEMENT_NO_CAPACITY": "PLACEMENT_FAILED",
+    "PLACEMENT_TIMEOUT": "PLACEMENT_FAILED",
+}
+
+
+def _format_error_type(error_type: object) -> str:
+    """Display an error type, renaming legacy codes to their current names."""
+    return _LEGACY_ERROR_TYPES.get(str(error_type), str(error_type))
+
+
+def _format_sandbox_reason(sandbox: Sandbox) -> str:
+    """Concise failure or termination reason for the sandbox list table."""
+    error_type = getattr(sandbox, "error_type", None)
+    if error_type:
+        return _format_error_type(error_type)
+    term_reason = _format_termination_reason(getattr(sandbox, "termination_reason", None))
+    if term_reason:
+        return term_reason
+    return "-"
+
+
+def _format_api_error_detail(exc: Exception) -> str:
+    """Format an error cleanly with request_id when available."""
+    text = str(exc)
+    request_id = getattr(exc, "request_id", None)
+    if request_id and f"request_id: {request_id}" not in text:
+        return f"{text} (request_id: {request_id})"
+    return text
 
 
 LIST_SANDBOXES_JSON_HELP = json_output_help(
@@ -161,8 +230,12 @@ def _format_sandbox_for_list(sandbox: Sandbox) -> Dict[str, Any]:
         "name": sandbox.name,
         "image": sandbox.docker_image,
         "status": sandbox.status,
+        "reason": _format_sandbox_reason(sandbox),
+        "error_type": getattr(sandbox, "error_type", None),
+        "error_message": getattr(sandbox, "error_message", None),
+        "termination_reason": getattr(sandbox, "termination_reason", None),
+        "exit_code": getattr(sandbox, "exit_code", None),
         "resources": format_resources(sandbox.cpu_cores, sandbox.memory_gb, sandbox.gpu_count),
-        "region": getattr(sandbox, "region", None),
         "labels": ", ".join(sandbox.labels) if sandbox.labels else "-",  # For table output
         "labels_list": sandbox.labels,  # For JSON output
         "created_at": iso_timestamp(sandbox.created_at),  # For JSON output
@@ -170,6 +243,7 @@ def _format_sandbox_for_list(sandbox: Sandbox) -> Dict[str, Any]:
         "expires": _format_sandbox_expiry(sandbox),  # For table output
         "timeout_minutes": sandbox.timeout_minutes,  # For JSON output
         "expires_at": iso_timestamp(deadline) if deadline else None,  # For JSON output
+        "resume_at": iso_timestamp(sandbox.resume_at) if sandbox.resume_at else None,
     }
 
 
@@ -218,18 +292,21 @@ def _format_sandbox_for_details(sandbox: Sandbox) -> Dict[str, Any]:
         # release PR.
         "idle_timeout_minutes": getattr(sandbox, "idle_timeout_minutes", None),
         "termination_reason": getattr(sandbox, "termination_reason", None),
+        "error_type": getattr(sandbox, "error_type", None),
+        "error_message": getattr(sandbox, "error_message", None),
         "labels": sandbox.labels,
         "created_at": iso_timestamp(sandbox.created_at),
         "user_id": sandbox.user_id,
         "team_id": sandbox.team_id,
-        "region": getattr(sandbox, "region", None),
     }
 
+    if sandbox.resume_at:
+        data["resume_at"] = iso_timestamp(sandbox.resume_at)
     if sandbox.started_at:
         data["started_at"] = iso_timestamp(sandbox.started_at)
     if sandbox.terminated_at:
         data["terminated_at"] = iso_timestamp(sandbox.terminated_at)
-    if sandbox.exit_code is not None:
+    if getattr(sandbox, "exit_code", None) is not None:
         data["exit_code"] = sandbox.exit_code
     if sandbox.environment_vars:
         data["environment_vars"] = obfuscate_env_vars(sandbox.environment_vars)
@@ -238,6 +315,7 @@ def _format_sandbox_for_details(sandbox: Sandbox) -> Dict[str, Any]:
     if sandbox.advanced_configs:
         advanced_configs = sandbox.advanced_configs.model_dump()
         advanced_configs.pop("vmEgressPolicy", None)
+        advanced_configs.pop("pauseResumeAt", None)
         if advanced_configs:
             data["advanced_configs"] = advanced_configs
 
@@ -266,10 +344,11 @@ def list_sandboxes_cmd(
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
     """List your sandboxes (shortcut: ls)"""
-    validate_output_format(output, console)
+    out_err = _error_console(output)
+    validate_output_format(output, out_err)
 
     if num < 1:
-        console.print("[red]Error:[/red] --num must be at least 1")
+        out_err.print("[red]Error:[/red] --num must be at least 1")
         raise typer.Exit(1)
 
     try:
@@ -296,6 +375,7 @@ def list_sandboxes_cmd(
                 ("Name", "blue"),
                 ("Image", "green"),
                 ("Status", "yellow"),
+                ("Reason", "red"),
                 ("Resources", "magenta"),
                 ("Labels", "white"),
                 ("Age", "blue"),
@@ -317,12 +397,16 @@ def list_sandboxes_cmd(
                     "name": sandbox_data["name"],
                     "image": sandbox_data["image"],
                     "status": sandbox_data["status"],
+                    "error_type": sandbox_data["error_type"],
+                    "error_message": sandbox_data["error_message"],
+                    "termination_reason": sandbox_data["termination_reason"],
+                    "exit_code": sandbox_data["exit_code"],
                     "resources": sandbox_data["resources"],
-                    "region": sandbox_data["region"],
                     "labels": sandbox_data["labels_list"],
                     "created_at": sandbox_data["created_at"],
                     "timeout_minutes": sandbox_data["timeout_minutes"],
                     "expires_at": sandbox_data["expires_at"],
+                    "resume_at": sandbox_data["resume_at"],
                 }
                 sandboxes_data.append(json_sandbox)
 
@@ -346,6 +430,7 @@ def list_sandboxes_cmd(
                     sandbox_data["name"],
                     sandbox_data["image"],
                     Text(sandbox_data["status"], style=color),
+                    sandbox_data["reason"],
                     sandbox_data["resources"],
                     sandbox_data["labels"],
                     sandbox_data["age"],
@@ -362,17 +447,17 @@ def list_sandboxes_cmd(
     except typer.Exit:
         raise
     except UnauthorizedError as e:
-        console.print(f"[red]Unauthorized:[/red] {str(e)}")
+        out_err.print(f"[red]Unauthorized:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except PaymentRequiredError as e:
-        console.print(f"[red]Payment Required:[/red] {str(e)}")
+        out_err.print(f"[red]Payment Required:[/red] {escape(str(e))}")
         raise typer.Exit(1)
-    except APIError as e:
-        console.print(f"[red]Error:[/red] {str(e)}")
+    except (SandboxError, APIError) as e:
+        out_err.print(f"[red]Error:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except Exception as e:
-        console.print(f"[red]Unexpected error:[/red] {escape(str(e))}")
-        console.print_exception(show_locals=False)
+        out_err.print(f"[red]Unexpected error:[/red] {escape(str(e))}")
+        out_err.print_exception(show_locals=False)
         raise typer.Exit(1)
 
 
@@ -382,7 +467,8 @@ def get(
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
     """Get detailed information about a specific sandbox"""
-    validate_output_format(output, console)
+    out_err = _error_console(output)
+    validate_output_format(output, out_err)
 
     try:
         base_client = APIClient()
@@ -427,8 +513,22 @@ def get(
             table.add_row("Timeout (minutes)", str(sandbox_data["timeout_minutes"]))
             if sandbox_data.get("idle_timeout_minutes") is not None:
                 table.add_row("Idle Timeout (minutes)", str(sandbox_data["idle_timeout_minutes"]))
+            if sandbox_data.get("resume_at"):
+                table.add_row("Resume At", sandbox_data["resume_at"])
+            if sandbox_data.get("error_type"):
+                table.add_row(
+                    "Error Type", Text(_format_error_type(sandbox_data["error_type"]), style="red")
+                )
+            if sandbox_data.get("error_message"):
+                table.add_row(
+                    "Error Message", Text(str(sandbox_data["error_message"]), style="red")
+                )
             if sandbox_data.get("termination_reason"):
-                table.add_row("Termination Reason", sandbox_data["termination_reason"])
+                formatted_reason = _format_termination_reason(sandbox_data["termination_reason"])
+                table.add_row(
+                    "Termination Reason",
+                    formatted_reason or str(sandbox_data["termination_reason"]),
+                )
 
             # Show labels
             labels_display = ", ".join(sandbox_data["labels"]) if sandbox_data["labels"] else "None"
@@ -444,8 +544,6 @@ def get(
 
             table.add_row("User ID", sandbox_data["user_id"] or "N/A")
             table.add_row("Team ID", sandbox_data["team_id"] or "Personal")
-            if sandbox_data.get("region"):
-                table.add_row("Region", sandbox_data["region"])
 
             if "environment_vars" in sandbox_data:
                 env_vars = json.dumps(sandbox_data["environment_vars"], indent=2)
@@ -464,17 +562,17 @@ def get(
     except typer.Exit:
         raise
     except UnauthorizedError as e:
-        console.print(f"[red]Unauthorized:[/red] {str(e)}")
+        out_err.print(f"[red]Unauthorized:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except PaymentRequiredError as e:
-        console.print(f"[red]Payment Required:[/red] {str(e)}")
+        out_err.print(f"[red]Payment Required:[/red] {escape(str(e))}")
         raise typer.Exit(1)
-    except APIError as e:
-        console.print(f"[red]Error:[/red] {str(e)}")
+    except (SandboxError, APIError) as e:
+        out_err.print(f"[red]Error:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except Exception as e:
-        console.print(f"[red]Unexpected error:[/red] {escape(str(e))}")
-        console.print_exception(show_locals=False)
+        out_err.print(f"[red]Unexpected error:[/red] {escape(str(e))}")
+        out_err.print_exception(show_locals=False)
         raise typer.Exit(1)
 
 
@@ -540,8 +638,8 @@ def _print_lan_network(network: LanNetwork, output: str) -> None:
     console.print(table)
 
 
-def _lan_error(exc: Exception) -> None:
-    console.print(f"[red]Error:[/red] {escape(str(exc))}")
+def _lan_error(exc: Exception, output: str = "table") -> None:
+    _error_console(output).print(f"[red]Error:[/red] {escape(str(exc))}")
     raise typer.Exit(1) from exc
 
 
@@ -567,7 +665,7 @@ def lan_create(
         network = SandboxClient(APIClient()).create_lan_network(name, team_id, rules=rules)
         _print_lan_network(network, output)
     except (ValueError, APIError) as exc:
-        _lan_error(exc)
+        _lan_error(exc, output)
 
 
 @network_app.command("list")
@@ -580,7 +678,7 @@ def lan_list(
     try:
         networks = SandboxClient(APIClient()).list_lan_networks(team_id)
     except APIError as exc:
-        _lan_error(exc)
+        _lan_error(exc, output)
     if output == "json":
         output_data_as_json(
             {"networks": [n.model_dump(mode="json", by_alias=True) for n in networks]}, console
@@ -612,7 +710,7 @@ def lan_get(
     try:
         _print_lan_network(SandboxClient(APIClient()).get_lan_network(network_id), output)
     except APIError as exc:
-        _lan_error(exc)
+        _lan_error(exc, output)
 
 
 @network_app.command("delete", no_args_is_help=True)
@@ -677,7 +775,7 @@ def lan_rules(
         rules = [_parse_lan_rule(r) for r in rule]
         _print_lan_network(SandboxClient(APIClient()).set_lan_rules(network_id, rules), output)
     except (ValueError, APIError) as exc:
-        _lan_error(exc)
+        _lan_error(exc, output)
 
 
 def _print_lan_network_checkpoint(checkpoint: LanNetworkCheckpoint, output: str) -> None:
@@ -715,7 +813,7 @@ def lan_pause(
     try:
         checkpoint = SandboxClient(APIClient()).pause_lan_network(network_id)
     except APIError as exc:
-        _lan_error(exc)
+        _lan_error(exc, output)
     _print_lan_network_checkpoint(checkpoint, output)
 
 
@@ -731,7 +829,7 @@ def lan_resume(
     try:
         resumed = SandboxClient(APIClient()).resume_lan_network(network_id, network_checkpoint_id)
     except APIError as exc:
-        _lan_error(exc)
+        _lan_error(exc, output)
     if output == "json":
         output_data_as_json(resumed.model_dump(mode="json"), console)
         return
@@ -758,7 +856,7 @@ def lan_checkpoints(
             return
         checkpoints = client.list_lan_network_checkpoints(network_id)
     except APIError as exc:
-        _lan_error(exc)
+        _lan_error(exc, output)
     if output == "json":
         output_data_as_json(
             {"checkpoints": [c.model_dump(mode="json") for c in checkpoints]}, console
@@ -826,7 +924,7 @@ def localhost_forwards(
             current = client.get_localhost_forwards(sandbox_id)
         _print_localhost_forwards(current, output)
     except (ValueError, APIError) as exc:
-        _lan_error(exc)
+        _lan_error(exc, output)
 
 
 checkpoint_app = PlainTyper(help="Manage filesystem checkpoints", no_args_is_help=True)
@@ -879,6 +977,25 @@ def _parse_duration(value: str) -> int:
     return int(number) * (unit or 1)
 
 
+def _parse_iso_datetime(value: str) -> datetime:
+    """Parse a timezone-aware ISO-8601 timestamp (e.g. 2026-12-10T15:00:00Z)."""
+    raw = value.strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise typer.BadParameter(
+            f"invalid timestamp {value!r}; use an ISO-8601 timestamp with timezone, "
+            "e.g. 2026-12-10T15:00:00Z"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise typer.BadParameter(
+            f"timestamp {value!r} must include a timezone offset (e.g. 'Z' or '+00:00')"
+        )
+    return parsed.astimezone(timezone.utc)
+
+
 @checkpoint_app.command("create")
 def checkpoint_create(
     sandbox_id: str,
@@ -888,13 +1005,14 @@ def checkpoint_create(
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
     """Request a filesystem checkpoint of a running sandbox."""
-    validate_output_format(output, console)
+    out_err = _error_console(output)
+    validate_output_format(output, out_err)
     ttl_seconds = _parse_duration(ttl) if ttl else None
     try:
         result = SandboxClient(APIClient()).checkpoint(sandbox_id, ttl_seconds=ttl_seconds)
         _print_checkpoint(result, output)
-    except APIError as exc:
-        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+    except (SandboxError, APIError) as exc:
+        out_err.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
 
 
@@ -940,15 +1058,33 @@ def checkpoint_list(
         raise typer.Exit(1)
     client = SandboxClient(APIClient())
     truncated = False
+    storage: Optional[CheckpointStorage] = None
+    states = [s.upper() for s in state] if state else None
+    team = team_id or client.client.config.team_id
+    created_before = _older_than(older_than)
+    # Storage totals count only retained (DURABLE) checkpoints, so skip them for
+    # a single checkpoint or a state filter that excludes DURABLE.
+    if checkpoint_id is None and (not states or "DURABLE" in states):
+        try:
+            storage = client.get_checkpoint_storage(
+                team_id=team,
+                sandbox_id=sandbox_id,
+                states=states,
+                created_before=created_before,
+                user_id=user_id,
+                labels=label,
+            )
+        except APIError:
+            storage = None  # the totals are a convenience; never fail the listing
     try:
         if sandbox_id and not filtered:
             results = client.list_checkpoints(sandbox_id, checkpoint_id)
         else:
             results = client.list_all_checkpoints(
-                team_id=team_id or client.client.config.team_id,
+                team_id=team,
                 sandbox_id=sandbox_id,
-                states=[s.upper() for s in state] if state else None,
-                created_before=_older_than(older_than),
+                states=states,
+                created_before=created_before,
                 user_id=user_id,
                 labels=label,
                 # One extra tells whether more exist past the limit.
@@ -960,8 +1096,13 @@ def checkpoint_list(
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     if output == "json":
-        output_data_as_json({"checkpoints": [c.model_dump(mode="json") for c in results]}, console)
+        data: dict = {"checkpoints": [c.model_dump(mode="json") for c in results]}
+        if storage is not None:
+            data["storage"] = storage.model_dump(mode="json")
+        output_data_as_json(data, console)
         return
+    if storage is not None:
+        _print_checkpoint_storage(storage, matched=filtered or bool(sandbox_id))
     if not results:
         console.print("No checkpoints found.")
         return
@@ -1010,6 +1151,25 @@ def checkpoint_list(
         )
 
 
+def _print_checkpoint_storage(storage: CheckpointStorage, matched: bool) -> None:
+    """Retained checkpoints the listing matches across all pages, and the limit."""
+    if storage.used_bytes is None:
+        return
+    line = f"{'Matched' if matched else 'Checkpoint storage'}: "
+    line += f"{_gib(storage.used_bytes)} used"
+    if storage.checkpoint_count is not None:
+        line += f" by {storage.checkpoint_count:,} retained checkpoints"
+    if storage.limit_gb is not None:
+        line += f" (account limit {storage.limit_gb} GiB)"
+    if storage.computed_at is not None:
+        line += f", as of {human_age(storage.computed_at)} ago"
+    console.print(line)
+
+
+def _gib(size_bytes: int) -> str:
+    return f"{size_bytes / 1024**3:.1f} GiB" if size_bytes >= 1024**3 else _mib(size_bytes)
+
+
 def _mib(size_bytes: Optional[int]) -> str:
     return f"{size_bytes / 1024**2:.1f} MiB" if size_bytes is not None else "-"
 
@@ -1026,11 +1186,12 @@ def checkpoint_get(
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
     """Show one checkpoint's state by ID, rootfs or volume."""
-    validate_output_format(output, console)
+    out_err = _error_console(output)
+    validate_output_format(output, out_err)
     try:
         checkpoint = SandboxClient(APIClient()).get_checkpoint(checkpoint_id)
-    except APIError as exc:
-        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+    except (SandboxError, APIError) as exc:
+        out_err.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     if output == "json":
         output_data_as_json(checkpoint.model_dump(mode="json"), console)
@@ -1331,12 +1492,11 @@ def fork(
                         f"Fork of {sandbox_id} was not ready within {wait_timeout:g}s"
                     ) from exc
                 except RuntimeError as exc:
-                    raise RuntimeError(f"Fork of {sandbox_id} failed") from exc
+                    raise RuntimeError(f"Fork of {sandbox_id} failed: {exc}") from exc
             request = CreateSandboxRequest(
                 name=sandbox_name,
                 checkpoint_id=checkpoint.id,
                 team_id=source.team_id,
-                region=source.region,
                 cpu_cores=cpu_cores if cpu_cores is not None else source.cpu_cores,
                 memory_gb=memory_gb if memory_gb is not None else source.memory_gb,
                 gpu_count=source.gpu_count,
@@ -1372,9 +1532,10 @@ def snapshot(
     resumes; on a platform without direct snapshots the source is paused and
     resumed instead. The returned checkpoint restores with
     'prime sandbox checkpoint restore <id> --memory'."""
-    validate_output_format(output, console)
-    client = SandboxClient(APIClient())
+    out_err = _error_console(output)
+    validate_output_format(output, out_err)
     try:
+        client = SandboxClient(APIClient())
         if output == "json":
             checkpoint = client.snapshot(sandbox_id, timeout_seconds=wait_timeout)
         else:
@@ -1382,8 +1543,48 @@ def snapshot(
                 checkpoint = client.snapshot(sandbox_id, timeout_seconds=wait_timeout)
         _print_checkpoint(checkpoint, output, memory_snapshot=True)
     except (APIError, ValueError, RuntimeError, TimeoutError) as exc:
-        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        out_err.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
+
+
+@app.command("gpu-availability")
+def gpu_availability(
+    gpu_type: Optional[str] = typer.Option(
+        None, "--gpu-type", help="GPU type to check (default: every type sandboxes offer)"
+    ),
+    gpu_count: int = typer.Option(1, "--gpu-count", help="GPUs one sandbox would ask for"),
+    spot: bool = typer.Option(False, "--spot", help="Check for a spot sandbox"),
+    team_id: Optional[str] = typer.Option(
+        None, help="Team ID (uses config team_id if not specified)"
+    ),
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Show whether a GPU sandbox could be placed right now, per GPU type.
+
+    A snapshot, not a reservation: a create may still wait for capacity or fail."""
+    out_err = _error_console(output)
+    validate_output_format(output, out_err)
+    try:
+        gpus = SandboxClient(APIClient()).get_gpu_availability(
+            gpu_type=gpu_type, gpu_count=gpu_count, team_id=team_id, spot=spot
+        )
+    except (SandboxError, APIError) as exc:
+        out_err.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
+    if output == "json":
+        output_data_as_json({"gpus": [g.model_dump(mode="json") for g in gpus]}, console)
+        return
+    table = Table(title=f"GPU availability ({gpu_count} GPU{'s' if gpu_count != 1 else ''})")
+    table.add_column("GPU Type", style="cyan")
+    table.add_column("Available")
+    table.add_column("SXM")
+    for g in gpus:
+        table.add_row(
+            escape(g.gpu_type),
+            "[green]yes[/green]" if g.available else "[red]no[/red]",
+            "yes" if g.sxm else "no",
+        )
+    console.print(table)
 
 
 @app.command(cls=_SandboxCreateCommand)
@@ -1417,6 +1618,14 @@ def create(
         None,
         "--gpu-type",
         help="GPU type/model (e.g. RTX_PRO_6000, H200_141GB). Required when --gpu-count > 0",
+    ),
+    spot: bool = typer.Option(
+        False,
+        "--spot",
+        help=(
+            "Run as spot GPU capacity at a discounted GPU rate. An on-demand GPU sandbox "
+            "may preempt it (SIGTERM, grace period, then PREEMPTED). Requires --gpu-count > 0"
+        ),
     ),
     # Hidden for compatibility: VM is the only runtime. The SDK's create()
     # always sends vm=true on the wire.
@@ -1470,13 +1679,28 @@ def create(
             "/read-file operation is active for this many minutes. Disabled by default."
         ),
     ),
+    restart_policy: Optional[str] = typer.Option(
+        None,
+        "--restart-policy",
+        help=(
+            "'always' re-creates the sandbox under the same ID from its newest "
+            "automatic checkpoint after preemption, platform failure, guest crash, "
+            "OOM or an unresponsive guest, and reruns the start command. "
+            "Requires --checkpoint-interval-minutes."
+        ),
+    ),
+    checkpoint_interval_minutes: Optional[int] = typer.Option(
+        None,
+        "--checkpoint-interval-minutes",
+        help="Minutes between automatic filesystem checkpoints (5-1440).",
+    ),
+    checkpoint_retention: Optional[int] = typer.Option(
+        None,
+        "--checkpoint-retention",
+        help="Automatic checkpoints to keep, newest first (1-10, default 2).",
+    ),
     team_id: Optional[str] = typer.Option(
         None, help="Team ID (uses config team_id if not specified)"
-    ),
-    region: Optional[str] = typer.Option(
-        None,
-        "--region",
-        help="Sandbox cluster region (for example: us, eu-west). Uses backend default if omitted.",
     ),
     env: Optional[List[str]] = typer.Option(
         None,
@@ -1511,12 +1735,12 @@ def create(
             "and 8 GPUs."
         ),
     ),
-    gang_wait: bool = typer.Option(
-        True,
+    gang_wait: Optional[bool] = typer.Option(
+        None,
         "--wait/--no-wait",
         help=(
-            "With --gang, wait until every sandbox runs. If any fails or the wait "
-            "times out, delete the whole gang, including sandboxes already running."
+            "Wait until the sandbox is running (or with --gang, until every sandbox runs; "
+            "defaults to --wait for --gang and --no-wait for single sandboxes)."
         ),
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
@@ -1574,6 +1798,10 @@ def create(
             )
             raise typer.Exit(1)
 
+        if spot and gpu_count == 0:
+            console.print("[red]--spot requires --gpu-count > 0.[/red]")
+            raise typer.Exit(1)
+
         if idle_timeout_minutes is not None:
             if idle_timeout_minutes < 1:
                 console.print("[red]--idle-timeout-minutes must be at least 1.[/red]")
@@ -1607,6 +1835,13 @@ def create(
         # via Pydantic's extra="ignore" default, hiding the misconfiguration
         # from the user. SDK version floor is bumped in a follow-up release PR.
         request_kwargs: Dict[str, Any] = {}
+        if spot:
+            if "spot" not in CreateSandboxRequest.model_fields:
+                console.print(
+                    "[red]Error:[/red] installed prime-sandboxes SDK does not support --spot."
+                )
+                raise typer.Exit(1)
+            request_kwargs["spot"] = True
         if idle_timeout_minutes is not None:
             if "idle_timeout_minutes" in CreateSandboxRequest.model_fields:
                 request_kwargs["idle_timeout_minutes"] = idle_timeout_minutes
@@ -1615,6 +1850,20 @@ def create(
                     "[yellow]Warning:[/yellow] installed prime-sandboxes SDK "
                     "does not support --idle-timeout-minutes; ignoring."
                 )
+        restart_kwargs = {
+            "restart_policy": restart_policy,
+            "checkpoint_interval_minutes": checkpoint_interval_minutes,
+            "checkpoint_retention": checkpoint_retention,
+        }
+        restart_kwargs = {k: v for k, v in restart_kwargs.items() if v is not None}
+        if restart_kwargs:
+            if "restart_policy" not in CreateSandboxRequest.model_fields:
+                console.print(
+                    "[red]Error:[/red] installed prime-sandboxes SDK does not support "
+                    "--restart-policy."
+                )
+                raise typer.Exit(1)
+            request_kwargs.update(restart_kwargs)
 
         # Reject conflicting flags locally before any API request.
         if network_allow is not None and network_deny is not None:
@@ -1664,7 +1913,6 @@ def create(
             secrets=secrets_vars if secrets_vars else None,
             labels=labels if labels else [],
             team_id=team_id,
-            region=region,
             volumes=volume_mounts if volume_mounts else None,
             **request_kwargs,
         )
@@ -1679,7 +1927,7 @@ def create(
         runtime_label = "VM (default)" if runtime_defaulted else "VM"
         console.print(f"Runtime: {runtime_label}")
         if gpu_count > 0:
-            console.print(f"GPUs: {gpu_type} x{gpu_count}")
+            console.print(f"GPUs: {gpu_type} x{gpu_count}{' (spot)' if spot else ''}")
         if network_allow is not None:
             console.print(
                 f"Egress Allowlist: {', '.join(network_allow) if network_allow else '(deny all)'}"
@@ -1699,11 +1947,15 @@ def create(
         # accepted it; otherwise we'd display a value the backend never sees.
         if idle_timeout_minutes is not None and "idle_timeout_minutes" in request_kwargs:
             console.print(f"Idle Timeout: {idle_timeout_minutes} minutes")
+        if restart_policy:
+            console.print(
+                f"Restart Policy: {restart_policy} "
+                f"(checkpoint every {checkpoint_interval_minutes} min)"
+            )
         # SandboxClient.create auto-populates the request's team from
         # config (env > file) when the flag is absent; mirror it here.
         resolved_team_id = team_id or base_client.config.team_id
         console.print(f"Team: {resolved_team_id or 'Personal'}")
-        console.print(f"Region: {region or 'Backend default'}")
         if volume_mounts:
             mounts_summary = ", ".join(
                 f"{m.name}:{m.mount_path}" + (" (ro)" if m.read_only else "") for m in volume_mounts
@@ -1729,15 +1981,16 @@ def create(
             console.print(f"\n[green]Created {len(sandboxes)} sandboxes:[/green]")
             for created in sandboxes:
                 console.print(f"  {created.id}  {created.name}")
-            if not gang_wait:
+            should_wait_gang = True if gang_wait is None else gang_wait
+            if not should_wait_gang:
                 return
             ids = [created.id for created in sandboxes]
             try:
                 waiting = "[bold blue]Waiting for the gang to start..."
                 with console.status(waiting, spinner="dots"):
                     sandbox_client.wait_for_gang(ids)
-            except RuntimeError as e:
-                console.print(f"[red]Gang failed:[/red] {escape(str(e))}")
+            except (SandboxError, APIError, RuntimeError) as e:
+                console.print(f"[red]Gang failed:[/red] {escape(_format_api_error_detail(e))}")
                 raise typer.Exit(1)
             console.print("[green]Every sandbox in the gang is running.[/green]")
             return
@@ -1754,9 +2007,38 @@ def create(
                     "on its own once the build completes (this can take "
                     "several minutes).[/yellow]"
                 )
-            console.print(
-                f"[blue]Use 'prime sandbox get {sandbox.id}' to check the sandbox status[/blue]"
-            )
+            if gang_wait is True:
+                try:
+                    with console.status(
+                        "[bold blue]Waiting for sandbox to be ready...", spinner="dots"
+                    ):
+                        sandbox_client.wait_for_creation(sandbox.id)
+                except (SandboxError, APIError) as e:
+                    console.print(
+                        f"[red]Sandbox {escape(sandbox.id)} failed to start:[/red] "
+                        f"{escape(_format_api_error_detail(e))}"
+                    )
+                    err_type = getattr(e, "error_type", None)
+                    if err_type:
+                        console.print(
+                            f"[red]Error Type:[/red] {escape(_format_error_type(err_type))}"
+                        )
+                    err_message = getattr(e, "error_message", None)
+                    if err_message:
+                        console.print(f"[red]Error Message:[/red] {escape(str(err_message))}")
+                    term_reason = getattr(e, "termination_reason", None)
+                    if term_reason:
+                        reason_label = _format_termination_reason(str(term_reason))
+                        console.print(f"[red]Termination Reason:[/red] {escape(str(reason_label))}")
+                    exit_code = getattr(e, "exit_code", None)
+                    if exit_code is not None:
+                        console.print(f"[red]Exit Code:[/red] {exit_code}")
+                    raise typer.Exit(1)
+                console.print(f"[green]Sandbox {escape(sandbox.id)} is running.[/green]")
+            else:
+                console.print(
+                    f"[blue]Use 'prime sandbox get {sandbox.id}' to check the sandbox status[/blue]"
+                )
         else:
             console.print("\nSandbox creation cancelled")
             return
@@ -1764,13 +2046,13 @@ def create(
     except typer.Exit:
         raise
     except UnauthorizedError as e:
-        console.print(f"[red]Unauthorized:[/red] {str(e)}")
+        console.print(f"[red]Unauthorized:[/red] {escape(_format_api_error_detail(e))}")
         raise typer.Exit(1)
     except PaymentRequiredError as e:
-        console.print(f"[red]Payment Required:[/red] {str(e)}")
+        console.print(f"[red]Payment Required:[/red] {escape(_format_api_error_detail(e))}")
         raise typer.Exit(1)
-    except APIError as e:
-        console.print(f"[red]Error:[/red] {str(e)}")
+    except (SandboxError, APIError) as e:
+        console.print(f"[red]Error:[/red] {escape(_format_api_error_detail(e))}")
         raise typer.Exit(1)
     except ValidationError as e:
         console.print(f"[red]Error:[/red] {escape(_validation_error_message(e))}")
@@ -1827,14 +2109,14 @@ def _display_bulk_delete_result(result: BulkDeleteSandboxResponse) -> None:
             f"\n[bold green]Successfully deleted {len(result.succeeded)} sandbox(es):[/bold green]"
         )
         for sid in result.succeeded:
-            console.print(f"  ✓ {sid}")
+            console.print(f"  ✓ {escape(str(sid))}")
 
     if result.failed:
         console.print(f"\n[bold red]Failed to delete {len(result.failed)} sandbox(es):[/bold red]")
         for failure in result.failed:
             sid = failure.get("sandbox_id", "unknown")
             error = failure.get("error", "unknown error")
-            console.print(f"  ✗ {sid}: {error}")
+            console.print(f"  ✗ {escape(str(sid))}: {escape(str(error))}")
 
 
 def _bulk_delete_and_display(
@@ -1846,25 +2128,37 @@ def _bulk_delete_and_display(
     all_succeeded: List[str] = []
     all_failed: List[Dict[str, Any]] = []
 
-    with console.status("[bold blue]Deleting sandboxes...", spinner="dots"):
-        for i in range(0, len(sandbox_ids), batch_size):
-            batch = sandbox_ids[i : i + batch_size]
-            batch_num = (i // batch_size) + 1
-            total_batches = (len(sandbox_ids) + batch_size - 1) // batch_size
+    try:
+        with console.status("[bold blue]Deleting sandboxes...", spinner="dots"):
+            for i in range(0, len(sandbox_ids), batch_size):
+                batch = sandbox_ids[i : i + batch_size]
+                batch_num = (i // batch_size) + 1
+                total_batches = (len(sandbox_ids) + batch_size - 1) // batch_size
 
-            if total_batches > 1:
-                console.print(
-                    f"[dim]Processing batch {batch_num}/"
-                    f"{total_batches} "
-                    f"({len(batch)} sandboxes)...[/dim]"
+                if total_batches > 1:
+                    console.print(
+                        f"[dim]Processing batch {batch_num}/"
+                        f"{total_batches} "
+                        f"({len(batch)} sandboxes)...[/dim]"
+                    )
+
+                result: BulkDeleteSandboxResponse = sandbox_client.bulk_delete(sandbox_ids=batch)
+
+                if result.succeeded:
+                    all_succeeded.extend(result.succeeded)
+                if result.failed:
+                    all_failed.extend(result.failed)
+    except Exception:
+        if all_succeeded or all_failed:
+            console.print("[yellow]Bulk delete interrupted after partial progress:[/yellow]")
+            _display_bulk_delete_result(
+                BulkDeleteSandboxResponse(
+                    succeeded=all_succeeded,
+                    failed=all_failed,
+                    message="",
                 )
-
-            result: BulkDeleteSandboxResponse = sandbox_client.bulk_delete(sandbox_ids=batch)
-
-            if result.succeeded:
-                all_succeeded.extend(result.succeeded)
-            if result.failed:
-                all_failed.extend(result.failed)
+            )
+        raise
 
     _display_bulk_delete_result(
         BulkDeleteSandboxResponse(
@@ -1873,6 +2167,8 @@ def _bulk_delete_and_display(
             message="",
         )
     )
+    if all_failed:
+        raise typer.Exit(1)
 
 
 @app.command(no_args_is_help=True)
@@ -2038,6 +2334,8 @@ def delete(
                 )
 
             _display_bulk_delete_result(result)
+            if result.failed:
+                raise typer.Exit(1)
             return
 
         parsed_ids = []
@@ -2077,13 +2375,13 @@ def delete(
     except typer.Exit:
         raise
     except UnauthorizedError as e:
-        console.print(f"[red]Unauthorized:[/red] {str(e)}")
+        console.print(f"[red]Unauthorized:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except PaymentRequiredError as e:
-        console.print(f"[red]Payment Required:[/red] {str(e)}")
+        console.print(f"[red]Payment Required:[/red] {escape(str(e))}")
         raise typer.Exit(1)
-    except APIError as e:
-        console.print(f"[red]Error:[/red] {str(e)}")
+    except (SandboxError, APIError) as e:
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except Exception as e:
         console.print(f"[red]Unexpected error:[/red] {escape(str(e))}")
@@ -2161,10 +2459,17 @@ def network(
             sandbox_id, status, updated=allow_entries is not None or deny_entries is not None
         )
         if not status.applied:
-            console.print(
-                "[yellow]⚠ Network rules were saved but are not active yet. "
-                "Retrying automatically.[/yellow]"
-            )
+            rejection_reason = getattr(status, "error", None)
+            if rejection_reason:
+                console.print(
+                    "[red]⚠ Network rules could not be applied:[/red] "
+                    f"{escape(str(rejection_reason))}"
+                )
+            else:
+                console.print(
+                    "[yellow]⚠ Network rules were saved but are not active yet. "
+                    "Retrying automatically.[/yellow]"
+                )
 
     except typer.Exit:
         raise
@@ -2328,12 +2633,29 @@ def _print_network_status(
         console.print(f"  [cyan]Header rules:[/cyan] {escape(summary)}")
 
 
-def _request_pause_or_resume(sandbox_id: str, resume: bool) -> None:
+def _request_pause_or_resume(
+    sandbox_id: str,
+    resume: bool,
+    *,
+    resume_at: Optional[datetime] = None,
+    resume_after_seconds: Optional[int] = None,
+    wake_on_request: bool = False,
+) -> None:
     """Send a pause or resume request and report the accepted transition."""
     try:
         client = SandboxClient(APIClient())
-        sandbox = client.resume(sandbox_id) if resume else client.pause(sandbox_id)
-    except APIError as exc:
+        if resume:
+            sandbox = client.resume(sandbox_id)
+        elif resume_at is not None or resume_after_seconds is not None or wake_on_request:
+            sandbox = client.pause(
+                sandbox_id,
+                resume_at=resume_at,
+                resume_after_seconds=resume_after_seconds,
+                wake_on_request=wake_on_request,
+            )
+        else:
+            sandbox = client.pause(sandbox_id)
+    except (APIError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     target = "RUNNING" if resume else "PAUSED"
@@ -2342,6 +2664,13 @@ def _request_pause_or_resume(sandbox_id: str, resume: bool) -> None:
         f"(status {escape(sandbox.status)}); it becomes {target} once the node finishes. "
         f"Check with 'prime sandbox get {escape(sandbox_id)}'."
     )
+    scheduled_resume_at = getattr(sandbox, "resume_at", None)
+    if not resume and scheduled_resume_at:
+        console.print(
+            f"Scheduled auto-resume: [cyan]{escape(iso_timestamp(scheduled_resume_at))}[/cyan]."
+        )
+    if not resume and wake_on_request:
+        console.print("Wakes on the next request through the sandbox gateway.")
     checkpoint_id = getattr(sandbox, "checkpoint_id", None)
     if not resume and checkpoint_id:
         console.print(
@@ -2351,9 +2680,42 @@ def _request_pause_or_resume(sandbox_id: str, resume: bool) -> None:
 
 
 @app.command(no_args_is_help=True)
-def pause(sandbox_id: str) -> None:
+def pause(
+    sandbox_id: str,
+    resume_in: Optional[str] = typer.Option(
+        None,
+        "--resume-in",
+        help="Automatically resume after this duration, e.g. 10m, 2h, 90s",
+    ),
+    resume_at: Optional[str] = typer.Option(
+        None,
+        "--resume-at",
+        help=(
+            "Automatically resume at an ISO-8601 timestamp with timezone, e.g. 2026-12-10T15:00:00Z"
+        ),
+    ),
+    wake_on_request: bool = typer.Option(
+        False,
+        "--wake-on-request",
+        help=(
+            "Resume on the next request through the sandbox gateway (sandboxd API or an "
+            "exposed port), holding that request until the sandbox runs again"
+        ),
+    ),
+) -> None:
     """Pause a running VM sandbox, keeping its memory and disk on its node."""
-    _request_pause_or_resume(sandbox_id, resume=False)
+    if resume_in is not None and resume_at is not None:
+        console.print("[red]Error:[/red] Use either --resume-in or --resume-at, not both")
+        raise typer.Exit(1)
+    resume_after_seconds = _parse_duration(resume_in) if resume_in is not None else None
+    parsed_resume_at = _parse_iso_datetime(resume_at) if resume_at is not None else None
+    _request_pause_or_resume(
+        sandbox_id,
+        resume=False,
+        resume_at=parsed_resume_at,
+        resume_after_seconds=resume_after_seconds,
+        wake_on_request=wake_on_request,
+    )
 
 
 @app.command(no_args_is_help=True)
@@ -2381,10 +2743,10 @@ def logs(sandbox_id: str) -> None:
     except typer.Exit:
         raise
     except UnauthorizedError as e:
-        console.print(f"[red]Unauthorized:[/red] {str(e)}")
+        console.print(f"[red]Unauthorized:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except PaymentRequiredError as e:
-        console.print(f"[red]Payment Required:[/red] {str(e)}")
+        console.print(f"[red]Payment Required:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except APIError as e:
         console.print(f"[red]Error:[/red] {escape(str(e))}")
@@ -2496,34 +2858,58 @@ def run(
 
         console.print(f"\n[dim]Execution time: {execution_time_ms:.1f}ms[/dim]")
 
+        kill_cause = getattr(result, "kill_cause", None)
+        end_status = getattr(result, "status", None)
+        if kill_cause:
+            cause_label = {
+                "oom": "OOM (out of memory)",
+                "timeout": "timeout",
+                "signal": "signal",
+            }.get(kill_cause, kill_cause)
+            status_note = f" ({escape(end_status)})" if end_status else ""
+            console.print(f"[bold red]Killed:[/bold red] {escape(cause_label)}{status_note}")
+        elif end_status and result.exit_code != 0:
+            console.print(f"[yellow]Status:[/yellow] {escape(end_status)}")
+
         if result.exit_code != 0:
             console.print(f"\n[bold yellow]Exit code:[/bold yellow] {result.exit_code}")
             raise typer.Exit(result.exit_code)
 
     except typer.Exit:
         raise
-    except SandboxNotRunningError as e:
-        console.print(f"[red]Sandbox Not Running:[/red] {str(e)}")
-        console.print(
-            f"[yellow]Tip:[/yellow] Check sandbox status with: prime sandbox get {sandbox_id}"
-        )
-        raise typer.Exit(1)
     except CommandTimeoutError as e:
-        console.print(f"[red]Command Timeout:[/red] {str(e)}")
-        raise typer.Exit(1)
+        # The user's own partial output, shown like normal output would be.
+        if e.stdout:
+            console.print("\n[bold green]stdout (partial):[/bold green]")
+            console.print(escape(e.stdout))
+        if e.stderr:
+            console.print("\n[bold red]stderr (partial):[/bold red]")
+            console.print(escape(e.stderr))
+        console.print(f"[red]Command Timeout:[/red] {escape(str(e))}")
+        raise typer.Exit(124)
+    except SandboxNotRunningError as e:
+        console.print(f"[red]Sandbox Not Running:[/red] {escape(str(e))}")
+        console.print(
+            "[yellow]Tip:[/yellow] Check sandbox status with: "
+            f"prime sandbox get {escape(sandbox_id)}"
+        )
+        raise typer.Exit(125)
+    except SandboxError as e:
+        console.print(f"[red]Sandbox Error:[/red] {escape(str(e))}")
+        raise typer.Exit(125)
     except UnauthorizedError as e:
-        console.print(f"[red]Unauthorized:[/red] {str(e)}")
-        raise typer.Exit(1)
+        console.print(f"[red]Unauthorized:[/red] {escape(str(e))}")
+        raise typer.Exit(126)
     except PaymentRequiredError as e:
-        console.print(f"[red]Payment Required:[/red] {str(e)}")
-        raise typer.Exit(1)
+        console.print(f"[red]Payment Required:[/red] {escape(str(e))}")
+        raise typer.Exit(126)
     except APIError as e:
-        console.print(f"[red]Error:[/red] {str(e)}")
-        raise typer.Exit(1)
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
+        raise typer.Exit(126)
     except Exception as e:
         console.print(f"[red]Unexpected error:[/red] {escape(str(e))}")
         console.print_exception(show_locals=False)
-        raise typer.Exit(1)
+        raise typer.Exit(126)
 
 
 @app.command("upload", no_args_is_help=True)
@@ -2569,14 +2955,17 @@ def upload_file(
 
     except typer.Exit:
         raise
+    except SandboxError as e:
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
+        raise typer.Exit(1)
     except UnauthorizedError as e:
-        console.print(f"[red]Unauthorized:[/red] {str(e)}")
+        console.print(f"[red]Unauthorized:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except PaymentRequiredError as e:
-        console.print(f"[red]Payment Required:[/red] {str(e)}")
+        console.print(f"[red]Payment Required:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except APIError as e:
-        console.print(f"[red]Error:[/red] {str(e)}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except Exception as e:
         console.print(f"[red]Unexpected error:[/red] {escape(str(e))}")
@@ -2628,16 +3017,19 @@ def download_file(
     except typer.Exit:
         raise
     except FileNotFoundError as e:
-        console.print(f"[red]File not found:[/red] {str(e)}")
+        console.print(f"[red]File not found:[/red] {escape(str(e))}")
+        raise typer.Exit(1)
+    except SandboxError as e:
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except UnauthorizedError as e:
-        console.print(f"[red]Unauthorized:[/red] {str(e)}")
+        console.print(f"[red]Unauthorized:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except PaymentRequiredError as e:
-        console.print(f"[red]Payment Required:[/red] {str(e)}")
+        console.print(f"[red]Payment Required:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except APIError as e:
-        console.print(f"[red]Error:[/red] {str(e)}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         raise typer.Exit(1)
     except Exception as e:
         console.print(f"[red]Unexpected error:[/red] {escape(str(e))}")
@@ -2681,10 +3073,7 @@ def ssh_connect(
                 *transport.identity_args(),
                 "-o",
                 f"ProxyCommand={transport.proxy_command}",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
+                *transport.host_key_args(),
             ]
             if shell:
                 command.append("-t")

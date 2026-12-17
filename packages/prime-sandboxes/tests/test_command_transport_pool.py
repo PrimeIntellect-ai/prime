@@ -54,7 +54,7 @@ def _auth(gateway_url: str):
     ("gateway_url", "pooled"),
     [("https://gateway.example.com", True), ("http://localhost:8080", False)],
 )
-async def test_async_execute_uses_pooled_client_only_for_tls_gateways(
+async def test_async_execute_reuses_one_client_pooled_only_for_tls_gateways(
     monkeypatch, gateway_url, pooled
 ):
     seen: list[Any] = []
@@ -85,7 +85,7 @@ async def test_async_execute_uses_pooled_client_only_for_tls_gateways(
     finally:
         await client.aclose()
 
-    if pooled:
-        assert seen[0] is not None and seen[0] is seen[1]
-    else:
-        assert seen == [None, None]
+    # Plaintext (direct LAN) reuses one client too: conduitd authorizes every new
+    # LAN connection with a gateway round trip.
+    assert seen[0] is not None and seen[0] is seen[1]
+    assert (seen[0] is cast(Any, client)._plaintext_client) is not pooled

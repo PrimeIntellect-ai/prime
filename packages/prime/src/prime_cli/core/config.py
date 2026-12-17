@@ -29,7 +29,6 @@ class ConfigModel(BaseModel):
     traces_url: str | None = None
     ssh_key_path: str = str(Path.home() / ".ssh" / "id_rsa")
     current_environment: str = "production"
-    share_resources_with_team: bool = False
     traces_opt_out: bool = False
 
     model_config = ConfigDict(populate_by_name=True)
@@ -88,7 +87,18 @@ class Config:
     def _load_config(self) -> None:
         """Load configuration from file"""
         if self.config_file.exists():
-            config_data = json.loads(self.config_file.read_text())
+            try:
+                config_data = json.loads(self.config_file.read_text())
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+                raise ValueError(
+                    f"Config file {self.config_file} is invalid or unreadable: {e}. "
+                    "Fix or remove it, or run 'prime login' to recreate it."
+                ) from e
+            if not isinstance(config_data, dict):
+                raise ValueError(
+                    f"Config file {self.config_file} is invalid: expected a JSON object. "
+                    "Fix or remove it, or run 'prime login' to recreate it."
+                )
             self.config = ConfigModel(**config_data).model_dump()
         else:
             self.config = {}
@@ -102,6 +112,15 @@ class Config:
     def api_key(self) -> str:
         """Get API key with precedence: env > file > empty."""
         return os.getenv("PRIME_API_KEY") or self.config.get("api_key", "")
+
+    @property
+    def api_key_source(self) -> str:
+        """Describe where the active API key came from."""
+        if os.getenv("PRIME_API_KEY"):
+            return "PRIME_API_KEY env var"
+        if self.config.get("api_key"):
+            return str(self.config_file)
+        return "none"
 
     def set_api_key(self, value: str) -> None:
         """Set API key in config file"""
@@ -292,19 +311,6 @@ class Config:
         self._save_config(self.config)
 
     @property
-    def share_resources_with_team(self) -> bool:
-        """Get share_resources_with_team setting from config file."""
-        val = self.config.get("share_resources_with_team", False)
-        if isinstance(val, str):
-            return val.lower() == "true"
-        return bool(val)
-
-    def set_share_resources_with_team(self, value: bool) -> None:
-        """Set share_resources_with_team in config file"""
-        self.config["share_resources_with_team"] = value
-        self._save_config(self.config)
-
-    @property
     def traces_opt_out(self) -> bool:
         """Get traces_opt_out setting from config file.
 
@@ -358,7 +364,6 @@ class Config:
             "traces_url": self.traces_url,
             "ssh_key_path": self.ssh_key_path,
             "current_environment": self.current_environment,
-            "share_resources_with_team": self.share_resources_with_team,
             "traces_opt_out": self.traces_opt_out,
         }
 

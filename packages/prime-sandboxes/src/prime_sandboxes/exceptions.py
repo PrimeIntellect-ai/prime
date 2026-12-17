@@ -2,7 +2,13 @@
 
 from typing import Optional
 
-from .core.client import APIError
+from .core.client import APIError, APITimeoutError
+
+
+class SandboxError(RuntimeError):
+    """Common base class for sandbox lifecycle and execution errors."""
+
+    pass
 
 
 class SandboxFileNotFoundError(APIError):
@@ -33,7 +39,7 @@ class BatchStatusUnsupportedError(APIError):
     pass
 
 
-class SandboxNotRunningError(RuntimeError):
+class SandboxNotRunningError(SandboxError):
     """Raised when an operation requires a RUNNING sandbox but it is not running."""
 
     def __init__(
@@ -43,24 +49,57 @@ class SandboxNotRunningError(RuntimeError):
         error_type: str | None = None,
         command: str | None = None,
         message: str | None = None,
+        *,
+        error_message: str | None = None,
+        exit_code: int | None = None,
+        termination_reason: str | None = None,
+        request_id: str | None = None,
     ):
         self.sandbox_id = sandbox_id
         self.status = status
         self.error_type = error_type
+        self.error_message = error_message
+        self.exit_code = exit_code
+        self.termination_reason = termination_reason
+        self.request_id = request_id
         self.command = command
 
         if message:
             msg = message
+        elif error_type and error_message:
+            msg = f"Sandbox {sandbox_id} failed ({error_type}): {error_message}"
         elif error_type:
             msg = f"Sandbox {sandbox_id} failed ({error_type})"
         elif status:
             msg = f"Sandbox {sandbox_id} is not running (status={status})"
         else:
             msg = f"Sandbox {sandbox_id} is not running"
+
+        if request_id and f"request_id: {request_id}" not in msg:
+            msg = f"{msg} (request_id: {request_id})"
+
         super().__init__(msg)
 
 
-class VolumeSyncFailedError(RuntimeError):
+class SandboxGoneAPIError(SandboxNotRunningError, APIError):
+    """SandboxNotRunningError raised where older SDKs raised APIError.
+
+    Transport and file-transfer failures used to surface as APIError; this keeps
+    ``except APIError`` handlers working while carrying the sandbox's error context.
+    """
+
+    status_code: Optional[int] = None
+    code: Optional[str] = None
+    retryable: Optional[bool] = None
+    body: object = None
+    details: Optional[dict] = None
+
+    @property
+    def message(self) -> str:  # type: ignore[override]
+        return str(self)
+
+
+class VolumeSyncFailedError(SandboxError):
     """Raised when a volume sync ends FAILED instead of DONE.
 
     failure is the server's failure code (BUSY, PUBLISH_FAILED, MERGE_FAILED,
@@ -76,7 +115,7 @@ class VolumeSyncFailedError(RuntimeError):
         )
 
 
-class VolumeSyncSupersededError(RuntimeError):
+class VolumeSyncSupersededError(SandboxError):
     """Raised when the polled sync is no longer the one this call started.
 
     Another request began a new sync after this one ended, so this sync's
@@ -96,28 +135,74 @@ class VolumeSyncSupersededError(RuntimeError):
         )
 
 
-class CommandTimeoutError(RuntimeError):
+class CommandTimeoutError(SandboxError):
     """Raised when a command execution times out."""
 
-    def __init__(self, sandbox_id: str, command: str, timeout: int):
-        msg = f"Command '{command}' timed out after {timeout}s in sandbox {sandbox_id}"
+    def __init__(
+        self,
+        sandbox_id: str,
+        command: str,
+        timeout: int,
+        *,
+        stdout: str = "",
+        stderr: str = "",
+    ):
+        self.sandbox_id = sandbox_id
+        self.command = command
+        self.timeout = timeout
+        self.stdout = stdout
+        self.stderr = stderr
+
+        # The command and its output stay on attributes only: messages end up
+        # in logs and error trackers, and either can contain secrets.
+        msg = (
+            f"Command timed out after {timeout}s in sandbox {sandbox_id} "
+            "(process was killed at the deadline)"
+        )
+        if stdout or stderr:
+            msg += "; partial output is available on .stdout/.stderr"
         super().__init__(msg)
 
 
-class UploadTimeoutError(RuntimeError):
+class UploadTimeoutError(SandboxError):
     """Raised when a file upload times out."""
 
     def __init__(self, sandbox_id: str, file_path: str, timeout: int):
+        self.sandbox_id = sandbox_id
+        self.file_path = file_path
+        self.timeout = timeout
         msg = f"Upload to '{file_path}' timed out after {timeout}s in sandbox {sandbox_id}"
         super().__init__(msg)
 
 
-class DownloadTimeoutError(RuntimeError):
+class DownloadTimeoutError(SandboxError):
     """Raised when a file download times out."""
 
     def __init__(self, sandbox_id: str, file_path: str, timeout: int):
+        self.sandbox_id = sandbox_id
+        self.file_path = file_path
+        self.timeout = timeout
         msg = f"Download from '{file_path}' timed out after {timeout}s in sandbox {sandbox_id}"
         super().__init__(msg)
+
+
+class ReadFileTimeoutError(DownloadTimeoutError, APITimeoutError):
+    """Raised when reading a file from a sandbox times out."""
+
+    def __init__(
+        self,
+        sandbox_id: str,
+        file_path: str,
+        timeout: int,
+        *,
+        cause_name: Optional[str] = None,
+    ):
+        self.sandbox_id = sandbox_id
+        self.file_path = file_path
+        self.timeout = timeout
+        suffix = f" ({cause_name})" if cause_name else ""
+        msg = f"Read file timed out after {timeout}s{suffix}: {file_path} (sandbox {sandbox_id})"
+        APITimeoutError.__init__(self, msg, sandbox_id=sandbox_id)
 
 
 class SandboxOOMError(SandboxNotRunningError):

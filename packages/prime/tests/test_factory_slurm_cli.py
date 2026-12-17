@@ -1132,6 +1132,12 @@ def test_slurm_autoscale_team_override_disabled_status_and_unfit_jobs(
     assert "disabled (disabled)" not in output
     assert "2 over max" in output
 
+    paused_payload = _autoscaling_payload(enabled=True, status="paused", events=[])
+    _install(monkeypatch, get_payload=paused_payload)
+    paused = runner.invoke(app, ["factory", "slurm", "autoscale", "job-123"], env=TEST_ENV)
+    assert paused.exit_code == 0, paused.output
+    assert "Autoscaling: enabled (paused)" in strip_ansi(paused.output)
+
 
 def test_slurm_autoscale_plain_mode_and_update_malformed_schema(
     monkeypatch: pytest.MonkeyPatch,

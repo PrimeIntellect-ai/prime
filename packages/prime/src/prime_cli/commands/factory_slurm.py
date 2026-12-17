@@ -652,6 +652,7 @@ AUTOSCALE_WRITE_ERROR_HINTS = {
 AUTOSCALE_STATUS_COLORS = {
     "active": "green",
     "disabled": "dim",
+    "paused": "dim",
     "unavailable": "yellow",
     "error": "red",
     "unsupported": "dim",

@@ -6,6 +6,7 @@ from pathlib import Path
 import httpx
 import keyring
 import keyring.backend
+import keyring.backends.fail
 import keyring.errors
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
@@ -223,6 +224,8 @@ class _MemoryKeyring(keyring.backend.KeyringBackend):
         return self.passwords.get((service, username))
 
     def set_password(self, service, username, password):
+        if self.locked:
+            raise keyring.errors.KeyringLocked("locked")
         self.passwords[(service, username)] = password
 
     def delete_password(self, service, username):
@@ -257,3 +260,14 @@ def test_deleting_from_a_locked_keychain_is_reported(home):
 
     with pytest.raises(keyring.errors.KeyringLocked):
         dpop.delete_device_key("pit_locked")
+
+
+def test_a_locked_keychain_still_stores_the_key_in_the_file(home):
+    keyring.set_keyring(_MemoryKeyring(locked=True))
+    key = dpop.generate_key()
+    dpop.store_device_key("pit_locked", key)
+
+    assert (home / ".prime" / "keys").exists()
+    keyring.set_keyring(keyring.backends.fail.Keyring())
+    dpop._device_keys.clear()
+    assert dpop.device_code(dpop.load_device_key("pit_locked")) == dpop.device_code(key)

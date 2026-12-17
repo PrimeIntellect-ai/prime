@@ -11,6 +11,7 @@ fails when the copies drift.
 """
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -111,7 +112,10 @@ def store_device_key(api_key: str, key: ec.EllipticCurvePrivateKey) -> None:
         keyring.set_password(KEYRING_SERVICE, _account(api_key), pem)
         key_file.unlink(missing_ok=True)
     except KeyringError:
-        _delete_from_keychain(api_key)
+        # Best effort: a locked keychain refuses this too, and the key must
+        # still land in the file.
+        with contextlib.suppress(KeyringError):
+            _delete_from_keychain(api_key)
         key_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         key_file.touch(mode=0o600)
         key_file.write_text(pem)

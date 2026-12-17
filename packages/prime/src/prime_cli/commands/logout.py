@@ -92,8 +92,8 @@ def logout(
             dpop.delete_device_key(raw["api_key"])
         except KeyringError as e:
             console.print(
-                f"[yellow]Couldn't delete this device's key from the keychain ({e}). "
-                f"Remove the '{dpop.KEYRING_SERVICE}' entry by hand.[/yellow]"
+                f"[yellow]Couldn't check the keychain for this device's key ({e}). "
+                f"If it has a '{dpop.KEYRING_SERVICE}' entry, remove it by hand.[/yellow]"
             )
     config.set_api_key("")
     config.set_team(None)

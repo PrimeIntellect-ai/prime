@@ -1283,8 +1283,9 @@ def validate_training_config(
         ...,
         metavar="CONFIG_PATH...",
         help="TOML config files, merged in order with later files winning, as in "
-        "prime-rl's `uv run rl @ a.toml @ b.toml`. `recipe:<model>[/<data>]` reads a "
-        "recipe from prime-rl's latest release (see `prime train recipes`).",
+        "prime-rl's `uv run rl @ a.toml @ b.toml`. `recipe:<model>` or "
+        "`recipe:<model>/<data>` reads a recipe from prime-rl's latest release "
+        "(see `prime train recipes`).",
     ),
     image_tag: Optional[str] = typer.Option(
         None,
@@ -1396,8 +1397,8 @@ def create_run(
         metavar="CONFIG_PATH...",
         help="TOML config files to launch as a Hosted Training run, merged in order "
         "with later files winning, as in prime-rl's `uv run rl @ a.toml @ b.toml`. "
-        "`recipe:<model>[/<data>]` reads a recipe from prime-rl's latest release "
-        "(see `prime train recipes`).",
+        "`recipe:<model>` or `recipe:<model>/<data>` reads a recipe from prime-rl's "
+        "latest release (see `prime train recipes`).",
     ),
     env: Optional[List[str]] = typer.Option(
         None,
@@ -1561,7 +1562,8 @@ def create_run(
 
     Several configs merge in order, later files winning, as in prime-rl's
     `uv run rl @ rl.toml @ gpu/rl/h200.toml @ ../data/rl/swe.toml` (which also works here).
-    `recipe:<model>[/<data>]` pulls a recipe stack from prime-rl's latest release:
+    `recipe:<model>` or `recipe:<model>/<data>` pulls a recipe stack from prime-rl's
+    latest release:
     the model config, its RL GPU overlay (if overlays exist, `h200` else the sole
     overlay, which must map to a known Hosted Training GPU type; with no overlay,
     no GPU pin is added), and an optional RL data overlay.

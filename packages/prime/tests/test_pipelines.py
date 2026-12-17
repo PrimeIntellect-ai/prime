@@ -1419,6 +1419,48 @@ def test_launch_names_the_secrets_that_are_missing_and_sends_nothing(
     assert machine["posts"] == []
 
 
+# A run with one registered secret bound to it, and one given from its starter's environment.
+BOUND = {
+    **ENDED,
+    "secret_bindings": [
+        {"name": "HF_TOKEN", "source": "account", "secret_id": "s1", "environment_id": None}
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "command, endpoint, rest",
+    [
+        (["launch", "run1", "--hold"], "/pipelines/runs/run1/up", {}),
+        (
+            ["run", "--from", "run1", "--run-package"],
+            "/pipelines/runs/run1/fork",
+            {"run_package": True},
+        ),
+    ],
+)
+def test_a_registered_secret_is_left_to_the_platform(
+    machine: Dict[str, Any], command: list, endpoint: str, rest: Dict[str, Any]
+) -> None:
+    machine["reads"] = [BOUND]
+    # Not asked for when it isn't set here.
+    env = {**TEST_ENV, "GITHUB_TOKEN": "gh"}
+    result = runner.invoke(app, ["pipelines", *command], env=env)
+    assert result.exit_code == 0, result.output
+    # And not sent when it is: a value given inline would replace the registered one.
+    result = runner.invoke(app, ["pipelines", *command], env={**env, "HF_TOKEN": "other"})
+    assert result.exit_code == 0, result.output
+    assert machine["posts"] == [(endpoint, {"secrets": {"GITHUB_TOKEN": "gh"}, **rest})] * 2
+
+
+def test_a_run_with_registered_secrets_still_asks_for_the_others(machine: Dict[str, Any]) -> None:
+    machine["reads"] = [BOUND]
+    result = runner.invoke(app, ["pipelines", "launch", "run1"], env=TEST_ENV)
+    assert result.exit_code == 1
+    assert "set GITHUB_TOKEN in your environment: the run started with it" in _flat(result)
+    assert machine["posts"] == []
+
+
 def test_launch_with_hold_brings_the_machine_up_and_starts_nothing(
     machine: Dict[str, Any],
 ) -> None:

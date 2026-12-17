@@ -803,7 +803,7 @@ def _board(run_id: str, output: str, method: Optional[str] = None, args: str = "
         if method is None:
             response = APIClient().get(f"{path}/calls")
         else:
-            values = json.loads(sys.stdin.read() if args == "-" else args)
+            values = json.loads(sys.stdin.buffer.read() if args == "-" else args)
             if not isinstance(values, list):
                 raise ValueError("--args must be a JSON array of positional arguments")
             body = {"method": method, "args": values}

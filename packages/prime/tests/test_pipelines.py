@@ -63,10 +63,13 @@ def test_board_commands_pass_through_unknown_methods_and_json(api: Dict[str, Any
     described = runner.invoke(app, ["pipelines", "describe", "run1", "futureMethod"], env=TEST_ENV)
     assert json.loads(described.stdout) == RUN
     assert api["post"] == (path + "/call", {"method": "describe", "args": ["futureMethod"]})
-    args = ["012", None, True, {"nested": [1, "[red]literal[/red]"]}]
+    args = ["012", None, True, {"nested": [1, "[red]café[/red]"]}]
     cmd = ["pipelines", "call", "run1", "futureMethod", "--args"]
-    for value in (json.dumps(args), "-"):
-        result = runner.invoke(app, cmd + [value], input=json.dumps(args), env=TEST_ENV)
+    payload = json.dumps(args, ensure_ascii=False)
+    for value in (payload, "-"):
+        result = CliRunner(charset="cp1252").invoke(
+            app, cmd + [value], input=payload.encode(), env=TEST_ENV
+        )
         assert json.loads(result.stdout) == RUN
         assert api["post"] == (path + "/call", {"method": "futureMethod", "args": args})
 

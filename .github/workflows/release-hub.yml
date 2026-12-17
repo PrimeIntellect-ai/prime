@@ -72,7 +72,7 @@ jobs:
         if: steps.check_tag.outputs.exists != 'true' || inputs.force_release == 'true'
         working-directory: packages/prime-hub
         run: |
-          uv build --out-dir dist
+          uv build --build-constraint ${{ github.workspace }}/build-constraints.txt --require-hashes --out-dir dist
 
       - name: Publish to PyPI
         if: steps.check_tag.outputs.exists != 'true' || inputs.force_release == 'true'

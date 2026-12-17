@@ -172,7 +172,7 @@ class HubHTTP:
             except httpx.RequestError as exc:
                 if attempt + 1 >= _ATTEMPTS or not (repeatable or isinstance(exc, _UNSENT)):
                     raise TransportError(
-                        f"No answer from {self.base_url}: {type(exc).__name__} {exc}".rstrip()
+                        "Couldn't reach the Hub; check your connection and try again."
                     ) from exc
             else:
                 if response.is_success:
@@ -221,13 +221,12 @@ class HubHTTP:
                             output.write(chunk)
                         output.seek(0)
                         return
-                problem = StorageError(
-                    f"The download was refused: HTTP {response.status_code}", response.status_code
-                )
+                problem = StorageError("The download was refused", response.status_code)
                 if response.status_code not in {408, 429, 500, 502, 503, 504}:
                     raise problem
             except httpx.RequestError as exc:
-                problem = TransportError(f"The download was interrupted: {type(exc).__name__}")
+                problem = TransportError("The download was interrupted")
+                problem.__cause__ = exc
             if attempt + 1 == _ATTEMPTS:
                 raise problem
             time.sleep(delay(attempt, response))
@@ -245,13 +244,12 @@ class HubHTTP:
                     )
                 if response.is_success:
                     return
-                problem = StorageError(
-                    f"The upload was refused: HTTP {response.status_code}", response.status_code
-                )
+                problem = StorageError("The upload was refused", response.status_code)
                 if response.status_code not in {408, 429, 500, 502, 503, 504}:
                     raise problem
             except httpx.RequestError as exc:
-                problem = TransportError(f"The upload was interrupted: {type(exc).__name__}")
+                problem = TransportError("The upload was interrupted")
+                problem.__cause__ = exc
             if attempt + 1 == _ATTEMPTS:
                 raise problem
             time.sleep(delay(attempt, response))

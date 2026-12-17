@@ -9,6 +9,21 @@ def _auto_detect_terminal(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_os_keychain():
+    """Device keys go to a file under the test's HOME, never the real keychain."""
+    import keyring
+    from keyring.backends import fail
+    from prime_cli.core import dpop
+
+    previous = keyring.get_keyring()
+    keyring.set_keyring(fail.Keyring())
+    dpop.load_device_key.cache_clear()
+    yield
+    keyring.set_keyring(previous)
+    dpop.load_device_key.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_user_identity_agent(monkeypatch):
     """Keep the user's real ~/.ssh/config (ssh -G) out of volume ssh tests."""
     from prime_cli.commands import volumes

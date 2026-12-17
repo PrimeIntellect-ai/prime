@@ -1,0 +1,208 @@
+import base64
+import hashlib
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from prime_cli.commands import config as config_command
+from prime_cli.core import dpop
+from prime_cli.main import app
+from typer.testing import CliRunner
+
+PACKAGES = Path(__file__).resolve().parents[2]
+COPIES = [
+    "prime-sandboxes/src/prime_sandboxes/core/dpop.py",
+    "prime-evals/src/prime_evals/core/dpop.py",
+    "prime-tunnel/src/prime_tunnel/core/dpop.py",
+    "prime-runs/src/prime_runs/_dpop.py",
+]
+
+
+def _b64decode(part: str) -> bytes:
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def _verified(proof: str) -> tuple[dict, dict]:
+    """Header and claims of a proof whose signature its own JWK verifies."""
+    header_b64, claims_b64, signature_b64 = proof.split(".")
+    header = json.loads(_b64decode(header_b64))
+    jwk = header["jwk"]
+    public_key = ec.EllipticCurvePublicNumbers(
+        int.from_bytes(_b64decode(jwk["x"]), "big"),
+        int.from_bytes(_b64decode(jwk["y"]), "big"),
+        ec.SECP256R1(),
+    ).public_key()
+    signature = _b64decode(signature_b64)
+    public_key.verify(
+        encode_dss_signature(
+            int.from_bytes(signature[:32], "big"), int.from_bytes(signature[32:], "big")
+        ),
+        f"{header_b64}.{claims_b64}".encode(),
+        ec.ECDSA(hashes.SHA256()),
+    )
+    return header, json.loads(_b64decode(claims_b64))
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv(dpop.DPOP_KEY_ENV_VAR, raising=False)
+    return tmp_path
+
+
+@pytest.mark.parametrize("copy", COPIES)
+def test_every_package_ships_the_same_module(copy):
+    assert (PACKAGES / copy).read_text() == Path(dpop.__file__).read_text()
+
+
+def test_proof_is_a_signed_dpop_jwt_for_the_request():
+    key = dpop.generate_key()
+
+    header, claims = _verified(
+        dpop.sign_proof(key, "post", "https://api.example.com/api/v1/pods?x=1#f", "pit_key")
+    )
+
+    assert (header["typ"], header["alg"], set(header["jwk"])) == (
+        "dpop+jwt",
+        "ES256",
+        {"kty", "crv", "x", "y"},
+    )
+    assert claims["htm"] == "POST"
+    assert claims["htu"] == "https://api.example.com/api/v1/pods"
+    expected_ath = base64.urlsafe_b64encode(hashlib.sha256(b"pit_key").digest())
+    assert claims["ath"] == expected_ath.rstrip(b"=").decode()
+    assert "ath" not in _verified(dpop.sign_proof(key, "GET", "https://x"))[1]
+
+
+def test_unbound_key_stays_bearer(home):
+    assert dpop.client_auth("pit_unbound") == ("Bearer pit_unbound", [])
+    assert dpop.auth_headers("pit_unbound", "GET", "https://x") == {
+        "Authorization": "Bearer pit_unbound"
+    }
+
+
+def test_stored_key_is_found_from_the_api_key_and_deleted_with_it(home):
+    key = dpop.generate_key()
+    dpop.store_device_key("pit_bound", key)
+
+    key_file = next((home / ".prime" / "keys").iterdir())
+    assert key_file.stat().st_mode & 0o777 == 0o600
+    assert dpop.device_code(dpop.load_device_key("pit_bound")) == dpop.device_code(key)
+    assert dpop.load_device_key("pit_other") is None
+
+    dpop.delete_device_key("pit_bound")
+    assert dpop.load_device_key("pit_bound") is None
+
+
+def test_env_key_signs_for_a_key_used_off_this_device(home, monkeypatch):
+    key = dpop.generate_key()
+    pem = key.private_bytes(
+        dpop.serialization.Encoding.PEM,
+        dpop.serialization.PrivateFormat.PKCS8,
+        dpop.serialization.NoEncryption(),
+    ).decode()
+    monkeypatch.setenv(dpop.DPOP_KEY_ENV_VAR, pem.replace("\n", "\\n"))
+
+    assert dpop.device_code(dpop.load_device_key("pit_ci")) == dpop.device_code(key)
+
+
+def test_bound_client_signs_each_request_for_its_own_url(home):
+    dpop.store_device_key("pit_bound", dpop.generate_key())
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/old":
+            return httpx.Response(307, headers={"Location": "/new"})
+        return httpx.Response(200)
+
+    authorization, hooks = dpop.client_auth("pit_bound")
+    with httpx.Client(
+        transport=httpx.MockTransport(handler),
+        headers={"Authorization": authorization},
+        event_hooks={"request": hooks},
+        follow_redirects=True,
+    ) as client:
+        client.get("https://api.example.com/old")
+        client.get("https://other.example.com/x", headers={"Authorization": "Bearer gw"})
+
+    old, new, other = seen
+    assert old.headers["Authorization"] == "DPoP pit_bound"
+    assert _verified(old.headers["DPoP"])[1]["htu"] == "https://api.example.com/old"
+    assert _verified(new.headers["DPoP"])[1]["htu"] == "https://api.example.com/new"
+    assert "DPoP" not in other.headers
+
+
+def test_keygen_prints_a_matching_key_pair():
+    result = CliRunner().invoke(app, ["auth", "keygen"])
+
+    assert result.exit_code == 0, result.output
+    private_line, *public_lines = result.stdout.strip().splitlines()
+    key = dpop._load_private_key(private_line)
+    public = serialization.load_pem_public_key("\n".join(public_lines).encode())
+    assert public.public_numbers() == key.public_key().public_numbers()
+    assert dpop.device_code(key) in result.stderr
+
+
+def test_set_api_key_gives_a_pasted_key_a_device_key(home, monkeypatch):
+    signed_with = []
+
+    class Client:
+        def __init__(self, api_key):
+            signed_with.append(dpop.device_code(dpop.load_device_key(api_key)))
+
+        def get(self, path):
+            return {"data": {"id": "user-1"}}
+
+    monkeypatch.setattr(config_command, "APIClient", Client)
+    env = {"PRIME_DISABLE_VERSION_CHECK": "1"}
+    for _ in range(2):
+        result = CliRunner().invoke(app, ["config", "set-api-key", "pit_pasted"], env=env)
+        assert result.exit_code == 0, result.output
+
+    first, second = signed_with
+    assert first == second
+
+
+def test_set_api_key_keeps_a_generated_private_key(home, monkeypatch):
+    class Client:
+        def __init__(self, api_key):
+            pass
+
+        def get(self, path):
+            return {"data": {"id": "user-1"}}
+
+    monkeypatch.setattr(config_command, "APIClient", Client)
+    dpop.store_device_key("pit_public", dpop.generate_key())
+    generated = dpop.generate_key()
+    pem = generated.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    env = {"PRIME_DISABLE_VERSION_CHECK": "1", dpop.DPOP_KEY_ENV_VAR: pem.replace("\n", "\\n")}
+
+    result = CliRunner().invoke(app, ["config", "set-api-key", "pit_public"], env=env)
+
+    assert result.exit_code == 0, result.output
+    assert dpop.device_code(dpop.load_device_key("pit_public")) == dpop.device_code(generated)
+
+
+def test_set_api_key_explains_a_key_bound_to_a_pasted_public_key(home, monkeypatch):
+    class Client:
+        def __init__(self, api_key):
+            pass
+
+        def get(self, path):
+            raise config_command.APIError("This key is bound to a different device key.")
+
+    monkeypatch.setattr(config_command, "APIClient", Client)
+    result = CliRunner().invoke(
+        app, ["config", "set-api-key", "pit_public"], env={"PRIME_DISABLE_VERSION_CHECK": "1"}
+    )
+
+    assert dpop.DPOP_KEY_ENV_VAR in result.output

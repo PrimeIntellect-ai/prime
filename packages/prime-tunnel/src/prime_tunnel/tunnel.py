@@ -10,6 +10,7 @@ from typing import Optional
 import httpx
 
 from prime_tunnel.binary import get_frpc_path
+from prime_tunnel.core import dpop
 from prime_tunnel.core.client import TunnelClient
 from prime_tunnel.exceptions import (
     TunnelConnectionError,
@@ -473,9 +474,13 @@ class Tunnel:
 
         if self._tunnel_info is not None:
             try:
+                url = f"{self._client.base_url}/api/v1/tunnel/{self._tunnel_info.tunnel_id}"
                 httpx.delete(
-                    f"{self._client.base_url}/api/v1/tunnel/{self._tunnel_info.tunnel_id}",
-                    headers=self._client._headers,
+                    url,
+                    headers={
+                        **self._client._headers,
+                        **dpop.auth_headers(self._client.api_key, "DELETE", url),
+                    },
                     timeout=5.0,
                 )
             except Exception:

@@ -3,6 +3,7 @@ from typing import Any, Dict, Optional, Union
 
 import httpx
 
+from . import dpop
 from .config import Config
 
 
@@ -190,14 +191,16 @@ class APIClient:
         # Setup client
         self.base_url = self.config.base_url
         headers = {"Content-Type": "application/json"}
+        hooks: list = []
         if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+            headers["Authorization"], hooks = dpop.client_auth(self.api_key)
 
         # Set User-Agent (default to prime-cli if not provided)
         headers["User-Agent"] = user_agent if user_agent else default_user_agent()
 
         self.client = httpx.Client(
             headers=headers,
+            event_hooks={"request": hooks},
             follow_redirects=True,
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
@@ -325,14 +328,16 @@ class AsyncAPIClient:
         # Setup client
         self.base_url = self.config.base_url
         headers = {"Content-Type": "application/json"}
+        hooks: list = []
         if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+            headers["Authorization"], hooks = dpop.client_auth(self.api_key, asynchronous=True)
 
         # Set User-Agent (default to prime-cli if not provided)
         headers["User-Agent"] = user_agent if user_agent else default_user_agent()
 
         self.client = httpx.AsyncClient(
             headers=headers,
+            event_hooks={"request": hooks},
             follow_redirects=True,
             timeout=httpx.Timeout(30.0, connect=10.0),
         )

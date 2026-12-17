@@ -30,9 +30,12 @@ class FakeBackend:
 
     def __init__(self) -> None:
         self.generate_bodies: List[Dict[str, Any]] = []
+        self.supports_dpop = True
 
     def post(self, url: str, json: Dict[str, Any]) -> FakeResponse:
         self.generate_bodies.append(json)
+        if "dpopProof" in json and not self.supports_dpop:
+            return FakeResponse({"detail": "dpopProof is only supported for admin keys"}, 422)
         self.public_pem = json["encryptionPublicKey"]
         return FakeResponse({"challenge": "code", "status_auth_token": "status"})
 
@@ -97,3 +100,29 @@ def test_login_rejects_out_of_range_limit(backend: FakeBackend) -> None:
 
     assert result.exit_code != 0
     assert backend.generate_bodies == []
+
+
+def test_login_binds_the_key_to_this_device(backend: FakeBackend) -> None:
+    from prime_cli.core import dpop
+
+    result = runner.invoke(app, ["login", "--headless"], env=TEST_ENV)
+
+    assert result.exit_code == 0, result.output
+    assert "dpopProof" in backend.generate_bodies[0]
+    device_key = dpop.load_device_key("pit_minted")
+    assert device_key is not None
+    assert dpop.device_code(device_key) in result.output
+
+
+def test_login_falls_back_to_an_unbound_key_on_an_older_platform(
+    backend: FakeBackend,
+) -> None:
+    from prime_cli.core import dpop
+
+    backend.supports_dpop = False
+    result = runner.invoke(app, ["login", "--headless"], env=TEST_ENV)
+
+    assert result.exit_code == 0, result.output
+    assert [("dpopProof" in body) for body in backend.generate_bodies] == [True, False]
+    assert dpop.load_device_key("pit_minted") is None
+    assert "device code" not in result.output

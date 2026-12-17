@@ -3,7 +3,7 @@ import os
 
 import typer
 
-from prime_cli.core import Config
+from prime_cli.core import Config, dpop
 
 from ..utils import PlainTyper, get_console, kube_token_cache, require_persistent_context
 
@@ -86,6 +86,8 @@ def logout(
     ):
         raise typer.Exit(0)
 
+    if raw.get("api_key"):
+        dpop.delete_device_key(raw["api_key"])
     config.set_api_key("")
     config.set_team(None)
     config.set_user_id(None)

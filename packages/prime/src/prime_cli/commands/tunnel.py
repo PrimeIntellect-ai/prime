@@ -96,9 +96,14 @@ def start_tunnel(
     http_user: Optional[str] = None
     if basic_auth is not None:
         http_user = basic_auth.strip()
-        if not http_user or ":" in http_user or " " in http_user:
+        if (
+            not 1 <= len(http_user) <= 64
+            or ":" in http_user
+            or not all("!" <= ch <= "~" for ch in http_user)
+        ):
             console.print(
-                "[red]Invalid --basic-auth username.[/red] Use a name without spaces or ':'.",
+                "[red]Invalid --basic-auth username.[/red] "
+                "Use 1–64 printable ASCII characters without spaces or ':'.",
                 style="bold",
             )
             raise typer.Exit(1)

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 try:
     import tomllib
@@ -109,6 +110,8 @@ def test_tunnel_start_help_explains_access(monkeypatch: pytest.MonkeyPatch) -> N
     [
         (["--basic-auth", "alice"], None, None),
         (["--auth", "alice"], None, None),
+        (["--basic-auth", " ! "], None, None),
+        (["--auth", "~" * 64], None, None),
         (["--basic-auth", "bob", "--auth", "alice"], None, None),
         (["--auth", "bob", "--basic-auth", "alice"], None, None),
         (["--access", "owner"], "owner", "configured-team"),
@@ -168,7 +171,7 @@ def test_tunnel_start_cli_passes_auth_to_sdk(
         assert f"Team ID: {team_id}" in output
     else:
         assert "access" not in captured
-        assert captured["http_user"] == "alice"
+        assert captured["http_user"] == options[-1].strip()
         assert "Basic auth user:" in output
         assert "generated-by-backend" in output
         assert "shown only once" in output
@@ -246,18 +249,21 @@ def test_tunnel_start_cli_requires_a_team_for_sharing(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.parametrize("flag", ["--basic-auth", "--auth"])
+@pytest.mark.parametrize(
+    "username", ["", " ", "alice:s3cret", "alice bob", "a\tb", "a\nb", "a\x7f", "é", "x" * 65]
+)
 def test_tunnel_start_cli_rejects_invalid_auth_username(
-    monkeypatch: pytest.MonkeyPatch, flag: str
+    monkeypatch: pytest.MonkeyPatch, flag: str, username: str
 ) -> None:
     monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
+    tunnel = Mock()
+    monkeypatch.setattr("prime_tunnel.Tunnel", tunnel)
 
-    for bad_auth in ("alice:s3cret", "alice bob", " "):
-        result = runner.invoke(
-            app,
-            ["tunnel", "start", "--port", "8765", flag, bad_auth],
-        )
-        assert result.exit_code == 1, result.output
-        assert "Invalid --basic-auth username" in strip_ansi(result.output)
+    result = runner.invoke(app, ["tunnel", "start", "--port", "8765", flag, username])
+
+    tunnel.assert_not_called()
+    assert result.exit_code == 1, result.output
+    assert "Invalid --basic-auth username" in strip_ansi(result.output)
 
 
 def test_format_tunnel_does_not_derive_created_from_expiration() -> None:

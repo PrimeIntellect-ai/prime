@@ -26,6 +26,38 @@ def test_train_help_promotes_config_run_path() -> None:
     assert not re.search(r"^│\s+(init|configs)\s", result.output, re.M)
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["train", "--help"],
+        ["train", "validate", "--help"],
+        ["train", "run", "--help"],
+        ["rl", "--help"],
+    ],
+)
+def test_train_help_renders_under_rich_markup_mode(
+    args: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Typer >= 0.25 defaults rich_markup_mode to "rich", where an unescaped
+    # `[/...]` token in help text raises rich.errors.MarkupError.
+    import typer.main
+
+    cmd = typer.main.get_command(app)
+
+    def _force_rich(command: Any) -> None:
+        if hasattr(command, "rich_markup_mode"):
+            monkeypatch.setattr(command, "rich_markup_mode", "rich")
+        for sub in getattr(command, "commands", {}).values():
+            _force_rich(sub)
+
+    _force_rich(cmd)
+    from click.testing import CliRunner as ClickCliRunner
+
+    result = ClickCliRunner().invoke(cmd, args, env=TEST_ENV)
+
+    assert result.exit_code == 0, result.exception or result.output
+
+
 def test_rl_alias_is_hidden_from_root_help() -> None:
     result = runner.invoke(app, ["--help"], env=TEST_ENV)
 

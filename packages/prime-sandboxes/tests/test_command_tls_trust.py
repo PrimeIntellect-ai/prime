@@ -1,8 +1,7 @@
-"""Tests for pyqwest Connect RPC TLS CA resolution (SSL_CERT_FILE / SSL_CERT_DIR / certifi)."""
+"""Tests for pyqwest Connect RPC TLS CA resolution (SSL_CERT_FILE / certifi)."""
 
 from __future__ import annotations
 
-import os
 import shutil
 import socket
 import ssl
@@ -230,7 +229,6 @@ class _LoopbackConnectTLSServer:
         preface = _recv_exact(conn, len(_H2_PREFACE))
         if preface != _H2_PREFACE:
             return
-        # Send empty server SETTINGS.
         conn.sendall(_h2_frame(0x04, 0x00, 0, b""))
         body = _connect_start_stream_body()
         ct = b"application/connect+proto"
@@ -245,7 +243,6 @@ class _LoopbackConnectTLSServer:
             if length:
                 _recv_exact(conn, length)
             if ftype == 0x04 and not (flags & 0x01):
-                # ACK client SETTINGS.
                 conn.sendall(_h2_frame(0x04, 0x01, 0, b""))
             elif ftype in (0x01, 0x00) and (flags & 0x01) and stream_id > 0:
                 conn.sendall(_h2_frame(0x01, 0x04, stream_id, headers_block))
@@ -292,67 +289,34 @@ class _SyntheticAsyncAuthCache:
 
 def test_ca_bundle_default_uses_certifi(monkeypatch):
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
     assert _ca_bundle() == Path(certifi.where()).read_bytes()
 
 
-def test_ca_bundle_prefers_ssl_cert_file_over_ssl_cert_dir(monkeypatch, tmp_path):
-    file_ca = tmp_path / "file-ca.pem"
-    file_ca.write_bytes(b"-----BEGIN CERTIFICATE-----\nFILE\n-----END CERTIFICATE-----\n")
-    dir_path = tmp_path / "certs"
-    dir_path.mkdir()
-    (dir_path / "dir-ca.pem").write_bytes(
-        b"-----BEGIN CERTIFICATE-----\nDIR\n-----END CERTIFICATE-----\n"
-    )
+def test_ca_bundle_reads_ssl_cert_file_and_reflects_env_updates(monkeypatch, tmp_path):
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    assert _ca_bundle() == Path(certifi.where()).read_bytes()
+
+    file_ca = tmp_path / "custom-ca.pem"
+    file_ca.write_bytes(b"-----BEGIN CERTIFICATE-----\nCUSTOM\n-----END CERTIFICATE-----\n")
     monkeypatch.setenv("SSL_CERT_FILE", str(file_ca))
-    monkeypatch.setenv("SSL_CERT_DIR", str(dir_path))
     assert _ca_bundle() == file_ca.read_bytes()
 
 
-def test_ca_bundle_reads_ssl_cert_dir_and_deduplicates_symlinks(monkeypatch, tmp_path):
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    dir_a = tmp_path / "dir_a"
-    dir_b = tmp_path / "dir_b"
-    dir_a.mkdir()
-    dir_b.mkdir()
-    pem_a = b"-----BEGIN CERTIFICATE-----\nCERT-A\n-----END CERTIFICATE-----\n"
-    pem_b = b"-----BEGIN CERTIFICATE-----\nCERT-B\n-----END CERTIFICATE-----\n"
-    (dir_a / "a.pem").write_bytes(pem_a)
-    (dir_a / "deadbeef.0").symlink_to(dir_a / "a.pem")
-    (dir_a / "README.txt").write_text("not a cert")
-    (dir_a / "subdir").mkdir()
-    (dir_b / "b.crt").write_bytes(pem_b)
-
-    monkeypatch.setenv("SSL_CERT_DIR", os.pathsep.join([str(dir_a), str(dir_b)]))
-    bundle = _ca_bundle()
-    assert bundle.count(b"CERT-A") == 1
-    assert bundle.count(b"CERT-B") == 1
-    assert b"not a cert" not in bundle
-
-
-def test_ca_bundle_fails_closed_on_missing_or_empty_env_paths(monkeypatch, tmp_path):
+def test_ca_bundle_fails_closed_on_missing_or_pemless_ssl_cert_file(monkeypatch, tmp_path):
     monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
-    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
-    with pytest.raises(FileNotFoundError):
-        _ca_bundle()
-
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path / "missing-dir"))
     with pytest.raises(FileNotFoundError):
         _ca_bundle()
 
     empty_file = tmp_path / "empty.pem"
     empty_file.write_bytes(b"")
     monkeypatch.setenv("SSL_CERT_FILE", str(empty_file))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="SSL_CERT_FILE"):
         _sync_command_transport()
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
 
-    empty_dir = tmp_path / "empty-dir"
-    empty_dir.mkdir()
-    (empty_dir / "notes.txt").write_text("no certificates here")
-    monkeypatch.setenv("SSL_CERT_DIR", str(empty_dir))
-    with pytest.raises(ValueError, match="SSL_CERT_DIR"):
+    non_pem = tmp_path / "notes.txt"
+    non_pem.write_text("not a certificate")
+    monkeypatch.setenv("SSL_CERT_FILE", str(non_pem))
+    with pytest.raises(ValueError, match="SSL_CERT_FILE"):
         _ca_bundle()
 
 
@@ -365,7 +329,6 @@ def test_sync_execute_command_trusts_merged_platform_bundle_via_ssl_cert_file(
     merged.write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca_pem.read_bytes())
 
     monkeypatch.setenv("SSL_CERT_FILE", str(merged))
-    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
     with _LoopbackConnectTLSServer(leaf_pem, leaf_key, alpn=["h2"]) as server:
         client = SandboxClient(APIClient(api_key="synthetic-key"))
@@ -385,7 +348,6 @@ async def test_async_execute_command_and_plaintext_fallback_trust_ssl_cert_file(
     merged.write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca_pem.read_bytes())
 
     monkeypatch.setenv("SSL_CERT_FILE", str(merged))
-    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
     with _LoopbackConnectTLSServer(leaf_pem, leaf_key, alpn=["h2"]) as h2_server:
         client = AsyncSandboxClient(api_key="synthetic-key")
@@ -412,7 +374,6 @@ def test_explicit_custom_ca_precedence_and_strict_verification(monkeypatch, tmp_
     _ca_b, leaf_b, key_b = _mint_ca_and_leaf(tmp_path, "custom-b")
 
     monkeypatch.setenv("SSL_CERT_FILE", str(ca_a))
-    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
     with _LoopbackConnectTLSServer(leaf_a, key_a, alpn=["h2"]) as server_a:
         client_a = SandboxClient(APIClient(api_key="synthetic-key"))
@@ -428,39 +389,13 @@ def test_explicit_custom_ca_precedence_and_strict_verification(monkeypatch, tmp_
             client_b.execute_command("sbx-b", "echo ok", timeout=5)
 
 
-def test_ssl_cert_dir_trusts_matching_ca_and_rejects_untrusted_ca(monkeypatch, tmp_path):
-    ca_a, leaf_a, key_a = _mint_ca_and_leaf(tmp_path, "dir-a")
-    _ca_b, leaf_b, key_b = _mint_ca_and_leaf(tmp_path, "dir-b")
-    cert_dir = tmp_path / "ca-dir"
-    cert_dir.mkdir()
-    shutil.copy(ca_a, cert_dir / "custom.pem")
-    (cert_dir / "12345678.0").symlink_to(cert_dir / "custom.pem")
-
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    monkeypatch.setenv("SSL_CERT_DIR", str(cert_dir))
-
-    with _LoopbackConnectTLSServer(leaf_a, key_a, alpn=["h2"]) as server_a:
-        client_a = SandboxClient(APIClient(api_key="synthetic-key"))
-        cast(Any, client_a)._auth_cache = _SyntheticSyncAuthCache(server_a.url)
-        assert client_a.execute_command("sbx-dir-a", "echo ok", timeout=10).exit_code == 0
-
-    monkeypatch.setattr(sandbox_module, "_EXEC_MAX_REATTACHES", 0)
-    with _LoopbackConnectTLSServer(leaf_b, key_b, alpn=["h2"]) as server_b:
-        client_b = SandboxClient(APIClient(api_key="synthetic-key"))
-        cast(Any, client_b)._auth_cache = _SyntheticSyncAuthCache(server_b.url)
-        with pytest.raises(APIError, match="UnknownIssuer|invalid peer certificate"):
-            client_b.execute_command("sbx-dir-b", "echo ok", timeout=5)
-
-
 def test_ordinary_non_sandbox_default_rejects_untrusted_ca(monkeypatch, tmp_path):
-    """Without SSL_CERT_FILE / SSL_CERT_DIR, default certifi trust still rejects private CAs."""
+    """Without SSL_CERT_FILE, default certifi trust still rejects private CAs."""
     _ca_pem, leaf_pem, leaf_key = _mint_ca_and_leaf(tmp_path, "untrusted")
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
     monkeypatch.setattr(sandbox_module, "_EXEC_MAX_REATTACHES", 0)
     with _LoopbackConnectTLSServer(leaf_pem, leaf_key, alpn=["h2"]) as server:
-        # Exercise both the transport directly and the SDK caller without any real credentials.
         transport = _sync_command_transport()
         assert transport is not None
         client = SandboxClient(APIClient(api_key="synthetic-key"))

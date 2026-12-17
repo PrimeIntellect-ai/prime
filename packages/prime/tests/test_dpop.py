@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 
 import httpx
+import keyring
+import keyring.backend
+import keyring.errors
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -206,3 +209,51 @@ def test_set_api_key_explains_a_key_bound_to_a_pasted_public_key(home, monkeypat
     )
 
     assert dpop.DPOP_KEY_ENV_VAR in result.output
+
+
+class _MemoryKeyring(keyring.backend.KeyringBackend):
+    priority = 1
+
+    def __init__(self, locked=False):
+        super().__init__()
+        self.passwords = {}
+        self.locked = locked
+
+    def get_password(self, service, username):
+        return self.passwords.get((service, username))
+
+    def set_password(self, service, username, password):
+        self.passwords[(service, username)] = password
+
+    def delete_password(self, service, username):
+        if self.locked:
+            raise keyring.errors.KeyringLocked("locked")
+        if self.passwords.pop((service, username), None) is None:
+            raise keyring.errors.PasswordDeleteError("not found")
+
+
+def test_a_missing_key_is_looked_up_again(home):
+    assert dpop.load_device_key("pit_later") is None
+    key = dpop.generate_key()
+    dpop.store_device_key("pit_later", key)
+    dpop._device_keys.clear()
+
+    assert dpop.device_code(dpop.load_device_key("pit_later")) == dpop.device_code(key)
+
+
+def test_storing_in_the_keychain_removes_a_stale_file_copy(home):
+    dpop.store_device_key("pit_moved", dpop.generate_key())
+    keyring.set_keyring(_MemoryKeyring())
+    key = dpop.generate_key()
+    dpop.store_device_key("pit_moved", key)
+    dpop._device_keys.clear()
+
+    assert not any((home / ".prime" / "keys").iterdir())
+    assert dpop.device_code(dpop.load_device_key("pit_moved")) == dpop.device_code(key)
+
+
+def test_deleting_from_a_locked_keychain_is_reported(home):
+    keyring.set_keyring(_MemoryKeyring(locked=True))
+
+    with pytest.raises(keyring.errors.KeyringLocked):
+        dpop.delete_device_key("pit_locked")

@@ -2,6 +2,7 @@ import json
 import os
 
 import typer
+from keyring.errors import KeyringError
 
 from prime_cli.core import Config, dpop
 
@@ -87,7 +88,13 @@ def logout(
         raise typer.Exit(0)
 
     if raw.get("api_key"):
-        dpop.delete_device_key(raw["api_key"])
+        try:
+            dpop.delete_device_key(raw["api_key"])
+        except KeyringError as e:
+            console.print(
+                f"[yellow]Couldn't delete this device's key from the keychain ({e}). "
+                f"Remove the '{dpop.KEYRING_SERVICE}' entry by hand.[/yellow]"
+            )
     config.set_api_key("")
     config.set_team(None)
     config.set_user_id(None)

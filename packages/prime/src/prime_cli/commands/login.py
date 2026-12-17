@@ -227,8 +227,11 @@ def login(
         private_key, public_pem = generate_ephemeral_keypair()
 
         # The issued key gets bound to this device key, so it only works on the
-        # platform API together with proofs signed here.
-        device_key: Optional[ec.EllipticCurvePrivateKey] = dpop.generate_key()
+        # platform API together with proofs signed here. PRIME_DPOP_KEY's, when
+        # set: the CLI signs every request with it.
+        device_key: Optional[ec.EllipticCurvePrivateKey] = (
+            dpop.env_device_key() or dpop.generate_key()
+        )
         generate_url = f"{settings['base_url']}/api/v1/auth_challenge/generate"
         body = {
             "encryptionPublicKey": public_pem,

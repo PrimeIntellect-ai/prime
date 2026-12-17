@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
+from prime_cli.core import dpop
 from prime_cli.main import app
 from typer.testing import CliRunner
 
@@ -103,8 +104,6 @@ def test_login_rejects_out_of_range_limit(backend: FakeBackend) -> None:
 
 
 def test_login_binds_the_key_to_this_device(backend: FakeBackend) -> None:
-    from prime_cli.core import dpop
-
     result = runner.invoke(app, ["login", "--headless"], env=TEST_ENV)
 
     assert result.exit_code == 0, result.output
@@ -114,11 +113,27 @@ def test_login_binds_the_key_to_this_device(backend: FakeBackend) -> None:
     assert dpop.device_code(device_key) in result.output
 
 
+def test_login_binds_the_key_to_prime_dpop_key_when_set(
+    backend: FakeBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CLI signs every request with PRIME_DPOP_KEY, so login binds to it."""
+    env_key = dpop.generate_key()
+    pem = env_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    result = runner.invoke(
+        app, ["login", "--headless"], env={**TEST_ENV, dpop.DPOP_KEY_ENV_VAR: pem.decode()}
+    )
+
+    assert result.exit_code == 0, result.output
+    assert dpop.device_code(env_key) in result.output
+
+
 def test_login_falls_back_to_an_unbound_key_on_an_older_platform(
     backend: FakeBackend,
 ) -> None:
-    from prime_cli.core import dpop
-
     backend.supports_dpop = False
     result = runner.invoke(app, ["login", "--headless"], env=TEST_ENV)
 

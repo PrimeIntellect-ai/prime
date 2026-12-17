@@ -17,10 +17,10 @@ def _no_os_keychain():
 
     previous = keyring.get_keyring()
     keyring.set_keyring(fail.Keyring())
-    dpop.load_device_key.cache_clear()
+    dpop._device_keys.clear()
     yield
     keyring.set_keyring(previous)
-    dpop.load_device_key.cache_clear()
+    dpop._device_keys.clear()
 
 
 @pytest.fixture(autouse=True)

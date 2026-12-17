@@ -2,7 +2,9 @@
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
 
+from prime_runs import _dpop
 from prime_runs._http import PlatformClient
 from prime_runs.exceptions import (
     APIError,
@@ -293,3 +295,27 @@ def test_only_the_path_is_normalised_never_a_host_named_like_a_suffix(base_url, 
     client = client_for(lambda request: httpx.Response(200, json={}), base_url=base_url)
 
     assert client.api_prefix == expected_prefix
+
+
+def test_an_injected_client_signs_each_attempt(monkeypatch):
+    pem = (
+        _dpop.generate_key()
+        .private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        .decode()
+    )
+    monkeypatch.setenv(_dpop.DPOP_KEY_ENV_VAR, pem)
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(503 if len(seen) == 1 else 200, json={"ok": True})
+
+    client_for(handler).get("/evaluations/x")
+
+    first, retry = seen
+    assert first.headers["Authorization"] == "DPoP test-key"
+    assert first.headers["DPoP"] != retry.headers["DPoP"]

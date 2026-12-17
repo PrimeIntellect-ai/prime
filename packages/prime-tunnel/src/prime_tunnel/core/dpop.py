@@ -16,7 +16,6 @@ import json
 import os
 import time
 import uuid
-from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -25,10 +24,13 @@ import keyring
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from keyring.errors import KeyringError
+from keyring.errors import KeyringError, NoKeyringError, PasswordDeleteError
 
 DPOP_KEY_ENV_VAR = "PRIME_DPOP_KEY"
 KEYRING_SERVICE = "prime-dpop"
+
+# Only keys found: a miss is looked up again, in case the keychain was locked.
+_device_keys: dict[str, ec.EllipticCurvePrivateKey] = {}
 
 
 def _b64url(data: bytes) -> str:
@@ -97,46 +99,63 @@ def _key_file(api_key: str) -> Path:
 
 
 def store_device_key(api_key: str, key: ec.EllipticCurvePrivateKey) -> None:
-    """In the OS keychain, else a 0600 file where there is none (headless Linux)."""
+    """In the OS keychain, else a 0600 file where there is none (headless Linux).
+    The other place's copy is removed, so a stale key is never read instead."""
     pem = key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     ).decode()
+    key_file = _key_file(api_key)
     try:
         keyring.set_password(KEYRING_SERVICE, _account(api_key), pem)
+        key_file.unlink(missing_ok=True)
     except KeyringError:
-        key_file = _key_file(api_key)
+        _delete_from_keychain(api_key)
         key_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         key_file.touch(mode=0o600)
         key_file.write_text(pem)
-    load_device_key.cache_clear()
+    _device_keys[api_key] = key
+
+
+def _delete_from_keychain(api_key: str) -> None:
+    try:
+        keyring.delete_password(KEYRING_SERVICE, _account(api_key))
+    except (PasswordDeleteError, NoKeyringError):
+        pass  # none stored, or no keychain on this machine
 
 
 def delete_device_key(api_key: str) -> None:
-    try:
-        keyring.delete_password(KEYRING_SERVICE, _account(api_key))
-    except KeyringError:
-        pass
+    """Raises KeyringError when the keychain refuses, e.g. while locked."""
+    _device_keys.pop(api_key, None)
     _key_file(api_key).unlink(missing_ok=True)
-    load_device_key.cache_clear()
+    _delete_from_keychain(api_key)
 
 
-@lru_cache(maxsize=None)
+def env_device_key() -> Optional[ec.EllipticCurvePrivateKey]:
+    """``PRIME_DPOP_KEY``'s key, which signs for every API key."""
+    pem = os.getenv(DPOP_KEY_ENV_VAR)
+    return _load_private_key(pem) if pem else None
+
+
 def load_device_key(api_key: str) -> Optional[ec.EllipticCurvePrivateKey]:
     """The device key `api_key` is bound to, or ``PRIME_DPOP_KEY`` for a bound
     key used where the keychain isn't (CI); None for an unbound key."""
-    env_pem = os.getenv(DPOP_KEY_ENV_VAR)
-    if env_pem:
-        return _load_private_key(env_pem)
-    try:
-        pem = keyring.get_password(KEYRING_SERVICE, _account(api_key))
-    except KeyringError:
-        pem = None
-    key_file = _key_file(api_key)
-    if not pem and key_file.exists():
-        pem = key_file.read_text()
-    return _load_private_key(pem) if pem else None
+    env_key = env_device_key()
+    if env_key:
+        return env_key
+    if api_key not in _device_keys:
+        try:
+            pem = keyring.get_password(KEYRING_SERVICE, _account(api_key))
+        except KeyringError:
+            pem = None
+        key_file = _key_file(api_key)
+        if not pem and key_file.exists():
+            pem = key_file.read_text()
+        if not pem:
+            return None
+        _device_keys[api_key] = _load_private_key(pem)
+    return _device_keys[api_key]
 
 
 class DPoPSigner:

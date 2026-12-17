@@ -164,3 +164,4 @@ def test_top_level_help_groups_commands_by_product_pillar():
     env_help = runner.invoke(app, ["env", "--help"], env=TEST_ENV)
     assert env_help.exit_code == 0
     assert "fork" in env_help.output
+    assert env_help.output.index("Explore") < env_help.output.index("fork")

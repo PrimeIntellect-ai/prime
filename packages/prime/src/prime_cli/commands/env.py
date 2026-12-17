@@ -96,8 +96,6 @@ app.add_typer(secret_app, name="secret", rich_help_panel="Manage")
 var_app = PlainTyper(help="Manage environment variables", no_args_is_help=True)
 app.add_typer(var_app, name="var", rich_help_panel="Manage")
 
-app.command("fork", rich_help_panel="Manage", epilog=FORK_JSON_HELP)(fork_command)
-
 ENV_LIST_JSON_HELP = json_output_help(
     ".environments[] = {environment, description, visibility, version, stars, updated_at, tags[]?}",
     ".total = number",
@@ -3301,3 +3299,7 @@ def var_delete(
     except APIError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
+
+
+# Registered last: help panels appear in the order of their first command, and Explore comes first.
+app.command("fork", rich_help_panel="Manage", epilog=FORK_JSON_HELP)(fork_command)

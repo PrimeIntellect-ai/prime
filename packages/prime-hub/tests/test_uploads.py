@@ -203,6 +203,20 @@ def test_a_lost_answer_to_complete_is_found_again(client, hub, large):
     assert (item.status, item.version) == ("exists", 1)
 
 
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
+def test_a_refusal_to_complete_that_passes(client, hub, large, status):
+    left = [2]
+
+    def intercept(request):
+        if request.url.path.endswith("/complete") and left[0]:
+            left[0] -= 1
+            return httpx.Response(status, text="<html>later</html>")
+
+    hub.intercept = intercept
+    assert client.tasks.upload(large, owner="research").items[0].status == "created"
+    assert hub.calls("POST", "/complete") == 3
+
+
 def test_a_large_task_the_hub_refuses(client, hub, large):
     hub.intercept = lambda request: (
         error(422, "invalid_task", "No good") if request.url.path.endswith("/complete") else None

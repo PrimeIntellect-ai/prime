@@ -18,7 +18,7 @@ from .exceptions import (
     TransportError,
     UnauthorizedError,
 )
-from .http import HubHTTP, delay, segment
+from .http import NOT_TRANSIENT_CODES, HubHTTP, delay, segment
 from .models import TaskVersion
 from .refs import check_task_name
 from .transfer import Progress, TransferItem, TransferReport
@@ -236,7 +236,11 @@ class _Uploader:
                     isinstance(exc, (TransportError, StorageError))
                     or code in _SEND_AGAIN
                     or code in _START_AGAIN
-                    or (isinstance(exc, HubError) and exc.status_code in (502, 504))
+                    or (
+                        isinstance(exc, HubError)
+                        and exc.status_code in (502, 503, 504)
+                        and code not in NOT_TRANSIENT_CODES
+                    )
                 )
                 if not again or attempt + 1 == _ATTEMPTS:
                     return

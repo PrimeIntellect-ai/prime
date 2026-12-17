@@ -35,7 +35,7 @@ _UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _MAX_WAIT = 30.0
 
 # Answered with 503 until someone configures the deployment: not worth a wait.
-_NOT_TRANSIENT_CODES = frozenset({"tasks_unavailable"})
+NOT_TRANSIENT_CODES = frozenset({"tasks_unavailable"})
 
 
 def delay(attempt: int, response: Optional[httpx.Response] = None) -> float:
@@ -182,7 +182,7 @@ class HubHTTP:
                 again = limited or (
                     repeatable
                     and response.status_code in _RETRY_STATUSES
-                    and error.code not in _NOT_TRANSIENT_CODES
+                    and error.code not in NOT_TRANSIENT_CODES
                 )
                 if not again or attempt + 1 >= (_RATE_LIMIT_ATTEMPTS if limited else _ATTEMPTS):
                     raise error

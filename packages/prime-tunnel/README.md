@@ -45,10 +45,14 @@ a team ID. If you omit `team_id`, the SDK checks `PRIME_TEAM_ID`, then your
 configured team. For owner access on a team tunnel, the creator must
 remain a member.
 
-Tunnel sessions last one hour. Reload the page to sign back in. On a
-shared computer, use **Sign out of tunnel** in the tunnel actions menu
-before signing out of Prime. Prime sign-in reserves the `Authorization`
-header, so your application won't receive it.
+Prime sign-in removes the visitor's `Authorization` header. Apps that
+require this header for Bearer tokens or other credentials won't work
+with Prime sign-in.
+
+Each tunnel session lasts one hour from sign-in. After it expires, reload
+the page to sign in again. **Sign out of tunnel** ends only this browser's
+session for that tunnel. Signing out of Prime leaves tunnel sessions active.
+On shared devices, sign out of each tunnel, then sign out of Prime.
 
 **HTTP Basic auth** requires the username you choose and a generated
 password. Read `tunnel.http_password` after startup. You can't combine

@@ -801,7 +801,7 @@ def _board(run_id: str, output: str, method: Optional[str] = None, args: str = "
                 raise ValueError("--args must be a JSON array of positional arguments")
             body = {"method": method, "args": values}
             json.dumps(body, allow_nan=False)
-            response = APIClient().post(f"{path}/call", json=body, timeout=90)
+            response = APIClient().post(f"{path}/call", json=body, timeout=150)
     except (APIError, ValueError) as error:
         typer.echo(
             json.dumps({"error": str(error), "status": getattr(error, "status_code", None)}),

@@ -199,6 +199,15 @@ def test_one_failure_fails_the_push_but_not_the_others(hub):
     assert report["statuses"] == {"exists": 2, "failed": 1}
 
 
+def test_a_task_whose_name_cannot_be_read_does_not_stop_a_taskset_push(hub):
+    make("all", 2)
+    Path("all/t00/task.toml").write_text("not toml =")
+    # `team-1` is `research`, so the taskset would share the tasks' owner.
+    result = run_tasks("push", "all", "--taskset", "my-set", ok=False)
+    assert "1 of 2 tasks failed" in result.output
+    assert [item["name"] for item in tasks_json("list")["items"]] == ["t01"]
+
+
 def test_a_package_folder_without_tasks_points_to_env_or_pipelines_push(hub):
     Path("pkg").mkdir()
     Path("pkg/pyproject.toml").write_text("[project]\n")

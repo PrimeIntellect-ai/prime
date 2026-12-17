@@ -3,7 +3,7 @@
 import contextlib
 import sys
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Set, Tuple
 
 import typer
 from prime_hub import (
@@ -277,6 +277,16 @@ def _task_folders(folder: Path, max_depth: int) -> Tuple[List[Path], bool]:
     return found, False
 
 
+def _readable_names(folders: List[Path]) -> Set[str]:
+    """A folder whose name can't be read is left out: the upload reports it as its own
+    failure, and still uploads the others."""
+    names = set()
+    for folder in folders:
+        with contextlib.suppress(TaskFolderError, OSError):
+            names.add(task_name(folder))
+    return names
+
+
 def _require_open_taskset(client: HubClient, taskset: Ref) -> None:
     """Find out before the uploads, not after, that they can't go in this taskset."""
     try:
@@ -341,7 +351,7 @@ def push(
         under = default.slug
         if into is not None and into.owner == under:
             # Found before anything is uploaded: a task of that name would take it for good.
-            names = [name] if name else [task_name(found) for found in folders]
+            names = {name} if name else _readable_names(folders)
             if into.name in names:
                 raise TaskFolderError(
                     f"One of these tasks is named {into.name!r}, and so is the taskset. Under "

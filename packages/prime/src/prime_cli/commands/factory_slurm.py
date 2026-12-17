@@ -1,7 +1,7 @@
 """`prime factory slurm` — the team's Slurm deployment roster."""
 
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 import typer
 from rich.console import Console
@@ -10,10 +10,19 @@ from rich.table import Table
 from rich.text import Text
 
 from ..api.factory_slurm import (
+    AUTOSCALE_MAX_COOLDOWN_SECONDS,
+    AUTOSCALE_MAX_IDLE_MINUTES,
+    AUTOSCALE_MAX_SCALE_STEP,
+    AUTOSCALE_MIN_COOLDOWN_SECONDS,
+    AUTOSCALE_MIN_IDLE_MINUTES,
+    AUTOSCALE_MIN_NODES,
+    AUTOSCALE_MIN_SCALE_STEP,
+    FactorySlurmAutoscaling,
     FactorySlurmClient,
     FactorySlurmCluster,
     FactorySlurmConnection,
     FactorySlurmMember,
+    validate_autoscaling_bounds,
 )
 from ..client import APIClient, APIError
 from ..core import Config, is_http_status
@@ -21,6 +30,7 @@ from ..utils import (
     PlainTyper,
     confirm_or_skip,
     get_console,
+    iso_timestamp,
     json_output_help,
     output_data_as_json,
     status_color,
@@ -592,3 +602,431 @@ def resize_cluster(
 
     if output == "json":
         output_data_as_json(response, console)
+
+
+AUTOSCALE_JSON_HELP = json_output_help(
+    ". = {enabled, minNodes, maxNodes, scaleUpStep, scaleDownStep,",
+    "      scaleDownIdleMinutes, scaleUpCooldownSeconds,",
+    "      scaleDownCooldownSeconds, clusterCapacityNodes?,",
+    "      currentNodes, supported, unsupportedReason?, status,",
+    "      lastEvaluatedAt?, lastDecision?, lastDecisionReason?,",
+    "      lastDecisionSummary?, lastPendingJobs?, lastPendingNodes?,",
+    "      lastUnfitJobs?, lastIdleNodes?, lastTargetNodes?,",
+    "      lastScaleUpAt?, lastScaleDownAt?, events[]}",
+    ".events[] = {id, action, reason, summary, fromNodes, toNodes,",
+    "             pendingJobs, pendingNodes, idleNodes,",
+    "             addedNodeCount, removedNodeCount, createdAt}",
+    "--team: use a different team than the selected account context",
+)
+
+AUTOSCALE_READ_ERROR_HINTS = {
+    403: (
+        "Reading autoscaling settings requires an API key with the "
+        "slurm_clusters:read scope and team membership."
+    ),
+    404: "Cluster not found. Check the cluster ID and team context.",
+    503: "Autoscaling state is temporarily unavailable - please retry in a moment.",
+}
+
+AUTOSCALE_WRITE_ERROR_HINTS = {
+    400: (
+        "Ensure 0 <= minNodes <= maxNodes <= cluster capacity, and that the "
+        "cluster uses DaemonSet mode."
+    ),
+    403: (
+        "Updating autoscaling requires an API key with the factory:write scope, "
+        "team admin privileges, and a cluster with self-service enabled."
+    ),
+    404: "Cluster not found. Check the cluster ID and team context.",
+    409: "The cluster must be running before autoscaling settings can be updated.",
+    422: (
+        "Invalid autoscaling parameters. Ensure 0 <= minNodes <= maxNodes, "
+        "step 1-64, idle 1-1440m, and cooldown 0-86400s."
+    ),
+    503: (
+        "Cluster capacity is unavailable right now. This is likely temporary - "
+        "please retry in a moment."
+    ),
+}
+
+AUTOSCALE_STATUS_COLORS = {
+    "active": "green",
+    "disabled": "dim",
+    "unavailable": "yellow",
+    "error": "red",
+    "unsupported": "dim",
+}
+
+AUTOSCALE_EVENT_COLORS = {
+    "scale_up": "cyan",
+    "scale_down": "green",
+    "error": "red",
+    "config_updated": "dim",
+}
+
+
+def _parse_autoscaling(payload: Any) -> FactorySlurmAutoscaling:
+    if not isinstance(payload, dict):
+        raise APIError("Slurm cluster API returned a malformed response body.")
+    try:
+        return FactorySlurmAutoscaling.model_validate(payload)
+    except Exception as exc:
+        raise APIError("Slurm cluster API returned a malformed response body.") from exc
+
+
+def _autoscale_error(e: Exception, err_console: Console, hints: Dict[int, str]) -> NoReturn:
+    err_console.print(f"[red]Error:[/red] {escape(str(e))}")
+    status_code = getattr(e, "status_code", None)
+    hint = hints.get(status_code) if status_code is not None else None
+    if hint:
+        err_console.print(f"[dim]{hint}[/dim]")
+    raise typer.Exit(1)
+
+
+def _format_autoscale_timestamp(ts: str) -> str:
+    try:
+        return iso_timestamp(ts)
+    except ValueError:
+        return ts
+
+
+def _validate_autoscale_cli_flags(
+    *,
+    min_nodes: Optional[int],
+    max_nodes: Optional[int],
+    scale_up_step: Optional[int],
+    scale_down_step: Optional[int],
+    idle_minutes: Optional[int],
+    scale_up_cooldown: Optional[int],
+    scale_down_cooldown: Optional[int],
+) -> Optional[str]:
+    if min_nodes is not None and min_nodes < AUTOSCALE_MIN_NODES:
+        return f"--min-nodes must be >= {AUTOSCALE_MIN_NODES} (got {min_nodes})."
+    if max_nodes is not None and max_nodes < AUTOSCALE_MIN_NODES:
+        return f"--max-nodes must be >= {AUTOSCALE_MIN_NODES} (got {max_nodes})."
+    if min_nodes is not None and max_nodes is not None and max_nodes < min_nodes:
+        return f"--max-nodes ({max_nodes}) must be >= --min-nodes ({min_nodes})."
+    if scale_up_step is not None and not (
+        AUTOSCALE_MIN_SCALE_STEP <= scale_up_step <= AUTOSCALE_MAX_SCALE_STEP
+    ):
+        return (
+            f"--scale-up-step must be between {AUTOSCALE_MIN_SCALE_STEP} and "
+            f"{AUTOSCALE_MAX_SCALE_STEP} (got {scale_up_step})."
+        )
+    if scale_down_step is not None and not (
+        AUTOSCALE_MIN_SCALE_STEP <= scale_down_step <= AUTOSCALE_MAX_SCALE_STEP
+    ):
+        return (
+            f"--scale-down-step must be between {AUTOSCALE_MIN_SCALE_STEP} and "
+            f"{AUTOSCALE_MAX_SCALE_STEP} (got {scale_down_step})."
+        )
+    if idle_minutes is not None and not (
+        AUTOSCALE_MIN_IDLE_MINUTES <= idle_minutes <= AUTOSCALE_MAX_IDLE_MINUTES
+    ):
+        return (
+            f"--idle-minutes must be between {AUTOSCALE_MIN_IDLE_MINUTES} and "
+            f"{AUTOSCALE_MAX_IDLE_MINUTES} (got {idle_minutes})."
+        )
+    if scale_up_cooldown is not None and not (
+        AUTOSCALE_MIN_COOLDOWN_SECONDS <= scale_up_cooldown <= AUTOSCALE_MAX_COOLDOWN_SECONDS
+    ):
+        return (
+            f"--scale-up-cooldown must be between {AUTOSCALE_MIN_COOLDOWN_SECONDS} and "
+            f"{AUTOSCALE_MAX_COOLDOWN_SECONDS} (got {scale_up_cooldown})."
+        )
+    if scale_down_cooldown is not None and not (
+        AUTOSCALE_MIN_COOLDOWN_SECONDS <= scale_down_cooldown <= AUTOSCALE_MAX_COOLDOWN_SECONDS
+    ):
+        return (
+            f"--scale-down-cooldown must be between {AUTOSCALE_MIN_COOLDOWN_SECONDS} and "
+            f"{AUTOSCALE_MAX_COOLDOWN_SECONDS} (got {scale_down_cooldown})."
+        )
+    return None
+
+
+def _print_autoscaling(state: FactorySlurmAutoscaling) -> None:
+    enabled_label = "enabled" if state.enabled else "disabled"
+    status_style = status_color(state.status, AUTOSCALE_STATUS_COLORS)
+    if state.status == enabled_label:
+        console.print(f"Autoscaling: [{status_style}]{escape(state.status)}[/{status_style}]")
+    else:
+        console.print(
+            f"Autoscaling: {enabled_label} "
+            f"([{status_style}]{escape(state.status)}[/{status_style}])"
+        )
+
+    if not state.supported and state.unsupported_reason:
+        console.print(f"Unsupported: {escape(state.unsupported_reason)}")
+
+    bounds_parts = [f"min {state.min_nodes}", f"max {state.max_nodes}"]
+    if state.cluster_capacity_nodes is not None:
+        bounds_parts.append(f"capacity {state.cluster_capacity_nodes}")
+    console.print(f"Nodes: {state.current_nodes} current ({', '.join(bounds_parts)})")
+    console.print(
+        f"Policy: step +{state.scale_up_step}/-{state.scale_down_step}, "
+        f"idle {state.scale_down_idle_minutes}m, "
+        f"cooldown {state.scale_up_cooldown_seconds}s up / "
+        f"{state.scale_down_cooldown_seconds}s down"
+    )
+
+    console.print()
+    console.print("State:")
+    if state.last_decision or state.last_decision_summary:
+        decision_head = ""
+        if state.last_decision:
+            decision_head = escape(state.last_decision)
+            if state.last_decision_reason:
+                decision_head += f" ({escape(state.last_decision_reason)})"
+        if decision_head and state.last_decision_summary:
+            console.print(
+                f"  Last decision: {decision_head} — {escape(state.last_decision_summary)}"
+            )
+        elif decision_head:
+            console.print(f"  Last decision: {decision_head}")
+        elif state.last_decision_summary:
+            console.print(f"  Last decision: {escape(state.last_decision_summary)}")
+    elif state.enabled:
+        console.print("  Waiting for next cluster evaluation.")
+    else:
+        console.print("  Autoscaling is disabled.")
+
+    queue_parts: List[str] = []
+    if state.last_pending_jobs is not None:
+        if state.last_pending_nodes is not None:
+            queue_parts.append(
+                f"{state.last_pending_jobs} pending jobs ({state.last_pending_nodes} nodes)"
+            )
+        else:
+            queue_parts.append(f"{state.last_pending_jobs} pending jobs")
+    if state.last_idle_nodes is not None:
+        queue_parts.append(f"{state.last_idle_nodes} idle nodes")
+    if state.last_unfit_jobs is not None and state.last_unfit_jobs > 0:
+        queue_parts.append(f"{state.last_unfit_jobs} over max")
+    if queue_parts:
+        console.print(f"  Queue: {', '.join(queue_parts)}")
+
+    if state.last_target_nodes is not None:
+        console.print(f"  Target nodes: {state.last_target_nodes}")
+    if state.last_evaluated_at:
+        console.print(
+            f"  Last evaluated: {escape(_format_autoscale_timestamp(state.last_evaluated_at))}"
+        )
+    if state.last_scale_up_at:
+        console.print(
+            f"  Last scale out: {escape(_format_autoscale_timestamp(state.last_scale_up_at))}"
+        )
+    if state.last_scale_down_at:
+        console.print(
+            f"  Last scale in: {escape(_format_autoscale_timestamp(state.last_scale_down_at))}"
+        )
+
+    console.print()
+    if not state.events:
+        console.print("[dim]No recent scaling events.[/dim]")
+        return
+
+    console.print("Recent events:")
+    table = Table(show_header=True, header_style="bold", show_lines=False)
+    table.add_column("TIME")
+    table.add_column("ACTION")
+    table.add_column("NODES", justify="right")
+    table.add_column("SUMMARY")
+    for ev in state.events:
+        nodes_text = (
+            f"{ev.from_nodes} -> {ev.to_nodes}"
+            if ev.action in ("scale_up", "scale_down") or ev.from_nodes != ev.to_nodes
+            else str(ev.to_nodes)
+        )
+        table.add_row(
+            Text(_format_autoscale_timestamp(ev.created_at)),
+            Text(ev.action, style=status_color(ev.action, AUTOSCALE_EVENT_COLORS)),
+            Text(nodes_text),
+            Text(ev.summary),
+        )
+    console.print(table)
+
+
+@app.command(name="autoscale", no_args_is_help=True, epilog=AUTOSCALE_JSON_HELP)
+def autoscale_cluster(
+    cluster_id: str = typer.Argument(
+        ..., help="Cluster/job ID to view or configure autoscaling for"
+    ),
+    enabled: Optional[bool] = typer.Option(
+        None,
+        "--enable/--disable",
+        help="Enable or disable autoscaling",
+    ),
+    min_nodes: Optional[int] = typer.Option(
+        None,
+        "--min-nodes",
+        help="Minimum worker nodes (>= 0; 0 allows scale-to-zero)",
+    ),
+    max_nodes: Optional[int] = typer.Option(
+        None,
+        "--max-nodes",
+        help="Maximum worker nodes (>= --min-nodes and <= cluster capacity)",
+    ),
+    scale_up_step: Optional[int] = typer.Option(
+        None,
+        "--scale-up-step",
+        help="Maximum nodes added per scale-out tick (1-64)",
+    ),
+    scale_down_step: Optional[int] = typer.Option(
+        None,
+        "--scale-down-step",
+        help="Maximum idle nodes removed per scale-in tick (1-64)",
+    ),
+    idle_minutes: Optional[int] = typer.Option(
+        None,
+        "--idle-minutes",
+        help="Continuous idle minutes before a node is eligible for scale-in (1-1440)",
+    ),
+    scale_up_cooldown: Optional[int] = typer.Option(
+        None,
+        "--scale-up-cooldown",
+        help="Seconds to wait after a scale-out or manual resize before scaling out (0-86400)",
+    ),
+    scale_down_cooldown: Optional[int] = typer.Option(
+        None,
+        "--scale-down-cooldown",
+        help="Seconds to wait after any resize before scaling in (0-86400)",
+    ),
+    team: Optional[str] = TEAM_OPTION,
+    json_output: bool = typer.Option(
+        False, "--json", help="Print the API response as JSON (same as --output json)"
+    ),
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Show or update autoscaling settings for a Slurm deployment.
+
+    With no change flags, prints the current autoscaling policy, runtime state,
+    and recent scaling events (requires slurm_clusters:read). Passing any
+    change flag updates the configuration (requires factory:write, team admin
+    privileges, and self-service enabled on the cluster).
+    """
+    if json_output:
+        output = "json"
+    validate_output_format(output, console)
+    err_console = _stderr_console_for(output)
+
+    has_changes = any(
+        value is not None
+        for value in (
+            enabled,
+            min_nodes,
+            max_nodes,
+            scale_up_step,
+            scale_down_step,
+            idle_minutes,
+            scale_up_cooldown,
+            scale_down_cooldown,
+        )
+    )
+
+    if has_changes:
+        validation_error = _validate_autoscale_cli_flags(
+            min_nodes=min_nodes,
+            max_nodes=max_nodes,
+            scale_up_step=scale_up_step,
+            scale_down_step=scale_down_step,
+            idle_minutes=idle_minutes,
+            scale_up_cooldown=scale_up_cooldown,
+            scale_down_cooldown=scale_down_cooldown,
+        )
+        if validation_error:
+            err_console.print(f"[red]Error:[/red] {escape(validation_error)}")
+            raise typer.Exit(1)
+
+    team_id = _resolve_team_id(team, err_console)
+    if not team_id:
+        return
+
+    client = _client()
+
+    if not has_changes:
+        try:
+            payload = client.get_autoscaling(team_id, cluster_id)
+            state = _parse_autoscaling(payload)
+        except (APIError, ValueError) as e:
+            _autoscale_error(e, err_console, AUTOSCALE_READ_ERROR_HINTS)
+
+        if output == "json":
+            output_data_as_json(payload, console)
+            return
+
+        _print_autoscaling(state)
+        return
+
+    # PUT requires enabled, minNodes, and maxNodes; read current settings only
+    # when one of those three was omitted so a full write does not need
+    # slurm_clusters:read.
+    if enabled is None or min_nodes is None or max_nodes is None:
+        try:
+            current_payload = client.get_autoscaling(team_id, cluster_id)
+            current = _parse_autoscaling(current_payload)
+        except (APIError, ValueError) as e:
+            _autoscale_error(e, err_console, AUTOSCALE_READ_ERROR_HINTS)
+
+        effective_enabled = enabled if enabled is not None else current.enabled
+        effective_min = min_nodes if min_nodes is not None else current.min_nodes
+        effective_max = max_nodes if max_nodes is not None else current.max_nodes
+
+        if effective_max < effective_min:
+            if min_nodes is not None and max_nodes is None:
+                err_console.print(
+                    f"[red]Error:[/red] --min-nodes ({effective_min}) cannot exceed current "
+                    f"max nodes ({effective_max}); pass --max-nodes to raise it."
+                )
+            elif max_nodes is not None and min_nodes is None:
+                err_console.print(
+                    f"[red]Error:[/red] --max-nodes ({effective_max}) cannot be less than "
+                    f"current min nodes ({effective_min}); pass --min-nodes to lower it."
+                )
+            else:
+                err_console.print(
+                    f"[red]Error:[/red] max nodes ({effective_max}) must be >= min nodes "
+                    f"({effective_min})."
+                )
+            raise typer.Exit(1)
+    else:
+        effective_enabled = enabled
+        effective_min = min_nodes
+        effective_max = max_nodes
+
+    try:
+        validate_autoscaling_bounds(
+            min_nodes=effective_min,
+            max_nodes=effective_max,
+            scale_up_step=scale_up_step,
+            scale_down_step=scale_down_step,
+            scale_down_idle_minutes=idle_minutes,
+            scale_up_cooldown_seconds=scale_up_cooldown,
+            scale_down_cooldown_seconds=scale_down_cooldown,
+        )
+    except ValueError as e:
+        err_console.print(f"[red]Error:[/red] {escape(str(e))}")
+        raise typer.Exit(1)
+
+    try:
+        payload = client.update_autoscaling(
+            team_id,
+            cluster_id,
+            enabled=effective_enabled,
+            min_nodes=effective_min,
+            max_nodes=effective_max,
+            scale_up_step=scale_up_step,
+            scale_down_step=scale_down_step,
+            scale_down_idle_minutes=idle_minutes,
+            scale_up_cooldown_seconds=scale_up_cooldown,
+            scale_down_cooldown_seconds=scale_down_cooldown,
+        )
+        state = _parse_autoscaling(payload)
+    except (APIError, ValueError) as e:
+        _autoscale_error(e, err_console, AUTOSCALE_WRITE_ERROR_HINTS)
+
+    if output == "json":
+        output_data_as_json(payload, console)
+        return
+
+    console.print(f"[green]Updated autoscaling for {escape(cluster_id)}[/green]")
+    _print_autoscaling(state)

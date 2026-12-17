@@ -4,6 +4,11 @@ import json
 from typing import Any, Dict, List, Optional
 
 import pytest
+from prime_cli.api.factory_slurm import (
+    FactorySlurmAutoscaling,
+    FactorySlurmAutoscalingEvent,
+    FactorySlurmClient,
+)
 from prime_cli.client import APIError
 from prime_cli.main import app
 from prime_cli.utils.formatters import strip_ansi
@@ -69,6 +74,57 @@ def _connection_payload(**overrides: Any) -> Dict[str, Any]:
     return row
 
 
+def _autoscaling_event(**overrides: Any) -> Dict[str, Any]:
+    row: Dict[str, Any] = {
+        "id": "evt-1",
+        "action": "scale_up",
+        "reason": "pending_jobs",
+        "summary": "Scaled out from 4 to 6 nodes (+2).",
+        "fromNodes": 4,
+        "toNodes": 6,
+        "pendingJobs": 2,
+        "pendingNodes": 2,
+        "idleNodes": 0,
+        "addedNodeCount": 2,
+        "removedNodeCount": 0,
+        "createdAt": "2026-12-17T03:38:00Z",
+    }
+    row.update(overrides)
+    return row
+
+
+def _autoscaling_payload(**overrides: Any) -> Dict[str, Any]:
+    row: Dict[str, Any] = {
+        "enabled": True,
+        "minNodes": 1,
+        "maxNodes": 8,
+        "scaleUpStep": 4,
+        "scaleDownStep": 2,
+        "scaleDownIdleMinutes": 15,
+        "scaleUpCooldownSeconds": 60,
+        "scaleDownCooldownSeconds": 300,
+        "clusterCapacityNodes": 16,
+        "currentNodes": 6,
+        "supported": True,
+        "unsupportedReason": None,
+        "status": "active",
+        "lastEvaluatedAt": "2026-12-17T04:20:00Z",
+        "lastDecision": "noop",
+        "lastDecisionReason": "waiting_for_idle_duration",
+        "lastDecisionSummary": ("2 nodes idle; waiting for 15m idle window before scaling in."),
+        "lastPendingJobs": 0,
+        "lastPendingNodes": 0,
+        "lastUnfitJobs": 0,
+        "lastIdleNodes": 2,
+        "lastTargetNodes": 6,
+        "lastScaleUpAt": "2026-12-17T03:38:00Z",
+        "lastScaleDownAt": "2026-12-17T01:20:00Z",
+        "events": [_autoscaling_event()],
+    }
+    row.update(overrides)
+    return row
+
+
 class _StubConfig:
     def __init__(self, team_id: Optional[str]) -> None:
         self._team_id = team_id
@@ -84,12 +140,19 @@ class _DummyAPIClient:
         get_payload: Optional[Dict[str, Any]] = None,
         connection_payload: Optional[Dict[str, Any]] = None,
         connection_error: Optional[Exception] = None,
+        get_error: Optional[Exception] = None,
+        put_payload: Optional[Dict[str, Any]] = None,
+        put_error: Optional[Exception] = None,
     ) -> None:
         self._get_payload = get_payload
         self._connection_payload = connection_payload
         self._connection_error = connection_error
+        self._get_error = get_error
+        self._put_payload = put_payload
+        self._put_error = put_error
         self.calls: List[Dict[str, Any]] = []
         self.post_calls: List[Dict[str, Any]] = []
+        self.put_calls: List[Dict[str, Any]] = []
 
     def get(self, endpoint, params=None, timeout=None):
         self.calls.append({"endpoint": endpoint, "params": params})
@@ -98,6 +161,8 @@ class _DummyAPIClient:
             if self._connection_error is not None:
                 raise self._connection_error
             return self._connection_payload
+        if self._get_error is not None:
+            raise self._get_error
         return self._get_payload
 
     def post(self, endpoint, json=None):
@@ -107,6 +172,20 @@ class _DummyAPIClient:
         body.setdefault("sudo", False)
         body.setdefault("status", "ACTIVE")
         return body
+
+    def request(self, method, endpoint, params=None, json=None, timeout=None):
+        if method == "PUT":
+            self.put_calls.append({"endpoint": endpoint, "json": json, "timeout": timeout})
+            if self._put_error is not None:
+                raise self._put_error
+            if self._put_payload is not None:
+                return self._put_payload
+            merged = _autoscaling_payload()
+            if isinstance(json, dict):
+                merged.update(json)
+                merged["status"] = "active" if merged["enabled"] else "disabled"
+            return merged
+        raise AssertionError(f"Unexpected request method: {method}")
 
     def delete(self, endpoint, params=None):
         self.calls.append({"endpoint": endpoint, "params": params})
@@ -118,12 +197,18 @@ def _install(
     team_id: Optional[str] = "team-123",
     connection_payload: Optional[Dict[str, Any]] = None,
     connection_error: Optional[Exception] = None,
+    get_error: Optional[Exception] = None,
+    put_payload: Optional[Dict[str, Any]] = None,
+    put_error: Optional[Exception] = None,
 ) -> _DummyAPIClient:
     monkeypatch.delenv("PRIME_TEAM_ID", raising=False)
     dummy = _DummyAPIClient(
         get_payload=get_payload,
         connection_payload=connection_payload if connection_payload else _connection_payload(),
         connection_error=connection_error,
+        get_error=get_error,
+        put_payload=put_payload,
+        put_error=put_error,
     )
     monkeypatch.setattr("prime_cli.commands.factory_slurm.APIClient", lambda: dummy)
     monkeypatch.setattr("prime_cli.commands.factory_slurm.Config", lambda: _StubConfig(team_id))
@@ -518,3 +603,565 @@ def test_slurm_add_member_non_json_success_body_is_clean_error(
     assert "malformed response body" in output
     assert "ValueError" not in result.output
     assert "Traceback" not in result.output
+
+
+def test_slurm_autoscale_show_table_and_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _autoscaling_payload(
+        events=[
+            _autoscaling_event(),
+            _autoscaling_event(
+                id="evt-2",
+                action="config_updated",
+                reason="enabled",
+                summary="Autoscaling enabled (min 1, max 8, idle window 15m).",
+                fromNodes=4,
+                toNodes=4,
+                addedNodeCount=0,
+                createdAt="2026-12-17T00:00:00Z",
+            ),
+        ]
+    )
+    dummy = _install(monkeypatch, get_payload=payload)
+
+    result = runner.invoke(app, ["factory", "slurm", "autoscale", "job-123"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert dummy.calls == [
+        {"endpoint": "/slurm-clusters/team-123/job-123/autoscaling", "params": None}
+    ]
+    assert not dummy.put_calls
+    assert "Autoscaling: enabled (active)" in output
+    assert "Nodes: 6 current (min 1, max 8, capacity 16)" in output
+    assert "Policy: step +4/-2, idle 15m, cooldown 60s up / 300s down" in output
+    assert "waiting_for_idle_duration" in output
+    assert "0 pending jobs (0 nodes), 2 idle nodes" in output
+    assert "Target nodes: 6" in output
+    assert "scale_up" in output
+    assert "4 -> 6" in output
+    assert "Scaled out from 4 to 6 nodes (+2)." in output
+    assert "config_updated" in output
+
+
+def test_slurm_autoscale_show_disabled_unsupported_and_empty_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _autoscaling_payload(
+        enabled=False,
+        status="unsupported",
+        supported=False,
+        unsupportedReason=(
+            "This cluster was deployed with a fixed worker set; "
+            "autoscaling requires DaemonSet mode."
+        ),
+        clusterCapacityNodes=None,
+        lastEvaluatedAt=None,
+        lastDecision=None,
+        lastDecisionReason=None,
+        lastDecisionSummary=None,
+        lastPendingJobs=None,
+        lastPendingNodes=None,
+        lastUnfitJobs=None,
+        lastIdleNodes=None,
+        lastTargetNodes=None,
+        lastScaleUpAt=None,
+        lastScaleDownAt=None,
+        events=[],
+    )
+    _install(monkeypatch, get_payload=payload)
+
+    result = runner.invoke(app, ["factory", "slurm", "autoscale", "job-123"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert "Autoscaling: disabled (unsupported)" in output
+    assert "Unsupported: This cluster was deployed with a fixed worker set" in output
+    assert "Nodes: 6 current (min 1, max 8)" in output
+    assert "capacity" not in output
+    assert "Autoscaling is disabled." in output
+    assert "No recent scaling events." in output
+
+
+def test_slurm_autoscale_show_json_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _autoscaling_payload(futureField="preserved")
+    _install(monkeypatch, get_payload=payload)
+
+    for flag in (["--json"], ["-o", "json"]):
+        result = runner.invoke(
+            app, ["factory", "slurm", "autoscale", "job-123", *flag], env=TEST_ENV
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == payload
+
+
+def test_slurm_autoscale_full_update_skips_get_and_sends_exact_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dummy = _install(monkeypatch)
+
+    result = runner.invoke(
+        app,
+        [
+            "factory",
+            "slurm",
+            "autoscale",
+            "job-123",
+            "--enable",
+            "--min-nodes",
+            "1",
+            "--max-nodes",
+            "8",
+            "--scale-up-step",
+            "3",
+            "--scale-down-step",
+            "1",
+            "--idle-minutes",
+            "20",
+            "--scale-up-cooldown",
+            "30",
+            "--scale-down-cooldown",
+            "180",
+        ],
+        env=TEST_ENV,
+    )
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert not dummy.calls
+    assert len(dummy.put_calls) == 1
+    assert dummy.put_calls[0]["endpoint"] == "/slurm-clusters/team-123/job-123/autoscaling"
+    assert dummy.put_calls[0]["json"] == {
+        "enabled": True,
+        "minNodes": 1,
+        "maxNodes": 8,
+        "scaleUpStep": 3,
+        "scaleDownStep": 1,
+        "scaleDownIdleMinutes": 20,
+        "scaleUpCooldownSeconds": 30,
+        "scaleDownCooldownSeconds": 180,
+    }
+    assert "Updated autoscaling for job-123" in output
+
+
+def test_slurm_autoscale_update_allows_zero_bounds_and_zero_cooldowns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dummy = _install(monkeypatch)
+
+    result = runner.invoke(
+        app,
+        [
+            "factory",
+            "slurm",
+            "autoscale",
+            "job-123",
+            "--enable",
+            "--min-nodes",
+            "0",
+            "--max-nodes",
+            "0",
+            "--scale-up-cooldown",
+            "0",
+            "--scale-down-cooldown",
+            "0",
+        ],
+        env=TEST_ENV,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert not dummy.calls
+    assert dummy.put_calls[0]["json"] == {
+        "enabled": True,
+        "minNodes": 0,
+        "maxNodes": 0,
+        "scaleUpCooldownSeconds": 0,
+        "scaleDownCooldownSeconds": 0,
+    }
+
+
+def test_slurm_autoscale_partial_update_reads_then_puts_merged_required_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = _autoscaling_payload(enabled=True, minNodes=2, maxNodes=8)
+    dummy = _install(monkeypatch, get_payload=current)
+
+    result = runner.invoke(
+        app,
+        ["factory", "slurm", "autoscale", "job-123", "--disable", "--idle-minutes", "30"],
+        env=TEST_ENV,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert dummy.calls == [
+        {"endpoint": "/slurm-clusters/team-123/job-123/autoscaling", "params": None}
+    ]
+    assert dummy.put_calls[0]["json"] == {
+        "enabled": False,
+        "minNodes": 2,
+        "maxNodes": 8,
+        "scaleDownIdleMinutes": 30,
+    }
+
+
+def test_slurm_autoscale_update_json_keeps_stdout_pure(monkeypatch: pytest.MonkeyPatch) -> None:
+    updated = _autoscaling_payload(enabled=True, minNodes=0, maxNodes=12)
+    dummy = _install(monkeypatch, put_payload=updated)
+
+    result = runner.invoke(
+        app,
+        [
+            "factory",
+            "slurm",
+            "autoscale",
+            "job-123",
+            "--enable",
+            "--min-nodes",
+            "0",
+            "--max-nodes",
+            "12",
+            "--json",
+        ],
+        env=TEST_ENV,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == updated
+    assert not dummy.calls
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_msg"),
+    [
+        (["--min-nodes", "-1"], "--min-nodes must be >= 0"),
+        (["--max-nodes", "-1"], "--max-nodes must be >= 0"),
+        (["--min-nodes", "6", "--max-nodes", "4"], "--max-nodes (4) must be >= --min-nodes (6)"),
+        (["--scale-up-step", "0"], "--scale-up-step must be between 1 and 64"),
+        (["--scale-up-step", "65"], "--scale-up-step must be between 1 and 64"),
+        (["--scale-down-step", "0"], "--scale-down-step must be between 1 and 64"),
+        (["--scale-down-step", "65"], "--scale-down-step must be between 1 and 64"),
+        (["--idle-minutes", "0"], "--idle-minutes must be between 1 and 1440"),
+        (["--idle-minutes", "1441"], "--idle-minutes must be between 1 and 1440"),
+        (["--scale-up-cooldown", "-1"], "--scale-up-cooldown must be between 0 and 86400"),
+        (["--scale-up-cooldown", "86401"], "--scale-up-cooldown must be between 0 and 86400"),
+        (["--scale-down-cooldown", "-1"], "--scale-down-cooldown must be between 0 and 86400"),
+        (["--scale-down-cooldown", "86401"], "--scale-down-cooldown must be between 0 and 86400"),
+    ],
+)
+def test_slurm_autoscale_rejects_invalid_bounds_client_side(
+    monkeypatch: pytest.MonkeyPatch, args: List[str], expected_msg: str
+) -> None:
+    dummy = _install(monkeypatch, get_payload=_autoscaling_payload())
+
+    result = runner.invoke(app, ["factory", "slurm", "autoscale", "job-123", *args], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 1
+    assert expected_msg in output
+    assert not dummy.calls
+    assert not dummy.put_calls
+
+
+def test_slurm_autoscale_partial_update_rejects_merged_min_gt_max(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dummy = _install(monkeypatch, get_payload=_autoscaling_payload(minNodes=2, maxNodes=8))
+
+    too_high_min = runner.invoke(
+        app, ["factory", "slurm", "autoscale", "job-123", "--min-nodes", "10"], env=TEST_ENV
+    )
+    assert too_high_min.exit_code == 1
+    assert "cannot exceed current max nodes (8)" in strip_ansi(too_high_min.output)
+    assert not dummy.put_calls
+
+    too_low_max = runner.invoke(
+        app, ["factory", "slurm", "autoscale", "job-123", "--max-nodes", "1"], env=TEST_ENV
+    )
+    assert too_low_max.exit_code == 1
+    assert "cannot be less than current min nodes (2)" in strip_ansi(too_low_max.output)
+    assert not dummy.put_calls
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_hint"),
+    [
+        (403, "slurm_clusters:read"),
+        (404, "Cluster not found"),
+        (503, "retry"),
+    ],
+)
+def test_slurm_autoscale_read_http_error_hints(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, expected_hint: str
+) -> None:
+    _install(monkeypatch, get_error=APIError("Request failed", status_code=status_code))
+
+    result = runner.invoke(app, ["factory", "slurm", "autoscale", "job-123"], env=TEST_ENV)
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 1
+    assert expected_hint in output
+
+    json_result = runner.invoke(
+        app, ["factory", "slurm", "autoscale", "job-123", "--json"], env=TEST_ENV
+    )
+    assert json_result.exit_code == 1
+    assert json_result.stdout == ""
+    assert expected_hint in strip_ansi(json_result.stderr)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_hints"),
+    [
+        (400, ["0 <= minNodes <= maxNodes", "DaemonSet"]),
+        (403, ["factory:write", "team admin", "self-service"]),
+        (404, ["Cluster not found"]),
+        (409, ["must be running"]),
+        (422, ["Invalid autoscaling parameters"]),
+        (503, ["retry"]),
+    ],
+)
+def test_slurm_autoscale_write_http_error_hints(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, expected_hints: List[str]
+) -> None:
+    _install(monkeypatch, put_error=APIError("Request failed", status_code=status_code))
+
+    result = runner.invoke(
+        app,
+        [
+            "factory",
+            "slurm",
+            "autoscale",
+            "job-123",
+            "--enable",
+            "--min-nodes",
+            "1",
+            "--max-nodes",
+            "8",
+        ],
+        env=TEST_ENV,
+    )
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 1
+    for hint in expected_hints:
+        assert hint in output
+
+    json_result = runner.invoke(
+        app,
+        [
+            "factory",
+            "slurm",
+            "autoscale",
+            "job-123",
+            "--enable",
+            "--min-nodes",
+            "1",
+            "--max-nodes",
+            "8",
+            "--json",
+        ],
+        env=TEST_ENV,
+    )
+    assert json_result.exit_code == 1
+    assert json_result.stdout == ""
+    stderr = strip_ansi(json_result.stderr)
+    for hint in expected_hints:
+        assert hint in stderr
+
+
+def test_slurm_autoscale_partial_update_read_403_mentions_read_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, get_error=APIError("Forbidden", status_code=403))
+
+    result = runner.invoke(
+        app, ["factory", "slurm", "autoscale", "job-123", "--disable"], env=TEST_ENV
+    )
+
+    assert result.exit_code == 1
+    assert "slurm_clusters:read" in strip_ansi(result.output)
+
+
+def test_slurm_autoscale_malformed_and_schema_drift_are_clean_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, get_error=ValueError("bad json"))
+    bad_get = runner.invoke(app, ["factory", "slurm", "autoscale", "job-123"], env=TEST_ENV)
+    assert bad_get.exit_code == 1
+    assert "malformed response body" in strip_ansi(bad_get.output)
+    assert "ValueError" not in bad_get.output
+
+    _install(monkeypatch, get_payload={"enabled": True})
+    drift_get = runner.invoke(
+        app, ["factory", "slurm", "autoscale", "job-123", "--json"], env=TEST_ENV
+    )
+    assert drift_get.exit_code == 1
+    assert drift_get.stdout == ""
+    assert "malformed response body" in strip_ansi(drift_get.stderr)
+
+    _install(monkeypatch, put_error=ValueError("bad json"))
+    bad_put = runner.invoke(
+        app,
+        [
+            "factory",
+            "slurm",
+            "autoscale",
+            "job-123",
+            "--enable",
+            "--min-nodes",
+            "1",
+            "--max-nodes",
+            "8",
+        ],
+        env=TEST_ENV,
+    )
+    assert bad_put.exit_code == 1
+    assert "malformed response body" in strip_ansi(bad_put.output)
+    assert "ValueError" not in bad_put.output
+
+
+def test_slurm_autoscale_no_team_and_escaping(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, get_payload=_autoscaling_payload(), team_id=None)
+    no_team = runner.invoke(
+        app, ["factory", "slurm", "autoscale", "job-123", "--json"], env=TEST_ENV
+    )
+    assert no_team.exit_code == 0, no_team.output
+    assert no_team.stdout == ""
+    assert "prime switch" in strip_ansi(no_team.stderr)
+
+    payload = _autoscaling_payload(
+        status="active[bold]",
+        lastDecision="noop[red]",
+        lastDecisionReason="reason[cyan]",
+        lastDecisionSummary="Waiting [red] on queue",
+        events=[_autoscaling_event(action="scale_up[bold]", summary="Scaled [green] +2")],
+    )
+    _install(monkeypatch, get_payload=payload)
+    escaped = runner.invoke(app, ["factory", "slurm", "autoscale", "job-123"], env=TEST_ENV)
+    output = strip_ansi(escaped.output)
+    assert escaped.exit_code == 0, escaped.output
+    assert "active[bold]" in output
+    assert "Waiting [red] on queue" in output
+    assert "Scaled [green] +2" in output
+
+
+def test_factory_slurm_client_autoscaling_models_and_methods() -> None:
+    dummy = _DummyAPIClient(get_payload=_autoscaling_payload())
+    client = FactorySlurmClient(dummy)  # type: ignore[arg-type]
+
+    raw_get = client.get_autoscaling("team-123", "job-123")
+    parsed = FactorySlurmAutoscaling.model_validate(raw_get)
+    assert parsed.enabled is True
+    assert parsed.min_nodes == 1
+    assert parsed.max_nodes == 8
+    assert parsed.cluster_capacity_nodes == 16
+    assert len(parsed.events) == 1
+    assert isinstance(parsed.events[0], FactorySlurmAutoscalingEvent)
+    assert parsed.events[0].added_node_count == 2
+    assert dummy.calls[0]["endpoint"] == "/slurm-clusters/team-123/job-123/autoscaling"
+
+    raw_put = client.update_autoscaling(
+        "team-123",
+        "job-123",
+        enabled=True,
+        min_nodes=0,
+        max_nodes=4,
+        scale_up_step=2,
+        scale_down_step=1,
+        scale_down_idle_minutes=10,
+        scale_up_cooldown_seconds=30,
+        scale_down_cooldown_seconds=120,
+    )
+    assert FactorySlurmAutoscaling.model_validate(raw_put).max_nodes == 4
+    assert dummy.put_calls[0]["endpoint"] == "/slurm-clusters/team-123/job-123/autoscaling"
+    assert dummy.put_calls[0]["json"] == {
+        "enabled": True,
+        "minNodes": 0,
+        "maxNodes": 4,
+        "scaleUpStep": 2,
+        "scaleDownStep": 1,
+        "scaleDownIdleMinutes": 10,
+        "scaleUpCooldownSeconds": 30,
+        "scaleDownCooldownSeconds": 120,
+    }
+
+    with pytest.raises(ValueError, match="max_nodes"):
+        client.update_autoscaling("team-123", "job-123", enabled=True, min_nodes=5, max_nodes=2)
+
+    with pytest.raises(ValueError, match="enabled must be a boolean"):
+        client.update_autoscaling(
+            "team-123",
+            "job-123",
+            enabled=1,
+            min_nodes=0,
+            max_nodes=2,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValueError, match="min_nodes"):
+        client.update_autoscaling(
+            "team-123",
+            "job-123",
+            enabled=True,
+            min_nodes=True,  # type: ignore[arg-type]
+            max_nodes=2,
+        )
+
+
+def test_slurm_autoscale_team_override_disabled_status_and_unfit_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _autoscaling_payload(
+        enabled=False,
+        status="disabled",
+        lastUnfitJobs=2,
+        events=[],
+    )
+    dummy = _install(monkeypatch, get_payload=payload)
+
+    result = runner.invoke(
+        app,
+        ["factory", "slurm", "autoscale", "job-123", "--team", "team-override"],
+        env=TEST_ENV,
+    )
+    output = strip_ansi(result.output)
+
+    assert result.exit_code == 0, result.output
+    assert dummy.calls == [
+        {"endpoint": "/slurm-clusters/team-override/job-123/autoscaling", "params": None}
+    ]
+    assert "Autoscaling: disabled\n" in output
+    assert "disabled (disabled)" not in output
+    assert "2 over max" in output
+
+
+def test_slurm_autoscale_plain_mode_and_update_malformed_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, get_payload=_autoscaling_payload())
+    plain = runner.invoke(
+        app, ["factory", "slurm", "autoscale", "job-123", "--plain"], env=TEST_ENV
+    )
+    assert plain.exit_code == 0, plain.output
+    assert "Autoscaling: enabled (active)" in plain.output
+    assert "scale_up" in plain.output
+    assert "┌" not in plain.output
+
+    _install(monkeypatch, put_payload={"enabled": True})
+    drift_put = runner.invoke(
+        app,
+        [
+            "factory",
+            "slurm",
+            "autoscale",
+            "job-123",
+            "--enable",
+            "--min-nodes",
+            "1",
+            "--max-nodes",
+            "8",
+            "--json",
+        ],
+        env=TEST_ENV,
+    )
+    assert drift_put.exit_code == 1
+    assert drift_put.stdout == ""
+    assert "malformed response body" in strip_ansi(drift_put.stderr)

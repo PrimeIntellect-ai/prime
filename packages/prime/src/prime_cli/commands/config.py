@@ -146,19 +146,23 @@ def set_api_key(
     config.set_api_key(api_key)
 
     if api_key:
-        # The key's device key: PRIME_DPOP_KEY's, for a key bound to a public
-        # key pasted in the dashboard, else this device's own, which a key
-        # created with "bind on first use" binds to on the request below. An
-        # unbound key ignores the proof.
-        device_key = dpop.load_device_key(api_key)
-        if os.getenv(dpop.DPOP_KEY_ENV_VAR) or device_key is None:
-            dpop.store_device_key(api_key, device_key or dpop.generate_key())
+        # PRIME_DPOP_KEY is kept for a key bound to a public key pasted in the
+        # dashboard; the CLI then signs with it without the variable.
+        if env_key := dpop.env_device_key():
+            dpop.store_device_key(api_key, env_key)
         masked_key = f"{api_key[:6]}***{api_key[-4:]}" if len(api_key) > 10 else "***"
 
         # Try to fetch user id like in login flow
         try:
-            client = APIClient(api_key=api_key)
-            whoami_resp = client.get("/user/whoami")
+            try:
+                whoami_resp = APIClient(api_key=api_key).get("/user/whoami")
+            except APIError as e:
+                # A key created with "bind on first use": this signed retry binds
+                # it to this device. Other keys stay on Bearer.
+                if "binds to the first device" not in str(e):
+                    raise
+                dpop.store_device_key(api_key, dpop.generate_key())
+                whoami_resp = APIClient(api_key=api_key).get("/user/whoami")
             data = whoami_resp.get("data") if isinstance(whoami_resp, dict) else None
             if isinstance(data, dict):
                 user_id = data.get("id")
@@ -166,11 +170,12 @@ def set_api_key(
                     config.set_user_id(user_id, user_name=data.get("name"))
                     config.update_current_environment_file()
         except APIError as e:
-            if "different device key" in str(e):
+            if "bound to a device" in str(e) or "different device key" in str(e):
                 console.print(
-                    "[yellow]This key is bound to a public key pasted in the dashboard."
-                    f" Run this again with {dpop.DPOP_KEY_ENV_VAR} set to its private"
-                    " key, from 'prime auth keygen'.[/yellow]"
+                    "[yellow]This key is bound to another device. If it is bound to a"
+                    f" public key pasted in the dashboard, run this again with"
+                    f" {dpop.DPOP_KEY_ENV_VAR} set to its private key, from"
+                    " 'prime auth keygen'.[/yellow]"
                 )
         except Exception:
             pass

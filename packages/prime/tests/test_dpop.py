@@ -152,24 +152,52 @@ def test_keygen_prints_a_matching_key_pair():
     assert dpop.device_code(key) in result.stderr
 
 
-def test_set_api_key_gives_a_pasted_key_a_device_key(home, monkeypatch):
-    signed_with = []
+class _Platform:
+    """Stands in for /user/whoami: a pending key is refused until signed."""
 
-    class Client:
-        def __init__(self, api_key):
-            signed_with.append(dpop.device_code(dpop.load_device_key(api_key)))
+    def __init__(self, pending):
+        self.pending = pending
+        self.signed_with = []
 
-        def get(self, path):
-            return {"data": {"id": "user-1"}}
+    def client(self, api_key):
+        key = dpop.load_device_key(api_key)
+        platform = self
 
-    monkeypatch.setattr(config_command, "APIClient", Client)
-    env = {"PRIME_DISABLE_VERSION_CHECK": "1"}
-    for _ in range(2):
-        result = CliRunner().invoke(app, ["config", "set-api-key", "pit_pasted"], env=env)
-        assert result.exit_code == 0, result.output
+        class Client:
+            def get(self, path):
+                if platform.pending and key is None:
+                    raise config_command.APIError(
+                        "This key binds to the first device that uses it."
+                    )
+                platform.signed_with.append(key and dpop.device_code(key))
+                return {"data": {"id": "user-1"}}
 
-    first, second = signed_with
-    assert first == second
+        return Client()
+
+
+def test_set_api_key_leaves_an_unbound_key_on_bearer(home, monkeypatch):
+    platform = _Platform(pending=False)
+    monkeypatch.setattr(config_command, "APIClient", platform.client)
+
+    result = CliRunner().invoke(
+        app, ["config", "set-api-key", "pit_plain"], env={"PRIME_DISABLE_VERSION_CHECK": "1"}
+    )
+
+    assert result.exit_code == 0, result.output
+    assert platform.signed_with == [None]
+    assert dpop.load_device_key("pit_plain") is None
+
+
+def test_set_api_key_binds_a_first_use_key_to_this_device(home, monkeypatch):
+    platform = _Platform(pending=True)
+    monkeypatch.setattr(config_command, "APIClient", platform.client)
+
+    result = CliRunner().invoke(
+        app, ["config", "set-api-key", "pit_pending"], env={"PRIME_DISABLE_VERSION_CHECK": "1"}
+    )
+
+    assert result.exit_code == 0, result.output
+    assert platform.signed_with == [dpop.device_code(dpop.load_device_key("pit_pending"))]
 
 
 def test_set_api_key_keeps_a_generated_private_key(home, monkeypatch):

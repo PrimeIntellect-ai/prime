@@ -203,6 +203,10 @@ def show_taskset(
                 escape(release.description or ""),
             )
         console.print(table)
+        # Numbered from 1 without gaps, newest first.
+        older = releases[:RELEASES_SHOWN][-1].release - 1
+        if older:
+            console.print(f"[dim]{older} older. Use --output json for all.[/dim]")
 
 
 def show_release(release: TasksetRelease, tasks: List[ManifestTask], everything: bool) -> None:

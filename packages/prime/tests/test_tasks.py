@@ -136,6 +136,7 @@ def test_a_team_that_is_not_yours(hub, monkeypatch):
     monkeypatch.setenv("PRIME_TEAM_ID", "team-2")
     make("hello")
     assert "isn't one of yours" in run_tasks("push", "hello", ok=False).output
+    assert "OWNER/NAME" in run_tasks("show", "hello", ok=False).output
     assert hub.tasks == {}
 
 
@@ -319,6 +320,21 @@ def test_show_shortens_tables_and_not_json(hub):
         assert "5 more" not in run_tasksets("show", name, "--members").stdout
     assert len(tasksets_json("show", "my-set")["members"]) == 25
     assert len(tasksets_json("show", "my-set@1")["tasks"]) == 25
+
+
+def test_show_says_when_older_releases_are_left_out(hub):
+    make("all", 12)
+    run_tasks("push", "all/t00", "--taskset", "my-set")
+    run_tasksets("release", "my-set")
+    for number in range(1, 10):
+        run_tasks("push", f"all/t{number:02}", "--taskset", "my-set")
+        run_tasksets("release", "my-set")
+    assert "older" not in run_tasksets("show", "my-set").stdout
+    for number in (10, 11):
+        run_tasks("push", f"all/t{number:02}", "--taskset", "my-set")
+        run_tasksets("release", "my-set")
+    assert "2 older. Use --output json for all." in run_tasksets("show", "my-set").stdout
+    assert len(tasksets_json("show", "my-set")["releases"]) == 12
 
 
 def test_a_name_that_is_not_there_explains_owners(hub):

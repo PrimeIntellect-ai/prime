@@ -107,7 +107,8 @@ def _default_owner() -> str:
                     f"at {frontend}/dashboard/team-profile."
                 )
         raise TaskFolderError(
-            "The selected team isn't one of yours. Change it with `prime switch`, or pass --owner."
+            "The selected team isn't one of yours. Change it with `prime switch`, or say whose: "
+            "--owner to push or list, OWNER/NAME for everything else."
         )
     response = api.get("/user/whoami")
     data = response.get("data")

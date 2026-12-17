@@ -2,8 +2,11 @@
 
 import asyncio
 import contextlib
+import contextvars
 import functools
+import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -32,6 +35,7 @@ from typing import (
     Optional,
     Tuple,
     TypeVar,
+    cast,
 )
 
 import aiofiles
@@ -54,7 +58,10 @@ from tenacity import (
     wait_random_exponential,
 )
 
-from ._connectrpc import GOOGLE_PROTOBUF_BINARY_CODEC, raise_if_cancelled
+from ._connectrpc import GOOGLE_PROTOBUF_BINARY_CODEC, drain_stream, raise_if_cancelled
+from ._direct_lan import KEEPALIVE_EXPIRY_SECONDS as DIRECT_LAN_KEEPALIVE_EXPIRY_SECONDS
+from ._direct_lan import DirectLanRoutes
+from ._direct_lan import FallbackTransport as DirectLanFallbackTransport
 from ._polling import (
     CHECKPOINT_POLL_FAST_DELAY,
     CHECKPOINT_POLL_FAST_WINDOW,
@@ -63,14 +70,23 @@ from ._polling import (
     _jittered_poll_delay,
 )
 from .core import APIClient, APIError, AsyncAPIClient
-from .core.client import _RateLimitAwareWait
+from .core.client import (
+    _extract_response_error_fields,
+    _is_retryable_429_response,
+    _RateLimitAwareWait,
+    build_api_error_from_response,
+)
 from .exceptions import (
     BatchStatusUnsupportedError,
     CommandTimeoutError,
     DownloadTimeoutError,
+    ProcessOutputLostError,
+    ReadFileTimeoutError,
     SandboxDiskFullError,
+    SandboxError,
     SandboxFileNotFoundError,
     SandboxFileTooLargeError,
+    SandboxGoneAPIError,
     SandboxImagePullError,
     SandboxNotRunningError,
     SandboxOOMError,
@@ -86,11 +102,13 @@ from .models import (
     BatchSandboxStatusResponse,
     BulkDeleteSandboxRequest,
     BulkDeleteSandboxResponse,
+    CheckpointStorage,
     CommandResponse,
     CreateSandboxRequest,
     DeleteSandboxCheckpointsResponse,
     EgressPolicyStatus,
     FileUploadResponse,
+    GPUAvailability,
     HeaderRule,
     LanNetwork,
     LanNetworkCheckpoint,
@@ -102,6 +120,8 @@ from .models import (
     ReadFileResponse,
     Sandbox,
     SandboxCheckpoint,
+    SandboxErrorContext,
+    SandboxEvent,
     SandboxListResponse,
     SandboxLogsResponse,
     SandboxStatusSnapshot,
@@ -115,14 +135,18 @@ from .rpc_command_session import (
     COMMAND_SESSION_SEND_INPUT_RPC_METHOD,
     COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
     COMMAND_SESSION_START_RPC_METHOD,
+    ReplayCursor,
     build_command_session_connect_request,
     build_command_session_send_input_request,
     build_command_session_send_signal_request,
     build_command_session_start_request,
-    collect_command_session_start_event,
     is_transient_control_fault,
+    parse_command_session_end_info,
+    parse_command_session_start_event,
 )
 from .volumes import AsyncVolumes, Volumes
+
+logger = logging.getLogger(__name__)
 
 # Connection-level errors: request never reached the server, so retry is safe
 # for any HTTP method (including non-idempotent POSTs).
@@ -142,8 +166,7 @@ GATEWAY_CONNECTION_RETRYABLE_EXCEPTIONS = (
 _LIVE_PROCESS_NO_TIMEOUT_MS = 9_999_999_999
 _PROCESS_INPUT_TIMEOUT_MS = 30_000
 _PROCESS_SIGNAL_TIMEOUT_MS = 10_000
-_LIVE_PROCESS_TCP_KEEPALIVE_SECONDS = 15.0
-_LIVE_PROCESS_POOL_IDLE_TIMEOUT_SECONDS = 300.0
+_PLAINTEXT_TCP_KEEPALIVE_SECONDS = 15.0
 
 # Live-process control RPC retry budget (see _execute_process_control_rpc).
 # Worst-case retry horizon: 3 attempts x the 30s stdin RPC timeout plus
@@ -167,9 +190,53 @@ _MEMORY_RESTORE_SHAPE = ("cpu_cores", "memory_gb", "gpu_count", "gpu_type")
 _PAUSE_RESTORABLE_STATES = ("FROZEN", "DURABLE")
 
 
+_MAX_PAUSE_RESUME_AFTER_SECONDS = 14 * 24 * 3600
+
+
 def _validate_timeout(timeout_seconds: float) -> None:
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and greater than zero")
+
+
+def _build_pause_payload(
+    resume_at: Optional[datetime],
+    resume_after_seconds: Optional[int],
+    wake_on_request: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Validate and serialize optional auto-wake arguments for POST /sandbox/{id}/pause."""
+    payload = _build_pause_schedule(resume_at, resume_after_seconds)
+    if wake_on_request:
+        payload = {**(payload or {}), "wake_on_request": True}
+    return payload
+
+
+def _build_pause_schedule(
+    resume_at: Optional[datetime],
+    resume_after_seconds: Optional[int],
+) -> Optional[Dict[str, Any]]:
+    if resume_at is not None and resume_after_seconds is not None:
+        raise ValueError("Specify at most one of resume_at or resume_after_seconds, not both")
+    if resume_after_seconds is not None:
+        if (
+            isinstance(resume_after_seconds, bool)
+            or not isinstance(resume_after_seconds, int)
+            or resume_after_seconds < 1
+            or resume_after_seconds > _MAX_PAUSE_RESUME_AFTER_SECONDS
+        ):
+            raise ValueError(
+                f"resume_after_seconds must be an integer between 1 and "
+                f"{_MAX_PAUSE_RESUME_AFTER_SECONDS}"
+            )
+        return {"resume_after_seconds": resume_after_seconds}
+    if resume_at is not None:
+        if (
+            not isinstance(resume_at, datetime)
+            or resume_at.tzinfo is None
+            or resume_at.utcoffset() is None
+        ):
+            raise ValueError("resume_at must be a timezone-aware datetime")
+        return {"resume_at": resume_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
+    return None
 
 
 def _validate_fork_arguments(
@@ -221,6 +288,8 @@ def _ignored_lan_rules(network_id: str, deleted: bool) -> APIError:
 
 _BACKGROUND_JOB_LAUNCH_TIMEOUT_SECONDS = 30
 _SANDBOX_ERROR_CONTEXT_TIMEOUT_SECONDS = 10.0
+# Transport-failure diagnosis: one short attempt, so a gateway incident is not amplified.
+_TRANSPORT_ERROR_CONTEXT_TIMEOUT_SECONDS = 5.0
 
 _RequestMessage = TypeVar("_RequestMessage", bound=Message)
 _ResponseMessage = TypeVar("_ResponseMessage", bound=Message)
@@ -421,13 +490,150 @@ def _canonical_uuid_key() -> str:
     return str(uuid.uuid4())
 
 
-def _live_process_transport() -> HTTPTransport:
+# execute_command re-attaches a dropped stream at most this many times per call.
+_EXEC_MAX_REATTACHES = 8
+_EXEC_REATTACH_BACKOFF_SECONDS = 0.5
+_EXEC_REATTACH_MAX_DELAY_SECONDS = 30
+# Link faults a dropped command stream re-attaches after. Any other code is a
+# definitive answer (auth, quota, invalid request) and is raised as before.
+_EXEC_REATTACH_CODES = frozenset({Code.INTERNAL, Code.UNAVAILABLE, Code.UNKNOWN})
+# Codes that may mean the sandbox itself went away: once re-attaching gives up,
+# these are checked against the sandbox's state before being raised.
+_EXEC_TRANSPORT_FAILURE_CODES = _EXEC_REATTACH_CODES | {Code.ABORTED, Code.FAILED_PRECONDITION}
+
+
+class _ExecSession:
+    """One execute_command run as an idempotent command session.
+
+    Start carries a session_uuid, so re-sending it before the StartEvent
+    attaches to the process instead of spawning a second one. After the
+    StartEvent a dropped stream re-attaches with Connect from the last output
+    sequence; sandboxd replays retained output and the exit status.
+    """
+
+    def __init__(
+        self,
+        sandbox_id: str,
+        command: str,
+        working_dir: Optional[str],
+        env: Optional[Dict[str, str]],
+        user: Optional[str],
+        timeout: int,
+    ) -> None:
+        self.sandbox_id = sandbox_id
+        self.uuid = _canonical_uuid_key()
+        self.start = build_command_session_start_request(
+            command=command,
+            working_dir=working_dir,
+            env=env,
+            user=user,
+            session_uuid=self.uuid,
+            after_sequence=0,
+        )
+        self.deadline = time.monotonic() + timeout
+        self.cursor = ReplayCursor(sandbox_id)
+        self.stdout = bytearray()
+        self.stderr = bytearray()
+        self.started = False
+        self.reattaches = 0
+
+    def next_call(self) -> Tuple[Message, MethodInfo[Any, Any], int]:
+        """The next attempt's request, method, and remaining deadline in ms."""
+        remaining_ms = int((self.deadline - time.monotonic()) * 1000)
+        if self.started:
+            request = build_command_session_connect_request(
+                session_uuid=self.uuid, after_sequence=self.cursor.sequence
+            )
+            return request, COMMAND_SESSION_CONNECT_RPC_METHOD, remaining_ms
+        return self.start, COMMAND_SESSION_START_RPC_METHOD, remaining_ms
+
+    def feed(self, response: Message) -> Optional[CommandResponse]:
+        """Consume one stream event; returns the result once the process exits."""
+        if not self.cursor.accept(response):
+            return None
+        event = parse_command_session_start_event(response)
+        if event is None:
+            return None
+        kind, value = event
+        if kind == "start":
+            self.started = True
+        elif kind == "stdout":
+            self.stdout.extend(cast(bytes, value))
+        elif kind == "stderr":
+            self.stderr.extend(cast(bytes, value))
+        elif kind == "end":
+            end_info = parse_command_session_end_info(response)
+            truncated = bool(end_info and end_info.output_truncated)
+            stderr = self.stderr.decode("utf-8", errors="replace")
+            return CommandResponse(
+                stdout=self.stdout.decode("utf-8", errors="replace"),
+                stderr=_append_truncation_notice(stderr) if truncated else stderr,
+                exit_code=cast(int, value),
+                kill_cause=end_info.kill_cause if end_info else None,
+                status=end_info.status if end_info else None,
+                output_truncated=truncated,
+            )
+        return None
+
+    def reauth(self, error: ConnectError) -> None:
+        """A 401 drops the stream too: after the StartEvent it is an interruption."""
+        if self.started:
+            self.cursor.interrupt(error)
+
+    def reattach_delay(self, error: Optional[BaseException]) -> float:
+        """Record a dropped stream (None: ended without an exit event) and return
+        the backoff before re-attaching, or raise when it cannot be recovered."""
+        if isinstance(error, ConnectError) and error.code in (Code.OUT_OF_RANGE, Code.DATA_LOSS):
+            raise ProcessOutputLostError(
+                f"sandbox {self.sandbox_id}: command output replay unavailable: {error.message}",
+                sandbox_id=self.sandbox_id,
+            ) from error
+        # pyqwest transport faults surface as ConnectError, so other exceptions are bugs.
+        link_fault = error is None or (
+            isinstance(error, ConnectError) and error.code in _EXEC_REATTACH_CODES
+        )
+        if not link_fault or self.reattaches >= _EXEC_MAX_REATTACHES:
+            sid = self.sandbox_id
+            if error is None:
+                raise APIError(
+                    f"Command stream ended without exit code (sandbox {sid})", sandbox_id=sid
+                )
+            if isinstance(error, ConnectError):
+                raise APIError(
+                    f"Connect RPC failed ({error.code.value}): {error.message}",
+                    code=error.code.value,
+                    sandbox_id=sid,
+                ) from error
+            raise APIError(
+                f"Request failed: {error.__class__.__name__}: {error}", sandbox_id=sid
+            ) from error
+        self.cursor.interrupt(error)
+        self.reattaches += 1
+        logger.warning(
+            "command stream dropped (%s); re-attaching %d/%d",
+            error or "ended without an exit event",
+            self.reattaches,
+            _EXEC_MAX_REATTACHES,
+        )
+        return min(
+            _EXEC_REATTACH_BACKOFF_SECONDS * 2 ** (self.reattaches - 1),
+            _EXEC_REATTACH_MAX_DELAY_SECONDS,
+        )
+
+
+def _plaintext_transport() -> HTTPTransport:
+    # Plaintext endpoints (sandboxd over the sandbox LAN, local stacks) speak
+    # HTTP/1.1, one request per connection, so a single transport carries any
+    # number of concurrent streams without the gateway's HTTP/2 stream cap.
+    # conduitd authorizes every new LAN connection with a gateway round trip,
+    # so idle connections stay pooled as long as direct LAN keeps them.
     # A bare HTTPTransport carries no trust roots on some pyqwest versions
-    # (only the default singleton does), so pass certifi's bundle explicitly.
+    # (only the default singleton does), so pass certifi's bundle explicitly:
+    # a process that fell back from the LAN reconnects through the gateway.
     return HTTPTransport(
         tls_ca_cert=_ca_bundle(),
-        tcp_keepalive_interval=_LIVE_PROCESS_TCP_KEEPALIVE_SECONDS,
-        pool_idle_timeout=_LIVE_PROCESS_POOL_IDLE_TIMEOUT_SECONDS,
+        tcp_keepalive_interval=_PLAINTEXT_TCP_KEEPALIVE_SECONDS,
+        pool_idle_timeout=DIRECT_LAN_KEEPALIVE_EXPIRY_SECONDS,
     )
 
 
@@ -447,8 +653,8 @@ def _is_tls_gateway(base_url: str) -> bool:
 
 def _command_transport() -> HTTPTransport:
     # Pinned HTTP/2: under ALPN a burst on a cold transport races the upgrade and
-    # fails requests with "ALPN upgraded to HTTP/2". Plaintext gateways (local
-    # stacks) bypass the pool, since pinned HTTP/2 there would mean h2c.
+    # fails requests with "ALPN upgraded to HTTP/2". Plaintext endpoints bypass
+    # the pool, since pinned HTTP/2 there would mean h2c.
     return HTTPTransport(tls_ca_cert=_ca_bundle(), http_version=HTTPVersion.HTTP2)
 
 
@@ -488,10 +694,12 @@ def _lease_command_client(
     pool: _CommandTransportPool[_PooledClient],
     leases: contextlib.ExitStack,
     base_url: str,
+    plaintext: Optional[_PooledClient] = None,
 ) -> Optional[_PooledClient]:
-    """Lease a pooled command client for TLS gateways; plaintext uses the default."""
+    """Lease a pooled command client for TLS gateways; plaintext uses ``plaintext``,
+    or the default client when None."""
     if not _is_tls_gateway(base_url):
-        return None
+        return plaintext
     return leases.enter_context(pool.lease())
 
 
@@ -1674,12 +1882,14 @@ def _is_retryable_gateway_error(exc: BaseException) -> bool:
     if isinstance(exc, GATEWAY_IDEMPOTENT_RETRYABLE_EXCEPTIONS):
         return True
     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
-        return True
+        return _is_retryable_429_response(exc.response)
     if (
         isinstance(exc, httpx.HTTPStatusError)
         and exc.response.status_code in RETRYABLE_5XX_STATUSES
     ):
-        if _is_gateway_sandbox_not_found(exc.response):
+        if _is_gateway_sandbox_not_found(exc.response) or _is_gateway_sandbox_shutting_down(
+            exc.response
+        ):
             return False
         return True
     return False
@@ -1785,9 +1995,11 @@ def _is_retryable_read_file_error(exc: BaseException) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         if status == 429:
-            return True
+            return _is_retryable_429_response(exc.response)
         if status == 408 or status in RETRYABLE_5XX_STATUSES:
-            if _is_gateway_sandbox_not_found(exc.response):
+            if _is_gateway_sandbox_not_found(exc.response) or _is_gateway_sandbox_shutting_down(
+                exc.response
+            ):
                 return False
             return True
     return False
@@ -1795,7 +2007,7 @@ def _is_retryable_read_file_error(exc: BaseException) -> bool:
 
 def _is_retryable_gateway_post_error(exc: BaseException) -> bool:
     return isinstance(exc, GATEWAY_CONNECTION_RETRYABLE_EXCEPTIONS) or (
-        isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429
+        isinstance(exc, httpx.HTTPStatusError) and _is_retryable_429_response(exc.response)
     )
 
 
@@ -1851,12 +2063,63 @@ def _is_transient_exec_error(exc: BaseException) -> bool:
 # mkdir-guarded launch. A day-long rollout polls thousands of times, so one gateway
 # or node-ingress blip must not end it. Timeouts and sandbox-gone errors are not
 # APIErrors caused by a transient ConnectError and are never retried here.
-_transient_exec_retry = retry(
+_transient_exec_retry_policy = retry(
     retry=retry_if_exception(_is_transient_exec_error),
     stop=stop_after_delay(120),
     wait=wait_random_exponential(multiplier=1, min=1, max=15),
     reraise=True,
 )
+# Set while _transient_exec_retry runs attempts: transport failures skip the /error-context
+# lookup, and the wrapper does it once after the last attempt fails.
+_transport_lookup_deferred: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_transport_lookup_deferred", default=False
+)
+
+
+def _transient_exec_retry(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Apply the transient-exec retry policy; diagnose the sandbox once on final failure.
+
+    ``fn`` is a bound ``execute_command`` or a client method taking ``(self, sandbox_id, ...)``.
+    """
+    retrying = _transient_exec_retry_policy(fn)
+
+    def owner_and_sandbox(args: tuple) -> tuple:
+        owner = getattr(fn, "__self__", None)
+        return (owner, args[0]) if owner is not None else (args[0], args[1])
+
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            token = _transport_lookup_deferred.set(True)
+            try:
+                return await retrying(*args, **kwargs)
+            except APIError as e:
+                if not _is_transient_exec_error(e):
+                    raise
+                failure = e
+            finally:
+                _transport_lookup_deferred.reset(token)
+            client, sandbox_id = owner_and_sandbox(args)
+            await client._handle_transport_failure(sandbox_id, failure)
+
+        return async_wrapper
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        token = _transport_lookup_deferred.set(True)
+        try:
+            return retrying(*args, **kwargs)
+        except APIError as e:
+            if not _is_transient_exec_error(e):
+                raise
+            failure = e
+        finally:
+            _transport_lookup_deferred.reset(token)
+        client, sandbox_id = owner_and_sandbox(args)
+        client._handle_transport_failure(sandbox_id, failure)
+
+    return wrapper
 
 
 _ENV_VAR_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1984,29 +2247,98 @@ def _sandbox_to_status_snapshot(sandbox: Sandbox) -> SandboxStatusSnapshot:
     )
 
 
+_PLACEMENT_FAILED_MESSAGE = "No capacity was available to start this sandbox. Retry later."
+_PLATFORM_FAILURE_MESSAGE = (
+    "The sandbox failed because of a platform failure, not the sandbox. Retry with a new sandbox."
+)
+_PLATFORM_INTERRUPTED_MESSAGE = "The sandbox was interrupted by a platform failure."
+_SANDBOX_EXITED_MESSAGE = "The sandbox exited unexpectedly."
+
+_ERROR_TYPE_MESSAGES: Dict[str, str] = {
+    "PLACEMENT_FAILED": _PLACEMENT_FAILED_MESSAGE,
+    "INVALID_REQUEST": "The sandbox configuration or secret reference is invalid.",
+    "IMAGE_BUILD_FAILED": "The VM image build or conversion failed.",
+    "IMAGE_UNBOOTABLE": "The VM image could not boot (missing init or guest never became healthy).",
+    "DISK_GROW_FAILED": "Failed to expand the sandbox root filesystem. Retry.",
+    "CHECKPOINT_RESTORE_FAILED": "Failed to restore the sandbox from its checkpoint. Retry.",
+    "GPU_SETUP_FAILED": "Guest GPU setup or initialization failed. Retry.",
+    "START_COMMAND_FAILED": "The sandbox start command exited with a non-zero exit code.",
+    "OOM_KILLED": (
+        "The sandbox ran out of memory. Consider requesting more memory or reducing memory usage."
+    ),
+    "GUEST_SHUTDOWN": "The guest VM shut down cleanly from inside the sandbox.",
+    "GUEST_CRASHED": "The guest VM crashed unexpectedly. Retry with a new sandbox.",
+    "SANDBOX_UNRESPONSIVE": "The sandbox stopped responding and was terminated.",
+    "PLATFORM_FAILURE": _PLATFORM_FAILURE_MESSAGE,
+    "TIMEOUT": "The sandbox exceeded its maximum runtime and was terminated.",
+    "IDLE_TIMEOUT": "The sandbox exceeded its idle timeout and was terminated.",
+    "CREATE_FAILED": "The sandbox failed during creation.",
+    "INTERNAL": "An internal platform error occurred while running the sandbox.",
+    "PREEMPTED": (
+        "The spot sandbox was preempted to make room for an on-demand GPU sandbox. "
+        "Retry with a new sandbox."
+    ),
+    # Legacy error codes still stored on older sandboxes
+    "PLACEMENT_UNSATISFIABLE": _PLACEMENT_FAILED_MESSAGE,
+    "PLACEMENT_NO_CAPACITY": _PLACEMENT_FAILED_MESSAGE,
+    "PLACEMENT_TIMEOUT": _PLACEMENT_FAILED_MESSAGE,
+    "NODE_FAILURE": _PLATFORM_FAILURE_MESSAGE,
+    "IMAGE_PULL_FAILED": "The sandbox failed to start due to image pull failure.",
+    "PROVISIONING_FAILED": "The sandbox failed during provisioning.",
+    "VM_SANDBOX_PROVISIONING_FAILED": "The VM sandbox failed during provisioning.",
+    "VM_SANDBOX_CREATION_FAILED": "The VM sandbox failed during creation.",
+    "UNREACHABLE": "The sandbox became unreachable.",
+    "PAUSE_FAILED": "The sandbox failed to pause.",
+    "RESUME_FAILED": "The sandbox failed to resume.",
+}
+
+_TERMINATION_REASON_MESSAGES: Dict[str, str] = {
+    "user_deleted": "The sandbox was deleted by the user.",
+    "timeout": "The sandbox reached its lifetime timeout.",
+    "idle_timeout": "The sandbox reached its idle timeout.",
+    "start_command_exited": "The sandbox's start command exited.",
+    "sandbox_exited": _SANDBOX_EXITED_MESSAGE,
+    "platform_interrupted": _PLATFORM_INTERRUPTED_MESSAGE,
+    "create_failed": "The sandbox failed to start.",
+    "gang_rollback": "The sandbox was rolled back because another gang member failed.",
+    "admin": "The sandbox was terminated by an administrator.",
+    "platform_cancelled": "The sandbox was cancelled by the platform.",
+    # Legacy reasons still stored on older sandboxes
+    "vm_died": _SANDBOX_EXITED_MESSAGE,
+    "node_lost": _PLATFORM_INTERRUPTED_MESSAGE,
+    "node_drained": _PLATFORM_INTERRUPTED_MESSAGE,
+}
+
+_OUTPUT_TRUNCATED_NOTICE = "[output truncated: command output exceeded buffer limit]"
+
+
 def _build_terminated_message(command: str, ctx: dict) -> str:
-    """Build helpful error message for terminated sandbox."""
+    """Build helpful error message for terminated or non-running sandbox."""
     cmd_preview = command[:50] + "..." if len(command) > 50 else command
-    parts = [f"Command '{cmd_preview}' failed: sandbox is no longer running."]
+    status = ctx.get("status")
+    if status == "PAUSED":
+        parts = [f"Command '{cmd_preview}' failed: sandbox is paused."]
+    else:
+        parts = [f"Command '{cmd_preview}' failed: sandbox is no longer running."]
 
     error_type = ctx.get("error_type")
     error_message = ctx.get("error_message")
-    status = ctx.get("status")
+    termination_reason = ctx.get("termination_reason")
+    exit_code = ctx.get("exit_code")
 
-    if error_type == "OOM_KILLED":
-        parts.append("The sandbox ran out of memory.")
-        parts.append("Consider requesting more memory or reducing memory usage.")
-    elif error_type == "SANDBOX_UNRESPONSIVE":
-        parts.append("The sandbox stopped responding and was terminated.")
-    elif error_type == "NODE_FAILURE":
-        parts.append("The sandbox's host failed; this was not caused by the sandbox.")
-        parts.append("Retry with a new sandbox.")
-    elif error_type == "TIMEOUT":
-        parts.append("The sandbox exceeded its maximum runtime and was terminated.")
-    elif error_type == "IMAGE_PULL_FAILED":
-        parts.append("The sandbox failed to start due to image pull failure.")
+    if error_type and error_type in _ERROR_TYPE_MESSAGES:
+        parts.append(_ERROR_TYPE_MESSAGES[error_type])
+    elif termination_reason and termination_reason in _TERMINATION_REASON_MESSAGES:
+        parts.append(_TERMINATION_REASON_MESSAGES[termination_reason])
     elif status == "TERMINATED":
         parts.append("The sandbox was terminated.")
+    elif status == "PAUSED":
+        parts.append("Resume the sandbox before running commands.")
+    elif status:
+        parts.append(f"Current status: {status}.")
+
+    if exit_code is not None:
+        parts.append(f"(exit code {exit_code})")
 
     if error_message:
         parts.append(f"Details: {error_message}")
@@ -2015,8 +2347,8 @@ def _build_terminated_message(command: str, ctx: dict) -> str:
 
 
 def _is_gateway_sandbox_not_found(response: Optional[httpx.Response]) -> bool:
-    """Return True when gateway indicates target sandbox no longer exists."""
-    if response is None or response.status_code != 502:
+    """Return True when gateway indicates target sandbox no longer exists (502 or 404)."""
+    if response is None or response.status_code not in (404, 502):
         return False
 
     try:
@@ -2041,21 +2373,52 @@ def _is_gateway_sandbox_terminated(response: httpx.Response) -> bool:
     return isinstance(body, dict) and body.get("error") == "sandbox_terminated"
 
 
+def _is_gateway_sandbox_shutting_down(response: Optional[httpx.Response]) -> bool:
+    """Return True when the service reports the sandbox is shutting down (HTTP 503)."""
+    if response is None or response.status_code != 503:
+        return False
+    try:
+        body = response.json()
+    except Exception:
+        return False
+    if not isinstance(body, dict):
+        return False
+    err = body.get("error")
+    if isinstance(err, str):
+        return err == "sandbox_shutting_down" or err.lower() == "sandbox is shutting down"
+    if isinstance(err, dict):
+        return err.get("code") == "sandbox_shutting_down"
+    return False
+
+
+def _attach_lookup_note(exc: BaseException, ctx: dict) -> None:
+    """Attach /error-context lookup failure as a note instead of swallowing it."""
+    lookup_error = ctx.get("_lookup_error")
+    if lookup_error and hasattr(exc, "add_note"):  # add_note is Python 3.11+
+        exc.add_note(f"Note: failed to fetch sandbox error-context: {lookup_error}")
+
+
 def _raise_sandbox_gone(
     sandbox_id: str,
     ctx: dict,
     cause: BaseException,
     command: Optional[str] = None,
+    api_error: bool = False,
 ) -> NoReturn:
-    """Raise SandboxNotRunningError for a sandbox that is terminated or gone from its node."""
-    ctx["status"] = "TERMINATED"
-    if not ctx.get("error_type"):
-        ctx["error_type"] = "SANDBOX_NOT_FOUND"
+    """Raise SandboxNotRunningError for a sandbox that is terminated or gone."""
+    if not ctx.get("status") or ctx.get("status") == "RUNNING":
+        ctx["status"] = "TERMINATED"
     if not ctx.get("error_message"):
-        ctx["error_message"] = (
-            "Sandbox is terminated or no longer present on its node. Please create a new sandbox."
-        )
-    _raise_not_running_error(sandbox_id, ctx, command=command, cause=cause)
+        reason = ctx.get("termination_reason")
+        if reason and reason in _TERMINATION_REASON_MESSAGES:
+            ctx["error_message"] = _TERMINATION_REASON_MESSAGES[reason]
+        elif reason:
+            ctx["error_message"] = f"Sandbox was terminated ({reason})."
+        else:
+            ctx["error_message"] = (
+                "Sandbox is terminated and no longer running. Please create a new sandbox."
+            )
+    _raise_not_running_error(sandbox_id, ctx, command=command, cause=cause, api_error=api_error)
 
 
 def _parse_local_forwards(body: Dict[str, Any]) -> List[LocalhostForward]:
@@ -2067,9 +2430,26 @@ def _raise_local_forwards_error(sandbox_id: str, error: httpx.HTTPStatusError) -
     if status == 404:
         raise APIError(
             f"Sandbox {sandbox_id} does not support localhost forwards; "
-            "recreate the sandbox to use them"
+            "recreate the sandbox to use them",
+            status_code=404,
+            sandbox_id=sandbox_id,
+            request_id=error.response.headers.get("x-request-id") or None,
         ) from error
-    raise APIError(f"Localhost forwards failed (HTTP {status}): {error.response.text}") from error
+    raise build_api_error_from_response(
+        error.response,
+        fallback_error=error,
+        prefix=f"Localhost forwards failed for sandbox {sandbox_id}",
+    ) from error
+
+
+def _is_http_status(error: BaseException, *codes: int) -> bool:
+    """Structured HTTP status check with legacy string fallback for bare APIErrors."""
+    if not isinstance(error, APIError):
+        return False
+    if error.status_code is not None:
+        return error.status_code in codes
+    text = str(error)
+    return any(f"HTTP {code}" in text for code in codes)
 
 
 # A platform without POST /sandbox/{id}/snapshot answers FastAPI's bare route error.
@@ -2078,7 +2458,13 @@ _SNAPSHOT_ROUTE_MISSING = ("HTTP 404: Not Found", "HTTP 405: Method Not Allowed"
 
 def _snapshot_route_missing(error: BaseException) -> bool:
     """Whether a snapshot request failed only because the platform lacks the endpoint."""
-    return isinstance(error, APIError) and str(error) in _SNAPSHOT_ROUTE_MISSING
+    if not isinstance(error, APIError):
+        return False
+    if error.status_code == 405:
+        return True
+    if error.status_code == 404 and (error.message or "").strip() == "Not Found":
+        return True
+    return str(error) in _SNAPSHOT_ROUTE_MISSING
 
 
 def _error_with_hint(error: BaseException, hint: str) -> BaseException:
@@ -2095,7 +2481,11 @@ _LIFECYCLE_FAILURES = {"PAUSED": "PAUSE_FAILED", "RUNNING": "RESUME_FAILED"}
 
 
 def _is_rate_limited(error: Exception) -> bool:
-    return isinstance(error, APIError) and str(error).startswith("HTTP 429")
+    if not isinstance(error, APIError):
+        return False
+    if error.status_code is not None:
+        return error.status_code == 429 and error.retryable is not False
+    return str(error).startswith("HTTP 429") or "Too Many Requests" in str(error)
 
 
 def _reached_lifecycle_status(sandbox_id: str, sandbox: SandboxStatusSnapshot, status: str) -> bool:
@@ -2103,7 +2493,7 @@ def _reached_lifecycle_status(sandbox_id: str, sandbox: SandboxStatusSnapshot, s
     if sandbox.status == status:
         return True
     if sandbox.error_type == _LIFECYCLE_FAILURES[status]:
-        raise RuntimeError(
+        raise SandboxError(
             f"Sandbox {sandbox_id} did not reach {status} ({sandbox.error_type}): "
             f"{sandbox.error_message or 'no error details'}"
         )
@@ -2114,6 +2504,8 @@ def _reached_lifecycle_status(sandbox_id: str, sandbox: SandboxStatusSnapshot, s
                 "status": sandbox.status,
                 "error_type": sandbox.error_type,
                 "error_message": sandbox.error_message,
+                "exit_code": sandbox.exit_code,
+                "termination_reason": sandbox.termination_reason,
             },
         )
     return False
@@ -2129,31 +2521,134 @@ def _raise_not_running_error(
     ctx: dict,
     command: str | None = None,
     cause: BaseException | None = None,
+    api_error: bool = False,
 ) -> NoReturn:
-    """Raise appropriate SandboxNotRunningError subclass based on error_type."""
+    """Raise appropriate SandboxNotRunningError subclass based on error_type.
+
+    ``api_error`` marks paths that raised APIError before: the generic case then
+    raises SandboxGoneAPIError, which ``except APIError`` still catches.
+    """
     error_type = ctx.get("error_type")
+    error_message = ctx.get("error_message")
+    exit_code = ctx.get("exit_code")
+    termination_reason = ctx.get("termination_reason")
+    request_id = ctx.get("request_id")
     status = ctx.get("status")
 
     if command:
         message = _build_terminated_message(command, ctx)
-    elif ctx.get("error_message"):
-        message = f"Sandbox {sandbox_id} failed ({error_type}): {ctx['error_message']}"
+    elif error_message and error_type:
+        message = f"Sandbox {sandbox_id} failed ({error_type}): {error_message}"
+    elif error_message and status:
+        message = f"Sandbox {sandbox_id} is not running (status={status}): {error_message}"
+    elif error_message:
+        message = f"Sandbox {sandbox_id} is not running: {error_message}"
+    elif error_type and error_type in _ERROR_TYPE_MESSAGES:
+        message = f"Sandbox {sandbox_id} failed ({error_type}): {_ERROR_TYPE_MESSAGES[error_type]}"
+    elif termination_reason:
+        reason_text = _TERMINATION_REASON_MESSAGES.get(termination_reason, termination_reason)
+        message = (
+            f"Sandbox {sandbox_id} is not running (status={status or 'TERMINATED'}): {reason_text}"
+        )
     else:
         message = None
 
-    kwargs = {"command": command, "message": message}
+    kwargs: dict[str, Any] = {
+        "command": command,
+        "message": message,
+        "error_message": error_message,
+        "exit_code": exit_code,
+        "termination_reason": termination_reason,
+        "request_id": request_id,
+    }
     if error_type == "OOM_KILLED":
-        exc = SandboxOOMError(sandbox_id, status, error_type, **kwargs)
+        exc: SandboxNotRunningError = SandboxOOMError(sandbox_id, status, error_type, **kwargs)
     elif error_type == "TIMEOUT":
         exc = SandboxTimeoutError(sandbox_id, status, error_type, **kwargs)
     elif error_type == "IMAGE_PULL_FAILED":
         exc = SandboxImagePullError(sandbox_id, status, error_type, **kwargs)
+    elif api_error:
+        exc = SandboxGoneAPIError(sandbox_id, status, error_type, **kwargs)
     else:
         exc = SandboxNotRunningError(sandbox_id, status, error_type, **kwargs)
 
+    _attach_lookup_note(exc, ctx)
     if cause:
         raise exc from cause
     raise exc
+
+
+def _resolve_transport_error(
+    sandbox_id: str,
+    ctx: dict,
+    original_error: BaseException,
+    *,
+    command: Optional[str] = None,
+    attempts: int = 1,
+) -> BaseException:
+    """Shared transport-failure resolver using one /error-context snapshot.
+
+    If the sandbox is no longer RUNNING, returns a SandboxNotRunningError carrying
+    the structured error context. Otherwise returns ``original_error`` enriched
+    with sandbox_id, attempt count, and any /error-context lookup failure note.
+    """
+    status = ctx.get("status")
+    if status is not None and status != "RUNNING":
+        try:
+            _raise_not_running_error(
+                sandbox_id, ctx, command=command, cause=original_error, api_error=True
+            )
+        except SandboxNotRunningError as exc:
+            return exc
+
+    msg = str(original_error)
+    extras: list[str] = []
+    if sandbox_id not in msg:
+        extras.append(f"sandbox_id={sandbox_id}")
+    if attempts > 1 and f"{attempts} attempt" not in msg:
+        extras.append(f"attempts={attempts}")
+    if extras:
+        original_error.args = (f"{msg} ({', '.join(extras)})",)
+    if isinstance(original_error, APIError) and original_error.sandbox_id is None:
+        original_error.sandbox_id = sandbox_id
+    _attach_lookup_note(original_error, ctx)
+    return original_error
+
+
+def _parse_error_context_payload(response: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": response.get("status"),
+        "error_type": response.get("errorType") or response.get("error_type"),
+        "error_message": response.get("errorMessage") or response.get("error_message"),
+        "exit_code": (
+            response.get("exitCode")
+            if response.get("exitCode") is not None
+            else response.get("exit_code")
+        ),
+        "termination_reason": (
+            response.get("terminationReason") or response.get("termination_reason")
+        ),
+        "fault": response.get("fault"),
+        "retryable": response.get("retryable"),
+        "request_id": response.get("requestId") or response.get("request_id"),
+    }
+
+
+def _append_truncation_notice(stderr_text: str) -> str:
+    if _OUTPUT_TRUNCATED_NOTICE in stderr_text:
+        return stderr_text
+    if stderr_text and not stderr_text.endswith("\n"):
+        return f"{stderr_text}\n{_OUTPUT_TRUNCATED_NOTICE}\n"
+    return f"{stderr_text}{_OUTPUT_TRUNCATED_NOTICE}\n"
+
+
+def _format_bulk_failure(snapshot: SandboxStatusSnapshot) -> str:
+    parts = [f"{snapshot.sandbox_id}: {snapshot.status.value}"]
+    if snapshot.error_type:
+        parts.append(f"({snapshot.error_type})")
+    if snapshot.error_message:
+        parts.append(f"- {snapshot.error_message}")
+    return " ".join(parts)
 
 
 def _auth_refresh_cutoff(auth_info: Dict[str, Any]) -> datetime:
@@ -2651,6 +3146,7 @@ class SandboxClient:
         self,
         sandbox_id: str,
         timeout: float = _SANDBOX_ERROR_CONTEXT_TIMEOUT_SECONDS,
+        retries: bool = True,
     ) -> dict:
         """Fetch sandbox error context from the lightweight server endpoint."""
         try:
@@ -2658,14 +3154,88 @@ class SandboxClient:
                 "GET",
                 f"/sandbox/{sandbox_id}/error-context",
                 timeout=timeout,
+                retries=retries,
             )
+            return _parse_error_context_payload(response)
+        except Exception as exc:
             return {
-                "status": response.get("status"),
-                "error_type": response.get("errorType") or response.get("error_type"),
-                "error_message": response.get("errorMessage") or response.get("error_message"),
+                "status": None,
+                "error_type": None,
+                "error_message": None,
+                "exit_code": None,
+                "termination_reason": None,
+                "fault": None,
+                "retryable": None,
+                "request_id": getattr(exc, "request_id", None),
+                "_lookup_error": exc.__class__.__name__,
             }
-        except Exception:
-            return {"status": None, "error_type": None, "error_message": None}
+
+    def get_error_context(
+        self,
+        sandbox_id: str,
+        timeout: float = _SANDBOX_ERROR_CONTEXT_TIMEOUT_SECONDS,
+    ) -> SandboxErrorContext:
+        """Get structured error context for a sandbox (including archived sandboxes)."""
+        response = self.client.request(
+            "GET",
+            f"/sandbox/{sandbox_id}/error-context",
+            timeout=timeout,
+        )
+        return SandboxErrorContext.model_validate(response)
+
+    def get_gpu_availability(
+        self,
+        gpu_type: Optional[str] = None,
+        gpu_count: int = 1,
+        team_id: Optional[str] = None,
+        spot: bool = False,
+    ) -> List[GPUAvailability]:
+        """Whether a GPU sandbox could be placed right now, per GPU type.
+
+        ``gpu_type`` omitted checks every type sandboxes offer. ``spot`` checks for
+        a spot sandbox. A snapshot, not a reservation: a create may still wait or fail.
+        """
+        params: Dict[str, Any] = {"gpu_count": gpu_count}
+        if gpu_type is not None:
+            params["gpu_type"] = gpu_type
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        if team_id is not None:
+            params["team_id"] = team_id
+        if spot:
+            params["spot"] = "true"
+        response = self.client.request("GET", "/sandbox/gpu-availability", params=params)
+        return [GPUAvailability.model_validate(g) for g in response.get("gpus", [])]
+
+    def get_events(self, sandbox_id: str) -> List[SandboxEvent]:
+        """Get the owner-scoped lifecycle event timeline for a sandbox."""
+        response = self.client.request("GET", f"/sandbox/{sandbox_id}/events")
+        raw_events = response.get("events", []) if isinstance(response, dict) else response
+        return [SandboxEvent.model_validate(ev) for ev in raw_events]
+
+    def _handle_transport_failure(
+        self,
+        sandbox_id: str,
+        original_error: BaseException,
+        *,
+        command: Optional[str] = None,
+        attempts: int = 1,
+    ) -> NoReturn:
+        """Check /error-context once; raise SandboxNotRunningError if not RUNNING."""
+        if _transport_lookup_deferred.get() and _is_transient_exec_error(original_error):
+            raise original_error  # _transient_exec_retry looks up once after its last attempt
+        ctx = self._get_sandbox_error_context(
+            sandbox_id, timeout=_TRANSPORT_ERROR_CONTEXT_TIMEOUT_SECONDS, retries=False
+        )
+        resolved = _resolve_transport_error(
+            sandbox_id,
+            ctx,
+            original_error,
+            command=command,
+            attempts=attempts,
+        )
+        if resolved is original_error:
+            raise resolved
+        raise resolved from original_error
 
     def _should_retry_409(
         self,
@@ -2683,19 +3253,34 @@ class SandboxClient:
             if attempt < MAX_409_RETRIES - 1:
                 time.sleep(RETRY_409_BASE_DELAY * (2**attempt))
                 return True
+            parsed = _extract_response_error_fields(error.response)
+            detail = parsed["message"] or error.response.text or "Conflict"
             raise APIError(
-                f"Sandbox {sandbox_id} returned 409 after {MAX_409_RETRIES} retries. "
-                "This may be a transient DNS or gateway issue. Please retry."
+                f"Sandbox {sandbox_id} returned HTTP 409 after {MAX_409_RETRIES} retries "
+                f"while status remained RUNNING: {detail}",
+                status_code=409,
+                code=parsed["code"],
+                request_id=parsed["request_id"],
+                sandbox_id=sandbox_id,
+                retryable=parsed["retryable"],
+                body=parsed["body"],
+                details=parsed["details"],
             ) from error
         # Sandbox is not running
         _raise_not_running_error(sandbox_id, ctx, command=command, cause=error)
 
-    def _should_retry_upload_error(self, error: httpx.HTTPStatusError, attempt: int) -> bool:
-        """Check if a transient error (408/5xx) on an idempotent upload should be retried."""
-        status = error.response.status_code
-        if status != 408 and status not in RETRYABLE_5XX_STATUSES:
-            return False
-        if _is_gateway_sandbox_not_found(error.response):
+    def _should_retry_upload_error(self, error: httpx.HTTPError, attempt: int) -> bool:
+        """Check if a transient 408/5xx, or a connection dropped mid-response, on an
+        idempotent upload should be retried."""
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            if status != 408 and status not in RETRYABLE_5XX_STATUSES:
+                return False
+            if _is_gateway_sandbox_not_found(error.response) or _is_gateway_sandbox_shutting_down(
+                error.response
+            ):
+                return False
+        elif not isinstance(error, httpx.ReadError):
             return False
         if attempt < MAX_409_RETRIES - 1:
             time.sleep(RETRY_409_BASE_DELAY * (2**attempt))
@@ -2771,13 +3356,24 @@ class SandboxClient:
             )
         except Exception as error:
             try:
-                self.bulk_delete(sandbox_ids=sandbox_ids)
+                delete_result = self.bulk_delete(sandbox_ids=sandbox_ids)
             except Exception as cleanup:
-                raise RuntimeError(
+                raise SandboxError(
                     f"Gang did not start ({error}); deleting its sandboxes also failed "
                     f"({cleanup}): delete {sandbox_ids} yourself"
                 ) from error
-            raise RuntimeError(f"Gang did not start and was deleted: {error}") from error
+            raw_failed = getattr(delete_result, "failed", None)
+            failed_deletes = raw_failed if isinstance(raw_failed, (list, tuple)) else []
+            if failed_deletes:
+                failed_ids = [
+                    item.get("sandbox_id", str(item)) if isinstance(item, dict) else str(item)
+                    for item in failed_deletes
+                ]
+                raise SandboxError(
+                    f"Gang did not start ({error}); cleanup failed to delete {failed_ids}: "
+                    f"delete them yourself"
+                ) from error
+            raise SandboxError(f"Gang did not start and was deleted: {error}") from error
 
     def _accept_created(self, request: CreateSandboxRequest, response: Dict[str, Any]) -> Sandbox:
         sandbox = Sandbox.model_validate(response)
@@ -2825,13 +3421,34 @@ class SandboxClient:
         response = self.client.request("GET", f"/sandbox/{sandbox_id}")
         return Sandbox.model_validate(response)
 
-    def pause(self, sandbox_id: str) -> PausedSandbox:
+    def pause(
+        self,
+        sandbox_id: str,
+        *,
+        resume_at: Optional[datetime] = None,
+        resume_after_seconds: Optional[int] = None,
+        wake_on_request: bool = False,
+    ) -> PausedSandbox:
         """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously
         (``wait_for_pause`` waits for it).
 
+        Optionally schedule automatic wake-up with ``resume_at`` (timezone-aware
+        UTC/offset ``datetime``) or ``resume_after_seconds`` (mutually exclusive).
+        With ``wake_on_request``, the first request that reaches the paused sandbox
+        through the gateway (its sandboxd API or an exposed port) resumes it and is
+        held until it runs again; it combines with a scheduled wake-up.
+
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        response = self.client.request("POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True)
+        payload = _build_pause_payload(resume_at, resume_after_seconds, wake_on_request)
+        if payload is not None:
+            response = self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", json=payload, idempotent_post=True
+            )
+        else:
+            response = self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
+            )
         return PausedSandbox.model_validate(response)
 
     def resume(self, sandbox_id: str) -> Sandbox:
@@ -2903,7 +3520,7 @@ class SandboxClient:
 
         By default the source's disk is checkpointed, the wait runs until the
         checkpoint is DURABLE, and the new sandbox takes the source's team,
-        region, shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
+        shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
         timeout, and labels; the source keeps running.
 
         With ``with_memory=True`` the fork also continues the source's memory
@@ -2938,7 +3555,6 @@ class SandboxClient:
                     name=name or f"{source.name}-fork",
                     checkpoint_id=checkpoint.id,
                     team_id=source.team_id,
-                    region=source.region,
                     cpu_cores=source.cpu_cores if cpu_cores is None else cpu_cores,
                     memory_gb=source.memory_gb if memory_gb is None else memory_gb,
                     gpu_count=source.gpu_count,
@@ -3151,6 +3767,26 @@ class SandboxClient:
             )
         return checkpoint
 
+    def get_checkpoint_storage(
+        self,
+        team_id: Optional[str] = None,
+        sandbox_id: Optional[str] = None,
+        states: Optional[List[str]] = None,
+        created_before: Optional[datetime] = None,
+        user_id: Optional[str] = None,
+        labels: Optional[List[str]] = None,
+    ) -> CheckpointStorage:
+        """Storage and count of the retained checkpoints matching these filters
+        (as in list_all_checkpoints; none = your whole account or team_id),
+        and the account's checkpoint storage limit."""
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        params = _owner_checkpoint_params(
+            team_id, sandbox_id, states, created_before, user_id, labels
+        )
+        params.update(limit=1, totals="true")
+        response = self.client.request("GET", "/sandbox/checkpoints", params=params)
+        return CheckpointStorage.model_validate(response.get("storage") or {})
+
     def list_all_checkpoints(
         self,
         team_id: Optional[str] = None,
@@ -3252,7 +3888,7 @@ class SandboxClient:
                 idempotent_post=True,
             )
         except APIError as exc:
-            if "HTTP 404" in str(exc) or "HTTP 405" in str(exc):
+            if _is_http_status(exc, 404, 405):
                 self._checkpoint_batch_supported = False
                 raise BatchStatusUnsupportedError(
                     "The platform does not support checkpoint batches."
@@ -3391,7 +4027,7 @@ class SandboxClient:
                 idempotent_post=True,
             )
         except APIError as exc:
-            if "HTTP 404" in str(exc) or "HTTP 405" in str(exc):
+            if _is_http_status(exc, 404, 405):
                 self._sandbox_status_batch_supported = False
                 raise BatchStatusUnsupportedError(
                     "The platform does not support batch sandbox status lookups."
@@ -3747,20 +4383,18 @@ class SandboxClient:
         user: Optional[str] = None,
     ) -> CommandResponse:
         effective_timeout = timeout if timeout is not None else 300
-        request = build_command_session_start_request(
-            command=command, working_dir=working_dir, env=env, user=user
-        )
+        session = _ExecSession(sandbox_id, command, working_dir, env, user, effective_timeout)
 
         reauthed = False
         while True:
+            request, method, timeout_ms = session.next_call()
+            if timeout_ms <= 0:
+                raise CommandTimeoutError(sandbox_id, command, effective_timeout)
             auth = self._auth_cache.get_or_refresh(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
             headers = {"Authorization": f"Bearer {auth['token']}"}
-            stdout_parts = bytearray()
-            stderr_parts = bytearray()
-            exit_code: Optional[int] = None
-            stream_started = False
+            error: Optional[BaseException] = None
 
             command_lease = contextlib.ExitStack()
             rpc_client = ConnectClientSync(
@@ -3772,43 +4406,48 @@ class SandboxClient:
             try:
                 stream = rpc_client.execute_server_stream(
                     request=request,
-                    method=COMMAND_SESSION_START_RPC_METHOD,
+                    method=method,
                     headers=headers,
-                    timeout_ms=effective_timeout * 1000,
+                    timeout_ms=timeout_ms,
                 )
                 for event in stream:
-                    stream_started = True
-                    event_exit_code = collect_command_session_start_event(
-                        event,
-                        stdout_parts,
-                        stderr_parts,
-                    )
-                    if event_exit_code is not None:
-                        exit_code = event_exit_code
-
-                if exit_code is None:
-                    raise APIError("Command stream ended without exit code")
-
-                return CommandResponse(
-                    stdout=stdout_parts.decode("utf-8", errors="replace"),
-                    stderr=stderr_parts.decode("utf-8", errors="replace"),
-                    exit_code=exit_code,
-                )
+                    result = session.feed(event)
+                    if result is None:
+                        continue
+                    if result.kill_cause == "timeout":
+                        ctx = self._get_sandbox_error_context(sandbox_id)
+                        if ctx["status"] is not None and ctx["status"] != "RUNNING":
+                            _raise_not_running_error(sandbox_id, ctx, command=command)
+                        timeout_err = CommandTimeoutError(
+                            sandbox_id,
+                            command,
+                            effective_timeout,
+                            stdout=result.stdout,
+                            stderr=result.stderr,
+                        )
+                        _attach_lookup_note(timeout_err, ctx)
+                        raise timeout_err
+                    return result
             except ConnectError as e:
-                # Only re-auth before any stream event.
-                if (
-                    e.code == Code.UNAUTHENTICATED
-                    and not stream_started
-                    and self._should_retry_401(sandbox_id, reauthed)
-                ):
+                # Start is idempotent by session_uuid, so re-auth is safe at any point.
+                if e.code == Code.UNAUTHENTICATED and self._should_retry_401(sandbox_id, reauthed):
                     reauthed = True
+                    session.reauth(e)
                     continue
 
                 if e.code == Code.DEADLINE_EXCEEDED:
                     ctx = self._get_sandbox_error_context(sandbox_id)
-                    if ctx["status"] in ("TERMINATED", "ERROR", "TIMEOUT"):
+                    if ctx["status"] is not None and ctx["status"] != "RUNNING":
                         _raise_not_running_error(sandbox_id, ctx, command=command, cause=e)
-                    raise CommandTimeoutError(sandbox_id, command, effective_timeout) from e
+                    timeout_err = CommandTimeoutError(
+                        sandbox_id,
+                        command,
+                        effective_timeout,
+                        stdout=session.stdout.decode("utf-8", errors="replace"),
+                        stderr=session.stderr.decode("utf-8", errors="replace"),
+                    )
+                    _attach_lookup_note(timeout_err, ctx)
+                    raise timeout_err from e
 
                 if e.code == Code.NOT_FOUND:
                     _raise_sandbox_gone(
@@ -3818,14 +4457,27 @@ class SandboxClient:
                         command=command,
                     )
 
-                raise APIError(f"Connect RPC failed ({e.code.value}): {e.message}") from e
-            except APIError:
+                error = e
+            except (APIError, SandboxError):
                 raise
             except Exception as e:
-                raise APIError(f"Request failed: {e.__class__.__name__}: {e}") from e
+                error = e
             finally:
                 rpc_client.close()
                 command_lease.close()
+
+            try:
+                delay = session.reattach_delay(error)
+            except ProcessOutputLostError:
+                raise
+            except APIError as api_err:
+                if (
+                    not isinstance(error, ConnectError)
+                    or error.code in _EXEC_TRANSPORT_FAILURE_CODES
+                ):
+                    self._handle_transport_failure(sandbox_id, api_err, command=command)
+                raise
+            time.sleep(delay)
 
     def start_background_job(
         self,
@@ -3909,7 +4561,12 @@ class SandboxClient:
                     raise
                 time.sleep(_BACKGROUND_JOB_LAUNCH_BACKOFF_SECONDS * 2**attempt)
         if launch.exit_code != 0:
-            raise APIError(f"Failed to launch background job {job_id}: {launch.stderr.strip()}")
+            detail = launch.stderr.strip() or launch.stdout.strip() or "no output"
+            raise APIError(
+                f"Failed to launch background job {job_id} in sandbox {sandbox_id} "
+                f"(exit code {launch.exit_code}): {detail}",
+                sandbox_id=sandbox_id,
+            )
 
         return BackgroundJob(
             job_id=job_id,
@@ -3998,7 +4655,7 @@ class SandboxClient:
                 idempotent_post=True,
             )
         except APIError as exc:
-            if "HTTP 404" in str(exc) or "HTTP 405" in str(exc):
+            if _is_http_status(exc, 404, 405):
                 self._background_job_status_batch_supported = False
                 return None
             raise
@@ -4261,12 +4918,21 @@ class SandboxClient:
         consecutive_successes = 0
         image_build_deadline: Optional[float] = None
         timeout_seconds = _creation_timeout_seconds(max_attempts)
-        deadline = time.monotonic() + timeout_seconds
+        wait_started = time.monotonic()
+        deadline = wait_started + timeout_seconds
         poll_index = 0
         reachability_phase = False
         last_reachability_error: BaseException | None = None
-        while time.monotonic() < deadline:
+        last_status: Optional[str] = None
+        last_status_since = wait_started
+        while (now := time.monotonic()) < deadline:
             sandbox = self._sandbox_status_batcher.get(sandbox_id)
+            current_status = (
+                sandbox.status.value if hasattr(sandbox.status, "value") else str(sandbox.status)
+            )
+            if current_status != last_status:
+                last_status = current_status
+                last_status_since = now
             if sandbox.status == "RUNNING":
                 if not reachability_phase:
                     reachability_phase = True
@@ -4296,9 +4962,11 @@ class SandboxClient:
                     consecutive_successes = 0
             elif sandbox.status in ["ERROR", "TERMINATED", "TIMEOUT"]:
                 ctx = {
-                    "status": sandbox.status,
+                    "status": current_status,
                     "error_type": sandbox.error_type,
                     "error_message": sandbox.error_message,
+                    "exit_code": getattr(sandbox, "exit_code", None),
+                    "termination_reason": getattr(sandbox, "termination_reason", None),
                 }
                 _raise_not_running_error(sandbox.sandbox_id, ctx)
             elif _is_waiting_for_image_build(sandbox):
@@ -4309,9 +4977,14 @@ class SandboxClient:
                 if image_build_deadline is None:
                     image_build_deadline = time.monotonic() + image_build_timeout_seconds
                 if time.monotonic() >= image_build_deadline:
+                    build_id = sandbox.pending_image_build_id
                     raise SandboxNotRunningError(
                         sandbox_id,
-                        message="Timeout waiting for the VM image build",
+                        status=current_status,
+                        message=(
+                            f"Timeout waiting for the VM image build "
+                            f"(build_id={build_id}) after {image_build_timeout_seconds:g}s"
+                        ),
                     )
                 time.sleep(10)
                 deadline = time.monotonic() + timeout_seconds
@@ -4333,9 +5006,17 @@ class SandboxClient:
                 last_reachability_error,
             )
             raise error from last_reachability_error
+        elapsed = time.monotonic() - wait_started
+        in_status = time.monotonic() - last_status_since
+        status_detail = (
+            f" (last status: {last_status} for {in_status:.1f}s, elapsed: {elapsed:.1f}s)"
+            if last_status
+            else f" (elapsed: {elapsed:.1f}s)"
+        )
         raise SandboxNotRunningError(
             sandbox_id,
-            message=f"Sandbox did not reach RUNNING within {timeout_seconds:g}s",
+            status=last_status,
+            message=f"Sandbox did not reach RUNNING within {timeout_seconds:g}s{status_detail}",
         )
 
     def bulk_wait_for_creation(
@@ -4352,8 +5033,11 @@ class SandboxClient:
         """
         _validate_unique_batch_values(sandbox_ids, "sandbox_ids")
         final_statuses: Dict[str, str] = {}
+        last_observed_statuses: Dict[str, str] = {}
+        pending_build_ids: Dict[str, str] = {}
         last_reachability_errors: Dict[str, BaseException] = {}
         image_build_deadline: Optional[float] = None
+        wait_started = time.monotonic()
 
         attempt = 0
         while attempt < max_attempts:
@@ -4378,31 +5062,38 @@ class SandboxClient:
                     for lease in leases:
                         lease.release()
             except Exception as exc:
-                if "429" in str(exc) or "Too Many Requests" in str(exc):
+                if _is_rate_limited(exc):
                     time.sleep(min(2**attempt, 60))
                     continue
                 raise
 
             if response.errors:
-                failures = [(error.sandbox_id, error.code) for error in response.errors]
-                raise RuntimeError(f"Sandboxes unavailable: {failures}")
+                failures = [
+                    (error.sandbox_id, error.code, error.message) for error in response.errors
+                ]
+                raise SandboxError(f"Sandboxes unavailable: {failures}")
 
             total_running = 0
-            all_failed = []
+            all_failed: list[SandboxStatusSnapshot] = []
             total_image_build_waiting = 0
             for snapshot in response.statuses:
                 status_value = snapshot.status.value
+                last_observed_statuses[snapshot.sandbox_id] = status_value
                 if status_value == "RUNNING":
                     total_running += 1
                     final_statuses[snapshot.sandbox_id] = status_value
+                    pending_build_ids.pop(snapshot.sandbox_id, None)
                 elif status_value in ["ERROR", "TERMINATED", "TIMEOUT"]:
-                    all_failed.append((snapshot.sandbox_id, status_value))
+                    all_failed.append(snapshot)
                     final_statuses[snapshot.sandbox_id] = status_value
                 elif _is_waiting_for_image_build(snapshot):
                     total_image_build_waiting += 1
+                    if snapshot.pending_image_build_id:
+                        pending_build_ids[snapshot.sandbox_id] = snapshot.pending_image_build_id
 
             if all_failed:
-                raise RuntimeError(f"Sandboxes failed: {all_failed}")
+                details = "; ".join(_format_bulk_failure(snap) for snap in all_failed)
+                raise SandboxError(f"Sandboxes failed: {details}")
 
             if total_running == len(sandbox_ids):
                 all_reachable = True
@@ -4444,17 +5135,22 @@ class SandboxClient:
 
         for sandbox_id in sandbox_ids:
             if sandbox_id not in final_statuses:
-                final_statuses[sandbox_id] = "TIMEOUT"
+                final_statuses[sandbox_id] = last_observed_statuses.get(sandbox_id, "TIMEOUT")
 
-        detail = ""
+        elapsed = time.monotonic() - wait_started
+        extras: list[str] = []
+        if pending_build_ids:
+            extras.append(f"Pending image builds: {pending_build_ids}")
         if last_reachability_errors:
             errors = {
                 sandbox_id: f"{error.__class__.__name__}: {error}"
                 for sandbox_id, error in last_reachability_errors.items()
             }
-            detail = f" Last reachability errors: {errors}"
-        raise RuntimeError(
-            f"Timeout waiting for sandboxes to be ready. Status: {final_statuses}.{detail}"
+            extras.append(f"Last reachability errors: {errors}")
+        detail = f" {' '.join(extras)}" if extras else ""
+        raise SandboxError(
+            f"Timeout waiting for sandboxes to be ready after {elapsed:.1f}s. "
+            f"Status: {final_statuses}.{detail}"
         )
 
     def upload_file(
@@ -4475,6 +5171,7 @@ class SandboxClient:
 
         reauthed = False
         attempt = 0
+        last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
             auth = self._auth_cache.get_or_refresh(sandbox_id)
             url = f"{auth['gateway_url']}/{auth['user_ns']}/{auth['job_id']}/upload"
@@ -4489,16 +5186,37 @@ class SandboxClient:
                 return FileUploadResponse.model_validate(response.json())
             except httpx.TimeoutException as e:
                 raise UploadTimeoutError(sandbox_id, file_path, effective_timeout) from e
+            except httpx.ReadError as e:
+                # The connection dropped mid-response. An upload overwrites the whole
+                # file, so resending it is safe.
+                if self._should_retry_upload_error(e, attempt):
+                    attempt += 1
+                    continue
+                raise APIError(f"Upload failed: {e.__class__.__name__}: {e}") from e
             except httpx.HTTPStatusError as e:
+                last_error = e
                 if e.response.status_code == 507:
                     raise SandboxDiskFullError(
                         f"Upload failed: sandbox disk is full (no space left). "
-                        f"Details: {e.response.text}"
+                        f"Details: {e.response.text}",
+                        status_code=507,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
                     ) from e
-                if _is_gateway_sandbox_terminated(e.response):
+                if _is_gateway_sandbox_terminated(e.response) or _is_gateway_sandbox_not_found(
+                    e.response
+                ):
                     _raise_sandbox_gone(
-                        sandbox_id, self._get_sandbox_error_context(sandbox_id), cause=e
+                        sandbox_id,
+                        self._get_sandbox_error_context(sandbox_id),
+                        cause=e,
+                        api_error=True,
                     )
+                if _is_gateway_sandbox_shutting_down(e.response):
+                    api_err = build_api_error_from_response(
+                        e.response, fallback_error=e, prefix="Upload failed"
+                    )
+                    self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
                 if e.response.status_code == 401 and self._should_retry_401(sandbox_id, reauthed):
                     reauthed = True
                     continue
@@ -4509,20 +5227,31 @@ class SandboxClient:
                 elif self._should_retry_upload_error(e, attempt):
                     attempt += 1
                     continue
-                error_details = (
-                    f"HTTP {e.response.status_code} {e.request.method} "
-                    f"{e.request.url}: {e.response.text}"
+                api_err = build_api_error_from_response(
+                    e.response, fallback_error=e, prefix="Upload failed"
                 )
-                raise APIError(f"Upload failed: {error_details}") from e
+                if e.response.status_code in RETRYABLE_5XX_STATUSES:
+                    self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+                raise api_err from e
             except httpx.RequestError as e:
-                req = getattr(e, "request", None)
-                method = getattr(req, "method", "?")
-                u = getattr(req, "url", "?")
-                raise APIError(f"Upload failed: {e.__class__.__name__} at {method} {u}: {e}") from e
+                api_err = APIError(
+                    f"Upload failed: {e.__class__.__name__}: {e}",
+                    sandbox_id=sandbox_id,
+                )
+                api_err.__cause__ = e
+                self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+            except (APIError, SandboxError):
+                raise
             except Exception as e:
-                raise APIError(f"Upload failed: {e.__class__.__name__}: {e}") from e
+                raise APIError(
+                    f"Upload failed: {e.__class__.__name__}: {e}", sandbox_id=sandbox_id
+                ) from e
 
-        raise APIError("Upload failed after retries")
+        suffix = f": {last_error}" if last_error else ""
+        raise APIError(
+            f"Upload failed after {attempt + 1} attempts (sandbox {sandbox_id}){suffix}",
+            sandbox_id=sandbox_id,
+        ) from last_error
 
     def upload_bytes(
         self,
@@ -4548,6 +5277,7 @@ class SandboxClient:
         # helpers at MAX_409_RETRIES; the single 401 re-auth is bounded by
         # `reauthed`. The loop bound is a backstop sized for both budgets.
         attempt = 0
+        last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
             auth = self._auth_cache.get_or_refresh(sandbox_id)
             url = f"{auth['gateway_url']}/{auth['user_ns']}/{auth['job_id']}/upload"
@@ -4560,18 +5290,39 @@ class SandboxClient:
                 )
                 response.raise_for_status()
                 return FileUploadResponse.model_validate(response.json())
-            except httpx.TimeoutException:
-                raise UploadTimeoutError(sandbox_id, file_path, effective_timeout)
+            except httpx.TimeoutException as e:
+                raise UploadTimeoutError(sandbox_id, file_path, effective_timeout) from e
+            except httpx.ReadError as e:
+                # The connection dropped mid-response. An upload overwrites the whole
+                # file, so resending it is safe.
+                if self._should_retry_upload_error(e, attempt):
+                    attempt += 1
+                    continue
+                raise APIError(f"Upload failed: {e.__class__.__name__}: {e}") from e
             except httpx.HTTPStatusError as e:
+                last_error = e
                 if e.response.status_code == 507:
                     raise SandboxDiskFullError(
                         f"Upload failed: sandbox disk is full (no space left). "
-                        f"Details: {e.response.text}"
+                        f"Details: {e.response.text}",
+                        status_code=507,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
                     ) from e
-                if _is_gateway_sandbox_terminated(e.response):
+                if _is_gateway_sandbox_terminated(e.response) or _is_gateway_sandbox_not_found(
+                    e.response
+                ):
                     _raise_sandbox_gone(
-                        sandbox_id, self._get_sandbox_error_context(sandbox_id), cause=e
+                        sandbox_id,
+                        self._get_sandbox_error_context(sandbox_id),
+                        cause=e,
+                        api_error=True,
                     )
+                if _is_gateway_sandbox_shutting_down(e.response):
+                    api_err = build_api_error_from_response(
+                        e.response, fallback_error=e, prefix="Upload failed"
+                    )
+                    self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
                 if e.response.status_code == 401 and self._should_retry_401(sandbox_id, reauthed):
                     reauthed = True
                     continue
@@ -4582,12 +5333,29 @@ class SandboxClient:
                 elif self._should_retry_upload_error(e, attempt):
                     attempt += 1
                     continue
-                error_details = f"HTTP {e.response.status_code}: {e.response.text}"
-                raise APIError(f"Upload failed: {error_details}")
+                api_err = build_api_error_from_response(
+                    e.response, fallback_error=e, prefix="Upload failed"
+                )
+                if e.response.status_code in RETRYABLE_5XX_STATUSES:
+                    self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+                raise api_err from e
+            except httpx.RequestError as e:
+                api_err = APIError(
+                    f"Upload failed: {e.__class__.__name__}: {e}",
+                    sandbox_id=sandbox_id,
+                )
+                api_err.__cause__ = e
+                self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+            except (APIError, SandboxError):
+                raise
             except Exception as e:
-                raise APIError(f"Upload failed: {str(e)}")
+                raise APIError(f"Upload failed: {str(e)}", sandbox_id=sandbox_id) from e
 
-        raise APIError("Upload failed after retries")
+        suffix = f": {last_error}" if last_error else ""
+        raise APIError(
+            f"Upload failed after {attempt + 1} attempts (sandbox {sandbox_id}){suffix}",
+            sandbox_id=sandbox_id,
+        ) from last_error
 
     def download_file(
         self,
@@ -4603,6 +5371,7 @@ class SandboxClient:
 
         reauthed = False
         attempt = 0
+        last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
             auth = self._auth_cache.get_or_refresh(sandbox_id)
             url = f"{auth['gateway_url']}/{auth['user_ns']}/{auth['job_id']}/download"
@@ -4623,33 +5392,68 @@ class SandboxClient:
             except httpx.TimeoutException as e:
                 raise DownloadTimeoutError(sandbox_id, file_path, effective_timeout) from e
             except httpx.HTTPStatusError as e:
-                if _is_gateway_sandbox_terminated(e.response):
+                last_error = e
+                if _is_gateway_sandbox_terminated(e.response) or _is_gateway_sandbox_not_found(
+                    e.response
+                ):
                     _raise_sandbox_gone(
-                        sandbox_id, self._get_sandbox_error_context(sandbox_id), cause=e
+                        sandbox_id,
+                        self._get_sandbox_error_context(sandbox_id),
+                        cause=e,
+                        api_error=True,
                     )
+                if _is_gateway_sandbox_shutting_down(e.response):
+                    api_err = build_api_error_from_response(
+                        e.response, fallback_error=e, prefix="Download failed"
+                    )
+                    self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
                 if e.response.status_code == 401 and self._should_retry_401(sandbox_id, reauthed):
                     reauthed = True
                     continue
+                if e.response.status_code == 404:
+                    raise SandboxFileNotFoundError(
+                        f"File not found: {file_path}",
+                        status_code=404,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
+                    ) from e
+                if e.response.status_code == 507:
+                    raise SandboxDiskFullError(
+                        f"Download failed: sandbox disk is full (no space left). "
+                        f"Details: {e.response.text}",
+                        status_code=507,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
+                    ) from e
                 if e.response.status_code == 409:
                     if self._should_retry_409(sandbox_id, e, attempt):
                         attempt += 1
                         continue
-                error_details = (
-                    f"HTTP {e.response.status_code} {e.request.method} "
-                    f"{e.request.url}: {e.response.text}"
+                api_err = build_api_error_from_response(
+                    e.response, fallback_error=e, prefix="Download failed"
                 )
-                raise APIError(f"Download failed: {error_details}") from e
+                if e.response.status_code in RETRYABLE_5XX_STATUSES:
+                    self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+                raise api_err from e
             except httpx.RequestError as e:
-                req = getattr(e, "request", None)
-                method = getattr(req, "method", "?")
-                u = getattr(req, "url", "?")
-                raise APIError(
-                    f"Download failed: {e.__class__.__name__} at {method} {u}: {e}"
-                ) from e
+                api_err = APIError(
+                    f"Download failed: {e.__class__.__name__}: {e}",
+                    sandbox_id=sandbox_id,
+                )
+                api_err.__cause__ = e
+                self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+            except (APIError, SandboxError):
+                raise
             except Exception as e:
-                raise APIError(f"Download failed: {e.__class__.__name__}: {e}") from e
+                raise APIError(
+                    f"Download failed: {e.__class__.__name__}: {e}", sandbox_id=sandbox_id
+                ) from e
 
-        raise APIError("Download failed after retries")
+        suffix = f": {last_error}" if last_error else ""
+        raise APIError(
+            f"Download failed after {attempt + 1} attempts (sandbox {sandbox_id}){suffix}",
+            sandbox_id=sandbox_id,
+        ) from last_error
 
     def read_file(
         self,
@@ -4679,6 +5483,7 @@ class SandboxClient:
         # helpers at MAX_409_RETRIES; the single 401 re-auth is bounded by
         # `reauthed`. The loop bound is a backstop sized for both budgets.
         attempt = 0
+        last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
             auth = self._auth_cache.get_or_refresh(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
@@ -4691,48 +5496,81 @@ class SandboxClient:
                 response.raise_for_status()
                 return ReadFileResponse.model_validate(response.json())
             except httpx.TimeoutException as e:
-                raise APIError(
-                    f"Read file timed out after {effective_timeout}s "
-                    f"({e.__class__.__name__}): {file_path}"
+                raise ReadFileTimeoutError(
+                    sandbox_id,
+                    file_path,
+                    effective_timeout,
+                    cause_name=e.__class__.__name__,
                 ) from e
             except httpx.HTTPStatusError as e:
-                if _is_gateway_sandbox_terminated(e.response):
+                last_error = e
+                if _is_gateway_sandbox_terminated(e.response) or _is_gateway_sandbox_not_found(
+                    e.response
+                ):
                     _raise_sandbox_gone(
-                        sandbox_id, self._get_sandbox_error_context(sandbox_id), cause=e
+                        sandbox_id,
+                        self._get_sandbox_error_context(sandbox_id),
+                        cause=e,
+                        api_error=True,
                     )
+                if _is_gateway_sandbox_shutting_down(e.response):
+                    api_err = build_api_error_from_response(
+                        e.response, fallback_error=e, prefix="Read file failed"
+                    )
+                    self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
                 if e.response.status_code == 401 and self._should_retry_401(sandbox_id, reauthed):
                     reauthed = True
                     continue
                 if e.response.status_code == 404:
-                    raise SandboxFileNotFoundError(f"File not found: {file_path}") from e
+                    raise SandboxFileNotFoundError(
+                        f"File not found: {file_path}",
+                        status_code=404,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
+                    ) from e
                 if e.response.status_code == 413:
                     raise SandboxFileTooLargeError(
-                        f"File too large to read: {file_path}: {e.response.text}"
+                        f"File too large to read: {file_path}: {e.response.text}",
+                        status_code=413,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
                     ) from e
                 if e.response.status_code == 409:
                     if self._should_retry_409(sandbox_id, e, attempt):
                         attempt += 1
                         continue
-                error_details = (
-                    f"HTTP {e.response.status_code} {e.request.method} "
-                    f"{e.request.url}: {e.response.text}"
+                api_err = build_api_error_from_response(
+                    e.response, fallback_error=e, prefix="Read file failed"
                 )
-                raise APIError(f"Read file failed: {error_details}") from e
+                if e.response.status_code in RETRYABLE_5XX_STATUSES:
+                    self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+                raise api_err from e
             except httpx.RequestError as e:
-                req = getattr(e, "request", None)
-                method = getattr(req, "method", "?")
-                u = getattr(req, "url", "?")
-                raise APIError(
-                    f"Read file failed at {method} {u}: {_format_exception_diagnostic(e)}"
-                ) from e
+                api_err = APIError(
+                    f"Read file failed: {_format_exception_diagnostic(e)}",
+                    sandbox_id=sandbox_id,
+                )
+                api_err.__cause__ = e
+                self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+            except (APIError, SandboxError):
+                raise
             except Exception as e:
-                raise APIError(f"Read file failed: {e.__class__.__name__}: {e}") from e
+                raise APIError(
+                    f"Read file failed: {e.__class__.__name__}: {e}", sandbox_id=sandbox_id
+                ) from e
 
-        raise APIError("Read file failed after retries")
+        suffix = f": {last_error}" if last_error else ""
+        raise APIError(
+            f"Read file failed after {attempt + 1} attempts (sandbox {sandbox_id}){suffix}",
+            sandbox_id=sandbox_id,
+        ) from last_error
 
 
 class AsyncSandboxClient:
     """Async client for sandbox API operations"""
+
+    # Set by __init__(direct_lan=True); None routes everything through the gateway.
+    _direct_lan: Optional[DirectLanRoutes] = None
 
     def __init__(
         self,
@@ -4743,6 +5581,7 @@ class AsyncSandboxClient:
         background_job_output_concurrency: int = MAX_CONCURRENT_BACKGROUND_JOB_OUTPUT_READS,
         background_job_output_queue_size: int = MAX_PENDING_BACKGROUND_JOB_OUTPUTS,
         background_job_output_cache_bytes: int = BACKGROUND_JOB_OUTPUT_CACHE_BYTES,
+        direct_lan: bool = False,
     ):
         """Initialize async sandbox client
 
@@ -4753,6 +5592,10 @@ class AsyncSandboxClient:
             background_job_output_concurrency: Maximum completed jobs downloading output at once
             background_job_output_queue_size: Maximum unique completed jobs waiting for output
             background_job_output_cache_bytes: Maximum client-local successful output cache size
+            direct_lan: When this client runs inside a sandbox, reach sandboxes on
+                the same node over the sandbox LAN instead of the public gateway.
+                Both sandboxes must share a LAN network with a rule allowing port
+                49983. Other sandboxes, and any LAN failure, use the gateway.
         """
         _validate_background_job_output_limits(
             background_job_output_concurrency,
@@ -4770,10 +5613,12 @@ class AsyncSandboxClient:
         # Shared httpx client for gateway operations (upload/download/execute)
         # Initialized lazily to allow connection pooling and reuse
         self._gateway_client: Optional[httpx.AsyncClient] = None
+        self._direct_lan: Optional[DirectLanRoutes] = DirectLanRoutes() if direct_lan else None
         self._command_transports: List[HTTPTransport] = []
         self._command_pool: _CommandTransportPool[HTTPClient] = _CommandTransportPool(
             self._new_command_http_client
         )
+        self._plaintext_client: Optional[HTTPClient] = None
         self._operation_leases = _AsyncPollLeaseRegistry()
         self._poll_leases = self._operation_leases
         # Checkpoints outlive their sandboxes; leases use checkpoint scopes.
@@ -4814,14 +5659,37 @@ class AsyncSandboxClient:
         different operations to have different timeout values.
         """
         if self._gateway_client is None:
-            self._gateway_client = httpx.AsyncClient(
-                timeout=None,  # No default timeout - set per request
-                limits=httpx.Limits(
-                    max_connections=self._max_connections,
-                    max_keepalive_connections=self._max_keepalive_connections,
-                ),
+            limits = httpx.Limits(
+                max_connections=self._max_connections,
+                max_keepalive_connections=self._max_keepalive_connections,
             )
+            if self._direct_lan is None:
+                self._gateway_client = httpx.AsyncClient(
+                    timeout=None,  # No default timeout - set per request
+                    limits=limits,
+                )
+            else:
+                limits.keepalive_expiry = DIRECT_LAN_KEEPALIVE_EXPIRY_SECONDS
+                self._gateway_client = httpx.AsyncClient(
+                    timeout=None,
+                    transport=DirectLanFallbackTransport(
+                        httpx.AsyncHTTPTransport(limits=limits), self._direct_lan
+                    ),
+                )
         return self._gateway_client
+
+    async def _sandbox_auth(self, sandbox_id: str) -> Dict[str, Any]:
+        """Sandbox auth, with ``gateway_url`` on the sandbox LAN when direct LAN
+        access is enabled and reaches the sandbox."""
+        auth = await self._auth_cache.get_or_refresh(sandbox_id)
+        if self._direct_lan is None:
+            return auth
+        return await self._direct_lan.route(auth, self._get_gateway_client())
+
+    def _direct_lan_failed(self, base_url: str) -> None:
+        """Send the sandbox a failed LAN request addressed to the gateway for a while."""
+        if self._direct_lan is not None:
+            self._direct_lan.fail_url(base_url)
 
     @_gateway_post_retry
     async def _gateway_post(
@@ -4881,6 +5749,7 @@ class AsyncSandboxClient:
         self,
         sandbox_id: str,
         timeout: float = _SANDBOX_ERROR_CONTEXT_TIMEOUT_SECONDS,
+        retries: bool = True,
     ) -> dict:
         """Fetch sandbox error context from the lightweight server endpoint."""
         try:
@@ -4888,14 +5757,103 @@ class AsyncSandboxClient:
                 "GET",
                 f"/sandbox/{sandbox_id}/error-context",
                 timeout=timeout,
+                retries=retries,
             )
+            return _parse_error_context_payload(response)
+        except Exception as exc:
             return {
-                "status": response.get("status"),
-                "error_type": response.get("errorType") or response.get("error_type"),
-                "error_message": response.get("errorMessage") or response.get("error_message"),
+                "status": None,
+                "error_type": None,
+                "error_message": None,
+                "exit_code": None,
+                "termination_reason": None,
+                "fault": None,
+                "retryable": None,
+                "request_id": getattr(exc, "request_id", None),
+                "_lookup_error": exc.__class__.__name__,
             }
-        except Exception:
-            return {"status": None, "error_type": None, "error_message": None}
+
+    async def get_error_context(
+        self,
+        sandbox_id: str,
+        timeout: float = _SANDBOX_ERROR_CONTEXT_TIMEOUT_SECONDS,
+    ) -> SandboxErrorContext:
+        """Get structured error context for a sandbox (including archived sandboxes)."""
+        response = await self.client.request(
+            "GET",
+            f"/sandbox/{sandbox_id}/error-context",
+            timeout=timeout,
+        )
+        return SandboxErrorContext.model_validate(response)
+
+    async def get_gpu_availability(
+        self,
+        gpu_type: Optional[str] = None,
+        gpu_count: int = 1,
+        team_id: Optional[str] = None,
+        spot: bool = False,
+    ) -> List[GPUAvailability]:
+        """Whether a GPU sandbox could be placed right now, per GPU type.
+
+        ``gpu_type`` omitted checks every type sandboxes offer. ``spot`` checks for
+        a spot sandbox. A snapshot, not a reservation: a create may still wait or fail.
+        """
+        params: Dict[str, Any] = {"gpu_count": gpu_count}
+        if gpu_type is not None:
+            params["gpu_type"] = gpu_type
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        if team_id is not None:
+            params["team_id"] = team_id
+        if spot:
+            params["spot"] = "true"
+        response = await self.client.request("GET", "/sandbox/gpu-availability", params=params)
+        return [GPUAvailability.model_validate(g) for g in response.get("gpus", [])]
+
+    async def get_events(self, sandbox_id: str) -> List[SandboxEvent]:
+        """Get the owner-scoped lifecycle event timeline for a sandbox (async)."""
+        response = await self.client.request("GET", f"/sandbox/{sandbox_id}/events")
+        raw_events = response.get("events", []) if isinstance(response, dict) else response
+        return [SandboxEvent.model_validate(ev) for ev in raw_events]
+
+    async def _resolve_transport_failure_async(
+        self,
+        sandbox_id: str,
+        original_error: BaseException,
+        *,
+        command: Optional[str] = None,
+        attempts: int = 1,
+    ) -> BaseException:
+        if _transport_lookup_deferred.get() and _is_transient_exec_error(original_error):
+            return original_error  # _transient_exec_retry looks up once after its last attempt
+        ctx = await self._get_sandbox_error_context(
+            sandbox_id, timeout=_TRANSPORT_ERROR_CONTEXT_TIMEOUT_SECONDS, retries=False
+        )
+        return _resolve_transport_error(
+            sandbox_id,
+            ctx,
+            original_error,
+            command=command,
+            attempts=attempts,
+        )
+
+    async def _handle_transport_failure(
+        self,
+        sandbox_id: str,
+        original_error: BaseException,
+        *,
+        command: Optional[str] = None,
+        attempts: int = 1,
+    ) -> NoReturn:
+        """Check /error-context once; raise SandboxNotRunningError if not RUNNING."""
+        resolved = await self._resolve_transport_failure_async(
+            sandbox_id,
+            original_error,
+            command=command,
+            attempts=attempts,
+        )
+        if resolved is original_error:
+            raise resolved
+        raise resolved from original_error
 
     async def _should_retry_409(
         self,
@@ -4913,19 +5871,34 @@ class AsyncSandboxClient:
             if attempt < MAX_409_RETRIES - 1:
                 await asyncio.sleep(RETRY_409_BASE_DELAY * (2**attempt))
                 return True
+            parsed = _extract_response_error_fields(error.response)
+            detail = parsed["message"] or error.response.text or "Conflict"
             raise APIError(
-                f"Sandbox {sandbox_id} returned 409 after {MAX_409_RETRIES} retries. "
-                "This may be a transient DNS or gateway issue. Please retry."
+                f"Sandbox {sandbox_id} returned HTTP 409 after {MAX_409_RETRIES} retries "
+                f"while status remained RUNNING: {detail}",
+                status_code=409,
+                code=parsed["code"],
+                request_id=parsed["request_id"],
+                sandbox_id=sandbox_id,
+                retryable=parsed["retryable"],
+                body=parsed["body"],
+                details=parsed["details"],
             ) from error
         # Sandbox is not running
         _raise_not_running_error(sandbox_id, ctx, command=command, cause=error)
 
-    async def _should_retry_upload_error(self, error: httpx.HTTPStatusError, attempt: int) -> bool:
-        """Check if a transient 408/5xx on an idempotent upload should be retried (async)."""
-        status = error.response.status_code
-        if status != 408 and status not in RETRYABLE_5XX_STATUSES:
-            return False
-        if _is_gateway_sandbox_not_found(error.response):
+    async def _should_retry_upload_error(self, error: httpx.HTTPError, attempt: int) -> bool:
+        """Check if a transient 408/5xx, or a connection dropped mid-response, on an
+        idempotent upload should be retried (async)."""
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            if status != 408 and status not in RETRYABLE_5XX_STATUSES:
+                return False
+            if _is_gateway_sandbox_not_found(error.response) or _is_gateway_sandbox_shutting_down(
+                error.response
+            ):
+                return False
+        elif not isinstance(error, httpx.ReadError):
             return False
         if attempt < MAX_409_RETRIES - 1:
             await asyncio.sleep(RETRY_409_BASE_DELAY * (2**attempt))
@@ -5001,13 +5974,24 @@ class AsyncSandboxClient:
             )
         except Exception as error:
             try:
-                await self.bulk_delete(sandbox_ids=sandbox_ids)
+                delete_result = await self.bulk_delete(sandbox_ids=sandbox_ids)
             except Exception as cleanup:
-                raise RuntimeError(
+                raise SandboxError(
                     f"Gang did not start ({error}); deleting its sandboxes also failed "
                     f"({cleanup}): delete {sandbox_ids} yourself"
                 ) from error
-            raise RuntimeError(f"Gang did not start and was deleted: {error}") from error
+            raw_failed = getattr(delete_result, "failed", None)
+            failed_deletes = raw_failed if isinstance(raw_failed, (list, tuple)) else []
+            if failed_deletes:
+                failed_ids = [
+                    item.get("sandbox_id", str(item)) if isinstance(item, dict) else str(item)
+                    for item in failed_deletes
+                ]
+                raise SandboxError(
+                    f"Gang did not start ({error}); cleanup failed to delete {failed_ids}: "
+                    f"delete them yourself"
+                ) from error
+            raise SandboxError(f"Gang did not start and was deleted: {error}") from error
 
     async def _accept_created(
         self, request: CreateSandboxRequest, response: Dict[str, Any]
@@ -5056,15 +6040,34 @@ class AsyncSandboxClient:
         response = await self.client.request("GET", f"/sandbox/{sandbox_id}")
         return Sandbox.model_validate(response)
 
-    async def pause(self, sandbox_id: str) -> PausedSandbox:
+    async def pause(
+        self,
+        sandbox_id: str,
+        *,
+        resume_at: Optional[datetime] = None,
+        resume_after_seconds: Optional[int] = None,
+        wake_on_request: bool = False,
+    ) -> PausedSandbox:
         """Request a pause of a running VM sandbox; it reaches PAUSED asynchronously
         (``wait_for_pause`` waits for it).
 
+        Optionally schedule automatic wake-up with ``resume_at`` (timezone-aware
+        UTC/offset ``datetime``) or ``resume_after_seconds`` (mutually exclusive).
+        With ``wake_on_request``, the first request that reaches the paused sandbox
+        through the gateway (its sandboxd API or an exposed port) resumes it and is
+        held until it runs again; it combines with a scheduled wake-up.
+
         The result carries the pause's ``checkpoint_id``: ``resume`` continues the
         sandbox, and ``create`` with that checkpoint and ``restore_memory=True`` forks it."""
-        response = await self.client.request(
-            "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
-        )
+        payload = _build_pause_payload(resume_at, resume_after_seconds, wake_on_request)
+        if payload is not None:
+            response = await self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", json=payload, idempotent_post=True
+            )
+        else:
+            response = await self.client.request(
+                "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
+            )
         return PausedSandbox.model_validate(response)
 
     async def resume(self, sandbox_id: str) -> Sandbox:
@@ -5136,7 +6139,7 @@ class AsyncSandboxClient:
 
         By default the source's disk is checkpointed, the wait runs until the
         checkpoint is DURABLE, and the new sandbox takes the source's team,
-        region, shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
+        shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
         timeout, and labels; the source keeps running.
 
         With ``with_memory=True`` the fork also continues the source's memory
@@ -5173,7 +6176,6 @@ class AsyncSandboxClient:
                     name=name or f"{source.name}-fork",
                     checkpoint_id=checkpoint.id,
                     team_id=source.team_id,
-                    region=source.region,
                     cpu_cores=source.cpu_cores if cpu_cores is None else cpu_cores,
                     memory_gb=source.memory_gb if memory_gb is None else memory_gb,
                     gpu_count=source.gpu_count,
@@ -5394,6 +6396,26 @@ class AsyncSandboxClient:
             )
         return checkpoint
 
+    async def get_checkpoint_storage(
+        self,
+        team_id: Optional[str] = None,
+        sandbox_id: Optional[str] = None,
+        states: Optional[List[str]] = None,
+        created_before: Optional[datetime] = None,
+        user_id: Optional[str] = None,
+        labels: Optional[List[str]] = None,
+    ) -> CheckpointStorage:
+        """Storage and count of the retained checkpoints matching these filters
+        (as in list_all_checkpoints; none = your whole account or team_id),
+        and the account's checkpoint storage limit."""
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        params = _owner_checkpoint_params(
+            team_id, sandbox_id, states, created_before, user_id, labels
+        )
+        params.update(limit=1, totals="true")
+        response = await self.client.request("GET", "/sandbox/checkpoints", params=params)
+        return CheckpointStorage.model_validate(response.get("storage") or {})
+
     async def list_all_checkpoints(
         self,
         team_id: Optional[str] = None,
@@ -5483,7 +6505,7 @@ class AsyncSandboxClient:
                 idempotent_post=True,
             )
         except APIError as exc:
-            if "HTTP 404" in str(exc) or "HTTP 405" in str(exc):
+            if _is_http_status(exc, 404, 405):
                 self._checkpoint_batch_supported = False
                 raise BatchStatusUnsupportedError(
                     "The platform does not support checkpoint batches."
@@ -5625,7 +6647,7 @@ class AsyncSandboxClient:
                 idempotent_post=True,
             )
         except APIError as exc:
-            if "HTTP 404" in str(exc) or "HTTP 405" in str(exc):
+            if _is_http_status(exc, 404, 405):
                 self._sandbox_status_batch_supported = False
                 raise BatchStatusUnsupportedError(
                     "The platform does not support batch sandbox status lookups."
@@ -5895,7 +6917,7 @@ class AsyncSandboxClient:
         """GET (payload None) or POST sandboxd's local-forwards through the gateway."""
         reauthed = False
         while True:
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/network/local-forwards"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -6069,7 +7091,7 @@ class AsyncSandboxClient:
     ) -> AsyncSandboxProcess:
         """Stream the live process ``session_uuid``: start it with ``start``, or
         attach to it with Connect when ``start`` is None."""
-        auth = await self._auth_cache.get_or_refresh(sandbox_id)
+        auth = await self._sandbox_auth(sandbox_id)
         gateway_url = auth["gateway_url"].rstrip("/")
         base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
         headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -6077,13 +7099,9 @@ class AsyncSandboxClient:
         # command pool limits long-lived streams per connection and leaves room
         # for control RPCs, without opening a connection for every command.
         leases = contextlib.ExitStack()
-        if _is_tls_gateway(base_url):
-            transport = None
-            http_client = leases.enter_context(self._command_pool.lease())
-        else:
-            # Plaintext command-session endpoints do not necessarily speak HTTP/2.
-            transport = _live_process_transport()
-            http_client = HTTPClient(transport=transport)
+        http_client = _lease_command_client(
+            self._command_pool, leases, base_url, self._get_plaintext_client()
+        )
         try:
             rpc_client = ConnectClient(
                 base_url,
@@ -6109,8 +7127,6 @@ class AsyncSandboxClient:
             )
         except BaseException:
             leases.close()
-            if transport is not None:
-                await transport.aclose()
             raise
 
         async def write_stdin(data: bytes) -> None:
@@ -6152,7 +7168,7 @@ class AsyncSandboxClient:
                 reattach_request = start
             reauthed = False
             while True:
-                auth = await self._auth_cache.get_or_refresh(sandbox_id)
+                auth = await self._sandbox_auth(sandbox_id)
                 base_url = f"{auth['gateway_url'].rstrip('/')}/{auth['user_ns']}/{auth['job_id']}"
                 client = ConnectClient(
                     base_url,
@@ -6176,9 +7192,19 @@ class AsyncSandboxClient:
                     ):
                         reauthed = True
                         continue
+                    if error.code == Code.UNAVAILABLE:
+                        # The process reconnects through the gateway.
+                        self._direct_lan_failed(base_url)
+                    raise
+                except Exception:
+                    # Transport faults are retried too; reconnect through the gateway.
+                    self._direct_lan_failed(base_url)
                     raise
                 finally:
                     await client.close()
+
+        async def check_sandbox_state(err: BaseException, attempts: int) -> BaseException:
+            return await self._resolve_transport_failure_async(sandbox_id, err, attempts=attempts)
 
         try:
             return await AsyncSandboxProcess._create(
@@ -6186,11 +7212,12 @@ class AsyncSandboxClient:
                 stream,
                 write_stdin,
                 send_signal,
-                transport=transport,
                 reconnect=reconnect,
                 release_transport=leases.close,
                 session_uuid=session_uuid,
                 attached=start is None,
+                sandbox_id=sandbox_id,
+                check_sandbox_state=check_sandbox_state,
             )
         except BaseException:
             leases.close()
@@ -6218,14 +7245,16 @@ class AsyncSandboxClient:
         # must retry without consuming a transient attempt, which a decorator's
         # single stop counter cannot express.
         while True:
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
             headers = {"Authorization": f"Bearer {auth['token']}"}
             # Meter control calls too: blocked stdin writes must never fill the
             # unaccounted headroom and prevent a signal from unblocking them.
             with contextlib.ExitStack() as leases:
-                http_client = _lease_command_client(self._command_pool, leases, base_url)
+                http_client = _lease_command_client(
+                    self._command_pool, leases, base_url, self._get_plaintext_client()
+                )
                 rpc_client = ConnectClient(
                     base_url,
                     codec=GOOGLE_PROTOBUF_BINARY_CODEC,
@@ -6249,6 +7278,9 @@ class AsyncSandboxClient:
                         reauthed = True
                         continue
                     failures += 1
+                    if error.code == Code.UNAVAILABLE:
+                        # The retry goes through the gateway.
+                        self._direct_lan_failed(base_url)
                     if failures < _PROCESS_CONTROL_RPC_ATTEMPTS and is_transient_control_fault(
                         error
                     ):
@@ -6256,9 +7288,21 @@ class AsyncSandboxClient:
                             _PROCESS_CONTROL_RETRY_INITIAL_DELAY * 2 ** (failures - 1)
                         )
                         continue
-                    raise APIError(
-                        f"process {operation} RPC failed ({error.code.value}): {error.message}"
-                    ) from error
+                    api_err = APIError(
+                        f"sandbox {sandbox_id}: process {operation} RPC failed "
+                        f"({error.code.value}): {error.message}",
+                        code=error.code.value,
+                        sandbox_id=sandbox_id,
+                    )
+                    api_err.__cause__ = error
+                    if error.code in (
+                        Code.UNAVAILABLE,
+                        Code.NOT_FOUND,
+                        Code.ABORTED,
+                        Code.FAILED_PRECONDITION,
+                    ):
+                        await self._handle_transport_failure(sandbox_id, api_err, attempts=failures)
+                    raise api_err from error
                 finally:
                     await rpc_client.close()
 
@@ -6266,6 +7310,13 @@ class AsyncSandboxClient:
         transport = _command_transport()
         self._command_transports.append(transport)
         return HTTPClient(transport=transport)
+
+    def _get_plaintext_client(self) -> HTTPClient:
+        if self._plaintext_client is None:
+            transport = _plaintext_transport()
+            self._command_transports.append(transport)
+            self._plaintext_client = HTTPClient(transport=transport)
+        return self._plaintext_client
 
     async def _execute_command_connect_rpc(
         self,
@@ -6277,69 +7328,77 @@ class AsyncSandboxClient:
         user: Optional[str] = None,
     ) -> CommandResponse:
         effective_timeout = timeout if timeout is not None else 300
-        request = build_command_session_start_request(
-            command=command, working_dir=working_dir, env=env, user=user
-        )
+        session = _ExecSession(sandbox_id, command, working_dir, env, user, effective_timeout)
 
         reauthed = False
         while True:
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            request, method, timeout_ms = session.next_call()
+            if timeout_ms <= 0:
+                raise CommandTimeoutError(sandbox_id, command, effective_timeout)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
             headers = {"Authorization": f"Bearer {auth['token']}"}
-            stdout_parts = bytearray()
-            stderr_parts = bytearray()
-            exit_code: Optional[int] = None
-            stream_started = False
+            error: Optional[BaseException] = None
 
             command_lease = contextlib.ExitStack()
             rpc_client = ConnectClient(
                 base_url,
                 codec=GOOGLE_PROTOBUF_BINARY_CODEC,
                 send_compression=None,
-                http_client=_lease_command_client(self._command_pool, command_lease, base_url),
+                http_client=_lease_command_client(
+                    self._command_pool, command_lease, base_url, self._get_plaintext_client()
+                ),
             )
             try:
                 stream = rpc_client.execute_server_stream(
                     request=request,
-                    method=COMMAND_SESSION_START_RPC_METHOD,
+                    method=method,
                     headers=headers,
-                    timeout_ms=effective_timeout * 1000,
+                    timeout_ms=timeout_ms,
                 )
                 async for event in stream:
-                    stream_started = True
-                    event_exit_code = collect_command_session_start_event(
-                        event,
-                        stdout_parts,
-                        stderr_parts,
-                    )
-                    if event_exit_code is not None:
-                        exit_code = event_exit_code
-
-                if exit_code is None:
-                    raise APIError("Command stream ended without exit code")
-
-                return CommandResponse(
-                    stdout=stdout_parts.decode("utf-8", errors="replace"),
-                    stderr=stderr_parts.decode("utf-8", errors="replace"),
-                    exit_code=exit_code,
-                )
+                    result = session.feed(event)
+                    if result is None:
+                        continue
+                    await drain_stream(stream)
+                    if result.kill_cause == "timeout":
+                        ctx = await self._get_sandbox_error_context(sandbox_id)
+                        if ctx["status"] is not None and ctx["status"] != "RUNNING":
+                            _raise_not_running_error(sandbox_id, ctx, command=command)
+                        timeout_err = CommandTimeoutError(
+                            sandbox_id,
+                            command,
+                            effective_timeout,
+                            stdout=result.stdout,
+                            stderr=result.stderr,
+                        )
+                        _attach_lookup_note(timeout_err, ctx)
+                        raise timeout_err
+                    return result
             except ConnectError as e:
                 raise_if_cancelled(e)
-                # Only re-auth before any stream event.
-                if (
-                    e.code == Code.UNAUTHENTICATED
-                    and not stream_started
-                    and await self._should_retry_401(sandbox_id, reauthed)
+                # Start is idempotent by session_uuid, so re-auth is safe at any point.
+                if e.code == Code.UNAUTHENTICATED and await self._should_retry_401(
+                    sandbox_id, reauthed
                 ):
                     reauthed = True
+                    session.reauth(e)
                     continue
 
                 if e.code == Code.DEADLINE_EXCEEDED:
                     ctx = await self._get_sandbox_error_context(sandbox_id)
-                    if ctx["status"] in ("TERMINATED", "ERROR", "TIMEOUT"):
+                    if ctx["status"] is not None and ctx["status"] != "RUNNING":
                         _raise_not_running_error(sandbox_id, ctx, command=command, cause=e)
-                    raise CommandTimeoutError(sandbox_id, command, effective_timeout) from e
+                    timeout_err = CommandTimeoutError(
+                        sandbox_id,
+                        command,
+                        effective_timeout,
+                        stdout=session.stdout.decode("utf-8", errors="replace"),
+                        stderr=session.stderr.decode("utf-8", errors="replace"),
+                    )
+                    _attach_lookup_note(timeout_err, ctx)
+                    raise timeout_err from e
 
                 if e.code == Code.NOT_FOUND:
                     _raise_sandbox_gone(
@@ -6349,14 +7408,30 @@ class AsyncSandboxClient:
                         command=command,
                     )
 
-                raise APIError(f"Connect RPC failed ({e.code.value}): {e.message}") from e
-            except APIError:
+                error = e
+            except (APIError, SandboxError):
                 raise
             except Exception as e:
-                raise APIError(f"Request failed: {e.__class__.__name__}: {e}") from e
+                error = e
             finally:
                 await rpc_client.close()
                 command_lease.close()
+
+            if not isinstance(error, ConnectError) or error.code == Code.UNAVAILABLE:
+                # The reattach goes through the gateway.
+                self._direct_lan_failed(base_url)
+            try:
+                delay = session.reattach_delay(error)
+            except ProcessOutputLostError:
+                raise
+            except APIError as api_err:
+                if (
+                    not isinstance(error, ConnectError)
+                    or error.code in _EXEC_TRANSPORT_FAILURE_CODES
+                ):
+                    await self._handle_transport_failure(sandbox_id, api_err, command=command)
+                raise
+            await asyncio.sleep(delay)
 
     async def start_background_job(
         self,
@@ -6440,7 +7515,12 @@ class AsyncSandboxClient:
                     raise
                 await asyncio.sleep(_BACKGROUND_JOB_LAUNCH_BACKOFF_SECONDS * 2**attempt)
         if launch.exit_code != 0:
-            raise APIError(f"Failed to launch background job {job_id}: {launch.stderr.strip()}")
+            detail = launch.stderr.strip() or launch.stdout.strip() or "no output"
+            raise APIError(
+                f"Failed to launch background job {job_id} in sandbox {sandbox_id} "
+                f"(exit code {launch.exit_code}): {detail}",
+                sandbox_id=sandbox_id,
+            )
 
         return BackgroundJob(
             job_id=job_id,
@@ -6529,7 +7609,7 @@ class AsyncSandboxClient:
                 idempotent_post=True,
             )
         except APIError as exc:
-            if "HTTP 404" in str(exc) or "HTTP 405" in str(exc):
+            if _is_http_status(exc, 404, 405):
                 self._background_job_status_batch_supported = False
                 return None
             raise
@@ -6806,12 +7886,21 @@ class AsyncSandboxClient:
         consecutive_successes = 0
         image_build_deadline: Optional[float] = None
         timeout_seconds = _creation_timeout_seconds(max_attempts)
-        deadline = time.monotonic() + timeout_seconds
+        wait_started = time.monotonic()
+        deadline = wait_started + timeout_seconds
         poll_index = 0
         reachability_phase = False
         last_reachability_error: BaseException | None = None
-        while time.monotonic() < deadline:
+        last_status: Optional[str] = None
+        last_status_since = wait_started
+        while (now := time.monotonic()) < deadline:
             sandbox = await self._sandbox_status_batcher.get(sandbox_id)
+            current_status = (
+                sandbox.status.value if hasattr(sandbox.status, "value") else str(sandbox.status)
+            )
+            if current_status != last_status:
+                last_status = current_status
+                last_status_since = now
             if sandbox.status == "RUNNING":
                 if not reachability_phase:
                     reachability_phase = True
@@ -6841,9 +7930,11 @@ class AsyncSandboxClient:
                     consecutive_successes = 0
             elif sandbox.status in ["ERROR", "TERMINATED", "TIMEOUT"]:
                 ctx = {
-                    "status": sandbox.status,
+                    "status": current_status,
                     "error_type": sandbox.error_type,
                     "error_message": sandbox.error_message,
+                    "exit_code": getattr(sandbox, "exit_code", None),
+                    "termination_reason": getattr(sandbox, "termination_reason", None),
                 }
                 _raise_not_running_error(sandbox.sandbox_id, ctx)
             elif _is_waiting_for_image_build(sandbox):
@@ -6854,9 +7945,14 @@ class AsyncSandboxClient:
                 if image_build_deadline is None:
                     image_build_deadline = time.monotonic() + image_build_timeout_seconds
                 if time.monotonic() >= image_build_deadline:
+                    build_id = sandbox.pending_image_build_id
                     raise SandboxNotRunningError(
                         sandbox_id,
-                        message="Timeout waiting for the VM image build",
+                        status=current_status,
+                        message=(
+                            f"Timeout waiting for the VM image build "
+                            f"(build_id={build_id}) after {image_build_timeout_seconds:g}s"
+                        ),
                     )
                 await asyncio.sleep(10)
                 deadline = time.monotonic() + timeout_seconds
@@ -6878,9 +7974,17 @@ class AsyncSandboxClient:
                 last_reachability_error,
             )
             raise error from last_reachability_error
+        elapsed = time.monotonic() - wait_started
+        in_status = time.monotonic() - last_status_since
+        status_detail = (
+            f" (last status: {last_status} for {in_status:.1f}s, elapsed: {elapsed:.1f}s)"
+            if last_status
+            else f" (elapsed: {elapsed:.1f}s)"
+        )
         raise SandboxNotRunningError(
             sandbox_id,
-            message=f"Sandbox did not reach RUNNING within {timeout_seconds:g}s",
+            status=last_status,
+            message=f"Sandbox did not reach RUNNING within {timeout_seconds:g}s{status_detail}",
         )
 
     async def bulk_wait_for_creation(
@@ -6898,8 +8002,11 @@ class AsyncSandboxClient:
 
         _validate_unique_batch_values(sandbox_ids, "sandbox_ids")
         final_statuses: Dict[str, str] = {}
+        last_observed_statuses: Dict[str, str] = {}
+        pending_build_ids: Dict[str, str] = {}
         last_reachability_errors: Dict[str, BaseException] = {}
         image_build_deadline: Optional[float] = None
+        wait_started = time.monotonic()
 
         attempt = 0
         while attempt < max_attempts:
@@ -6924,31 +8031,38 @@ class AsyncSandboxClient:
                     for lease in leases:
                         lease.release()
             except Exception as exc:
-                if "429" in str(exc) or "Too Many Requests" in str(exc):
+                if _is_rate_limited(exc):
                     await asyncio.sleep(min(2**attempt, 60))
                     continue
                 raise
 
             if response.errors:
-                failures = [(error.sandbox_id, error.code) for error in response.errors]
-                raise RuntimeError(f"Sandboxes unavailable: {failures}")
+                failures = [
+                    (error.sandbox_id, error.code, error.message) for error in response.errors
+                ]
+                raise SandboxError(f"Sandboxes unavailable: {failures}")
 
             total_running = 0
-            all_failed = []
+            all_failed: list[SandboxStatusSnapshot] = []
             total_image_build_waiting = 0
             for snapshot in response.statuses:
                 status_value = snapshot.status.value
+                last_observed_statuses[snapshot.sandbox_id] = status_value
                 if status_value == "RUNNING":
                     total_running += 1
                     final_statuses[snapshot.sandbox_id] = status_value
+                    pending_build_ids.pop(snapshot.sandbox_id, None)
                 elif status_value in ["ERROR", "TERMINATED", "TIMEOUT"]:
-                    all_failed.append((snapshot.sandbox_id, status_value))
+                    all_failed.append(snapshot)
                     final_statuses[snapshot.sandbox_id] = status_value
                 elif _is_waiting_for_image_build(snapshot):
                     total_image_build_waiting += 1
+                    if snapshot.pending_image_build_id:
+                        pending_build_ids[snapshot.sandbox_id] = snapshot.pending_image_build_id
 
             if all_failed:
-                raise RuntimeError(f"Sandboxes failed: {all_failed}")
+                details = "; ".join(_format_bulk_failure(snap) for snap in all_failed)
+                raise SandboxError(f"Sandboxes failed: {details}")
 
             if total_running == len(sandbox_ids):
                 all_reachable = True
@@ -6990,17 +8104,22 @@ class AsyncSandboxClient:
 
         for sandbox_id in sandbox_ids:
             if sandbox_id not in final_statuses:
-                final_statuses[sandbox_id] = "TIMEOUT"
+                final_statuses[sandbox_id] = last_observed_statuses.get(sandbox_id, "TIMEOUT")
 
-        detail = ""
+        elapsed = time.monotonic() - wait_started
+        extras: list[str] = []
+        if pending_build_ids:
+            extras.append(f"Pending image builds: {pending_build_ids}")
         if last_reachability_errors:
             errors = {
                 sandbox_id: f"{error.__class__.__name__}: {error}"
                 for sandbox_id, error in last_reachability_errors.items()
             }
-            detail = f" Last reachability errors: {errors}"
-        raise RuntimeError(
-            f"Timeout waiting for sandboxes to be ready. Status: {final_statuses}.{detail}"
+            extras.append(f"Last reachability errors: {errors}")
+        detail = f" {' '.join(extras)}" if extras else ""
+        raise SandboxError(
+            f"Timeout waiting for sandboxes to be ready after {elapsed:.1f}s. "
+            f"Status: {final_statuses}.{detail}"
         )
 
     async def upload_file(
@@ -7034,8 +8153,9 @@ class AsyncSandboxClient:
 
         reauthed = False
         attempt = 0
+        last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/upload"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -7048,16 +8168,37 @@ class AsyncSandboxClient:
                 return FileUploadResponse.model_validate(response.json())
             except httpx.TimeoutException as e:
                 raise UploadTimeoutError(sandbox_id, file_path, effective_timeout) from e
+            except httpx.ReadError as e:
+                # The connection dropped mid-response. An upload overwrites the whole
+                # file, so resending it is safe.
+                if await self._should_retry_upload_error(e, attempt):
+                    attempt += 1
+                    continue
+                raise APIError(f"Upload failed: {e.__class__.__name__}: {e}") from e
             except httpx.HTTPStatusError as e:
+                last_error = e
                 if e.response.status_code == 507:
                     raise SandboxDiskFullError(
                         f"Upload failed: sandbox disk is full (no space left). "
-                        f"Details: {e.response.text}"
+                        f"Details: {e.response.text}",
+                        status_code=507,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
                     ) from e
-                if _is_gateway_sandbox_terminated(e.response):
+                if _is_gateway_sandbox_terminated(e.response) or _is_gateway_sandbox_not_found(
+                    e.response
+                ):
                     _raise_sandbox_gone(
-                        sandbox_id, await self._get_sandbox_error_context(sandbox_id), cause=e
+                        sandbox_id,
+                        await self._get_sandbox_error_context(sandbox_id),
+                        cause=e,
+                        api_error=True,
                     )
+                if _is_gateway_sandbox_shutting_down(e.response):
+                    api_err = build_api_error_from_response(
+                        e.response, fallback_error=e, prefix="Upload failed"
+                    )
+                    await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
                 if e.response.status_code == 401 and await self._should_retry_401(
                     sandbox_id, reauthed
                 ):
@@ -7070,20 +8211,31 @@ class AsyncSandboxClient:
                 elif await self._should_retry_upload_error(e, attempt):
                     attempt += 1
                     continue
-                error_details = (
-                    f"HTTP {e.response.status_code} {e.request.method} "
-                    f"{e.request.url}: {e.response.text}"
+                api_err = build_api_error_from_response(
+                    e.response, fallback_error=e, prefix="Upload failed"
                 )
-                raise APIError(f"Upload failed: {error_details}") from e
+                if e.response.status_code in RETRYABLE_5XX_STATUSES:
+                    await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+                raise api_err from e
             except httpx.RequestError as e:
-                req = getattr(e, "request", None)
-                method = getattr(req, "method", "?")
-                u = getattr(req, "url", "?")
-                raise APIError(f"Upload failed: {e.__class__.__name__} at {method} {u}: {e}") from e
+                api_err = APIError(
+                    f"Upload failed: {e.__class__.__name__}: {e}",
+                    sandbox_id=sandbox_id,
+                )
+                api_err.__cause__ = e
+                await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+            except (APIError, SandboxError):
+                raise
             except Exception as e:
-                raise APIError(f"Upload failed: {e.__class__.__name__}: {e}") from e
+                raise APIError(
+                    f"Upload failed: {e.__class__.__name__}: {e}", sandbox_id=sandbox_id
+                ) from e
 
-        raise APIError("Upload failed after retries")
+        suffix = f": {last_error}" if last_error else ""
+        raise APIError(
+            f"Upload failed after {attempt + 1} attempts (sandbox {sandbox_id}){suffix}",
+            sandbox_id=sandbox_id,
+        ) from last_error
 
     async def upload_bytes(
         self,
@@ -7108,8 +8260,9 @@ class AsyncSandboxClient:
 
         reauthed = False
         attempt = 0
+        last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/upload"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -7120,18 +8273,39 @@ class AsyncSandboxClient:
                 )
                 response.raise_for_status()
                 return FileUploadResponse.model_validate(response.json())
-            except httpx.TimeoutException:
-                raise UploadTimeoutError(sandbox_id, file_path, effective_timeout)
+            except httpx.TimeoutException as e:
+                raise UploadTimeoutError(sandbox_id, file_path, effective_timeout) from e
+            except httpx.ReadError as e:
+                # The connection dropped mid-response. An upload overwrites the whole
+                # file, so resending it is safe.
+                if await self._should_retry_upload_error(e, attempt):
+                    attempt += 1
+                    continue
+                raise APIError(f"Upload failed: {e.__class__.__name__}: {e}") from e
             except httpx.HTTPStatusError as e:
+                last_error = e
                 if e.response.status_code == 507:
                     raise SandboxDiskFullError(
                         f"Upload failed: sandbox disk is full (no space left). "
-                        f"Details: {e.response.text}"
+                        f"Details: {e.response.text}",
+                        status_code=507,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
                     ) from e
-                if _is_gateway_sandbox_terminated(e.response):
+                if _is_gateway_sandbox_terminated(e.response) or _is_gateway_sandbox_not_found(
+                    e.response
+                ):
                     _raise_sandbox_gone(
-                        sandbox_id, await self._get_sandbox_error_context(sandbox_id), cause=e
+                        sandbox_id,
+                        await self._get_sandbox_error_context(sandbox_id),
+                        cause=e,
+                        api_error=True,
                     )
+                if _is_gateway_sandbox_shutting_down(e.response):
+                    api_err = build_api_error_from_response(
+                        e.response, fallback_error=e, prefix="Upload failed"
+                    )
+                    await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
                 if e.response.status_code == 401 and await self._should_retry_401(
                     sandbox_id, reauthed
                 ):
@@ -7144,12 +8318,29 @@ class AsyncSandboxClient:
                 elif await self._should_retry_upload_error(e, attempt):
                     attempt += 1
                     continue
-                error_details = f"HTTP {e.response.status_code}: {e.response.text}"
-                raise APIError(f"Upload failed: {error_details}")
+                api_err = build_api_error_from_response(
+                    e.response, fallback_error=e, prefix="Upload failed"
+                )
+                if e.response.status_code in RETRYABLE_5XX_STATUSES:
+                    await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+                raise api_err from e
+            except httpx.RequestError as e:
+                api_err = APIError(
+                    f"Upload failed: {e.__class__.__name__}: {e}",
+                    sandbox_id=sandbox_id,
+                )
+                api_err.__cause__ = e
+                await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+            except (APIError, SandboxError):
+                raise
             except Exception as e:
-                raise APIError(f"Upload failed: {str(e)}")
+                raise APIError(f"Upload failed: {str(e)}", sandbox_id=sandbox_id) from e
 
-        raise APIError("Upload failed after retries")
+        suffix = f": {last_error}" if last_error else ""
+        raise APIError(
+            f"Upload failed after {attempt + 1} attempts (sandbox {sandbox_id}){suffix}",
+            sandbox_id=sandbox_id,
+        ) from last_error
 
     async def download_file(
         self,
@@ -7165,8 +8356,9 @@ class AsyncSandboxClient:
 
         reauthed = False
         attempt = 0
+        last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/download"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -7188,35 +8380,70 @@ class AsyncSandboxClient:
             except httpx.TimeoutException as e:
                 raise DownloadTimeoutError(sandbox_id, file_path, effective_timeout) from e
             except httpx.HTTPStatusError as e:
-                if _is_gateway_sandbox_terminated(e.response):
+                last_error = e
+                if _is_gateway_sandbox_terminated(e.response) or _is_gateway_sandbox_not_found(
+                    e.response
+                ):
                     _raise_sandbox_gone(
-                        sandbox_id, await self._get_sandbox_error_context(sandbox_id), cause=e
+                        sandbox_id,
+                        await self._get_sandbox_error_context(sandbox_id),
+                        cause=e,
+                        api_error=True,
                     )
+                if _is_gateway_sandbox_shutting_down(e.response):
+                    api_err = build_api_error_from_response(
+                        e.response, fallback_error=e, prefix="Download failed"
+                    )
+                    await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
                 if e.response.status_code == 401 and await self._should_retry_401(
                     sandbox_id, reauthed
                 ):
                     reauthed = True
                     continue
+                if e.response.status_code == 404:
+                    raise SandboxFileNotFoundError(
+                        f"File not found: {file_path}",
+                        status_code=404,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
+                    ) from e
+                if e.response.status_code == 507:
+                    raise SandboxDiskFullError(
+                        f"Download failed: sandbox disk is full (no space left). "
+                        f"Details: {e.response.text}",
+                        status_code=507,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
+                    ) from e
                 if e.response.status_code == 409:
                     if await self._should_retry_409(sandbox_id, e, attempt):
                         attempt += 1
                         continue
-                error_details = (
-                    f"HTTP {e.response.status_code} {e.request.method} "
-                    f"{e.request.url}: {e.response.text}"
+                api_err = build_api_error_from_response(
+                    e.response, fallback_error=e, prefix="Download failed"
                 )
-                raise APIError(f"Download failed: {error_details}") from e
+                if e.response.status_code in RETRYABLE_5XX_STATUSES:
+                    await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+                raise api_err from e
             except httpx.RequestError as e:
-                req = getattr(e, "request", None)
-                method = getattr(req, "method", "?")
-                u = getattr(req, "url", "?")
-                raise APIError(
-                    f"Download failed: {e.__class__.__name__} at {method} {u}: {e}"
-                ) from e
+                api_err = APIError(
+                    f"Download failed: {e.__class__.__name__}: {e}",
+                    sandbox_id=sandbox_id,
+                )
+                api_err.__cause__ = e
+                await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+            except (APIError, SandboxError):
+                raise
             except Exception as e:
-                raise APIError(f"Download failed: {e.__class__.__name__}: {e}") from e
+                raise APIError(
+                    f"Download failed: {e.__class__.__name__}: {e}", sandbox_id=sandbox_id
+                ) from e
 
-        raise APIError("Download failed after retries")
+        suffix = f": {last_error}" if last_error else ""
+        raise APIError(
+            f"Download failed after {attempt + 1} attempts (sandbox {sandbox_id}){suffix}",
+            sandbox_id=sandbox_id,
+        ) from last_error
 
     async def read_file(
         self,
@@ -7243,8 +8470,9 @@ class AsyncSandboxClient:
 
         reauthed = False
         attempt = 0
+        last_error: Optional[BaseException] = None
         for _ in range(MAX_GATEWAY_ATTEMPTS):
-            auth = await self._auth_cache.get_or_refresh(sandbox_id)
+            auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}/read-file"
             headers = {"Authorization": f"Bearer {auth['token']}"}
@@ -7255,46 +8483,76 @@ class AsyncSandboxClient:
                 response.raise_for_status()
                 return ReadFileResponse.model_validate(response.json())
             except httpx.TimeoutException as e:
-                raise APIError(
-                    f"Read file timed out after {effective_timeout}s "
-                    f"({e.__class__.__name__}): {file_path}"
+                raise ReadFileTimeoutError(
+                    sandbox_id,
+                    file_path,
+                    effective_timeout,
+                    cause_name=e.__class__.__name__,
                 ) from e
             except httpx.HTTPStatusError as e:
-                if _is_gateway_sandbox_terminated(e.response):
+                last_error = e
+                if _is_gateway_sandbox_terminated(e.response) or _is_gateway_sandbox_not_found(
+                    e.response
+                ):
                     _raise_sandbox_gone(
-                        sandbox_id, await self._get_sandbox_error_context(sandbox_id), cause=e
+                        sandbox_id,
+                        await self._get_sandbox_error_context(sandbox_id),
+                        cause=e,
+                        api_error=True,
                     )
+                if _is_gateway_sandbox_shutting_down(e.response):
+                    api_err = build_api_error_from_response(
+                        e.response, fallback_error=e, prefix="Read file failed"
+                    )
+                    await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
                 if e.response.status_code == 401 and await self._should_retry_401(
                     sandbox_id, reauthed
                 ):
                     reauthed = True
                     continue
                 if e.response.status_code == 404:
-                    raise SandboxFileNotFoundError(f"File not found: {file_path}") from e
+                    raise SandboxFileNotFoundError(
+                        f"File not found: {file_path}",
+                        status_code=404,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
+                    ) from e
                 if e.response.status_code == 413:
                     raise SandboxFileTooLargeError(
-                        f"File too large to read: {file_path}: {e.response.text}"
+                        f"File too large to read: {file_path}: {e.response.text}",
+                        status_code=413,
+                        sandbox_id=sandbox_id,
+                        request_id=e.response.headers.get("x-request-id") or None,
                     ) from e
                 if e.response.status_code == 409:
                     if await self._should_retry_409(sandbox_id, e, attempt):
                         attempt += 1
                         continue
-                error_details = (
-                    f"HTTP {e.response.status_code} {e.request.method} "
-                    f"{e.request.url}: {e.response.text}"
+                api_err = build_api_error_from_response(
+                    e.response, fallback_error=e, prefix="Read file failed"
                 )
-                raise APIError(f"Read file failed: {error_details}") from e
+                if e.response.status_code in RETRYABLE_5XX_STATUSES:
+                    await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+                raise api_err from e
             except httpx.RequestError as e:
-                req = getattr(e, "request", None)
-                method = getattr(req, "method", "?")
-                u = getattr(req, "url", "?")
-                raise APIError(
-                    f"Read file failed at {method} {u}: {_format_exception_diagnostic(e)}"
-                ) from e
+                api_err = APIError(
+                    f"Read file failed: {_format_exception_diagnostic(e)}",
+                    sandbox_id=sandbox_id,
+                )
+                api_err.__cause__ = e
+                await self._handle_transport_failure(sandbox_id, api_err, attempts=attempt + 1)
+            except (APIError, SandboxError):
+                raise
             except Exception as e:
-                raise APIError(f"Read file failed: {e.__class__.__name__}: {e}") from e
+                raise APIError(
+                    f"Read file failed: {e.__class__.__name__}: {e}", sandbox_id=sandbox_id
+                ) from e
 
-        raise APIError("Read file failed after retries")
+        suffix = f": {last_error}" if last_error else ""
+        raise APIError(
+            f"Read file failed after {attempt + 1} attempts (sandbox {sandbox_id}){suffix}",
+            sandbox_id=sandbox_id,
+        ) from last_error
 
     async def _close(self) -> None:
         self._operation_leases.begin_close()

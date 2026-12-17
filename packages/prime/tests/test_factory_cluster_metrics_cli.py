@@ -164,7 +164,7 @@ class _DummyAPIClient:
         self.calls.append({"endpoint": endpoint, "params": params})
         if endpoint == STATUS_ENDPOINT:
             if self._status is None:
-                raise NotFoundError("HTTP 404: Not Found")
+                raise NotFoundError("Not Found", status_code=404)
             if isinstance(self._status, Exception):
                 raise self._status
             return self._status
@@ -366,7 +366,7 @@ def test_unknown_keys_are_tolerated_and_not_rendered(monkeypatch: pytest.MonkeyP
 
 
 def test_unknown_node_is_a_friendly_404(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install(monkeypatch, NotFoundError("HTTP 404: Not Found"))
+    _install(monkeypatch, NotFoundError("Not Found", status_code=404))
 
     result, output = _run("pc_123", "--node", "gpu-99")
 
@@ -428,10 +428,10 @@ def test_table_current_only_hides_trends(monkeypatch: pytest.MonkeyPatch) -> Non
 @pytest.mark.parametrize(
     ("error", "code", "exit_code"),
     [
-        (NotFoundError("HTTP 404: Not Found"), "not_found", 3),
+        (NotFoundError("Not Found", status_code=404), "not_found", 3),
         (UnauthorizedError("API key unauthorized."), "unauthorized", 4),
-        (ServerError("HTTP 503: unavailable"), "metrics_unavailable", 5),
-        (ServerError("HTTP 500: boom"), "server_error", 1),
+        (ServerError("unavailable", status_code=503), "metrics_unavailable", 5),
+        (ServerError("boom", status_code=500), "server_error", 1),
     ],
 )
 def test_json_errors_are_structured_on_stderr(
@@ -468,7 +468,10 @@ def test_json_usage_errors_are_structured(monkeypatch: pytest.MonkeyPatch) -> No
 
 @pytest.mark.parametrize(
     ("error", "exit_code"),
-    [(NotFoundError("HTTP 404: Not Found"), 3), (ServerError("HTTP 503: unavailable"), 1)],
+    [
+        (NotFoundError("Not Found", status_code=404), 3),
+        (ServerError("unavailable", status_code=503), 1),
+    ],
 )
 @pytest.mark.parametrize("selector", ["research h100", "2"])
 def test_failed_status_lookup_does_not_send_a_name_as_id(
@@ -496,7 +499,7 @@ def test_help_documents_current_only_errors_and_exit_codes() -> None:
 
 
 def test_failed_status_lookup_still_passes_an_id_through(monkeypatch: pytest.MonkeyPatch) -> None:
-    status = ServerError("HTTP 503: unavailable")
+    status = ServerError("unavailable", status_code=503)
     dummy = _install(monkeypatch, _payload(), status=status, team_id="team-1")
 
     result, _ = _run("pc_123")
@@ -529,10 +532,10 @@ def test_unavailable_metrics_say_why(
 @pytest.mark.parametrize(
     ("error", "expected", "exit_code"),
     [
-        (NotFoundError("HTTP 404: Not Found"), "was not found, or you are not a member", 3),
-        (ServerError("HTTP 503: unavailable"), "the metrics store can't be reached", 5),
+        (NotFoundError("Not Found", status_code=404), "was not found, or you are not a member", 3),
+        (ServerError("unavailable", status_code=503), "the metrics store can't be reached", 5),
         (UnauthorizedError("API key unauthorized."), "need the factory read scope", 4),
-        (ServerError("HTTP 500: boom"), "HTTP 500: boom", 1),
+        (ServerError("boom", status_code=500), "boom", 1),
     ],
 )
 def test_api_errors_are_friendly(
@@ -550,7 +553,7 @@ def test_api_errors_are_friendly(
 
 def test_not_found_without_a_team_points_at_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     """A teamless 404 is usually an unresolved display name, not a missing cluster."""
-    _install(monkeypatch, NotFoundError("HTTP 404: Not Found"))
+    _install(monkeypatch, NotFoundError("Not Found", status_code=404))
 
     result, output = _run("dell-h100-nj")
 
@@ -593,7 +596,7 @@ def test_an_unknown_id_falls_back_to_the_status_lookup(monkeypatch: pytest.Monke
     status = _status({"id": "pc_123", "display_name": "abcdefghij0123456789"})
     dummy = _install(
         monkeypatch,
-        NotFoundError("HTTP 404: Not Found"),
+        NotFoundError("Not Found", status_code=404),
         _payload(),
         status=status,
         team_id="team-1",
@@ -610,7 +613,7 @@ def test_a_resolved_name_does_not_look_up_twice(monkeypatch: pytest.MonkeyPatch)
     """A name already cost a status call; a 404 after it is the answer, not a retry."""
     status = _status({"id": "pc_123", "display_name": "research-h100"})
     dummy = _install(
-        monkeypatch, NotFoundError("HTTP 404: Not Found"), status=status, team_id="team-1"
+        monkeypatch, NotFoundError("Not Found", status_code=404), status=status, team_id="team-1"
     )
 
     result, output = _run("research-h100", "--node", "gpu-99")
@@ -624,7 +627,7 @@ def test_a_node_404_without_a_team_still_points_at_switch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The cause is the same with --node: nothing can resolve a name without a team."""
-    _install(monkeypatch, NotFoundError("HTTP 404: Not Found"))
+    _install(monkeypatch, NotFoundError("Not Found", status_code=404))
 
     result, output = _run("dell-h100-nj", "--node", "gpu-01")
 
@@ -683,7 +686,7 @@ def test_watch_refreshes_and_survives_a_failed_refresh(monkeypatch: pytest.Monke
     dummy = _install(
         monkeypatch,
         _payload(),
-        ServerError("HTTP 503: unavailable"),
+        ServerError("unavailable", status_code=503),
         _payload(nodes=[_node("gpu-01", util=12.0)]),
     )
     sleeps = _stop_after(monkeypatch, 3)
@@ -1020,3 +1023,97 @@ def test_help_marks_unpopulated_keys() -> None:
     output = " ".join(strip_ansi(result.output).split())
     assert "Not yet populated by every server (null until then): gpu_memory_total_bytes" in output
     assert "gpu_nvlink_bytes_per_second" in output and ".coverage = {<metric>" in output
+
+
+def _xid(gpu: int, code: int, meaning: Optional[str], minutes_ago: int, active: bool):
+    from datetime import datetime, timedelta, timezone
+
+    seen = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    stamp = seen.isoformat().replace("+00:00", "Z")
+    return {
+        "gpu": gpu,
+        "code": code,
+        "meaning": meaning,
+        "first_seen": stamp,
+        "last_seen": stamp,
+        "active": active,
+    }
+
+
+def _xid_payload() -> Dict[str, Any]:
+    broken = _node("gpu-01")
+    broken["health"] = "gpu_error"
+    broken["xid_errors"] = [
+        _xid(5, 79, "GPU fell off the bus", 5, True),
+        _xid(2, 13, None, 120, False),
+    ]
+    healthy = _node("gpu-02")
+    healthy["health"] = "ok"
+    healthy["xid_errors"] = []
+    for node, sm in ((broken, 1410.0), (healthy, 1980.0)):
+        node["current"]["gpu_sm_clock_mhz"] = sm
+        node["current"]["gpu_nvlink_bytes_per_second"] = 120 * GIB
+        node["coverage"] = {"gpu_nvlink_bytes_per_second": {"reporting": 7, "total": 8}}
+    return _payload(nodes=[broken, healthy])
+
+
+def test_gpu_error_node_never_reads_ready_and_lists_xids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, _xid_payload())
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    rows: Dict[str, str] = {}
+    for line in output.splitlines():
+        if line.startswith("gpu-0"):
+            rows.setdefault(line.split()[0], line)
+    assert "GPU error" in rows["gpu-01"] and "ready" not in rows["gpu-01"]
+    assert "2 (1 active)" in rows["gpu-01"]
+    assert "ready" in rows["gpu-02"] and "GPU error" not in rows["gpu-02"]
+    for header in ("XIDS", "MEANING", "LAST SEEN"):
+        assert header in output
+    details = [line for line in output.splitlines() if line.startswith("gpu-01") and "ago" in line]
+    assert len(details) == 2
+    assert "79" in details[0] and "GPU fell off the bus" in details[0]
+    assert "5m ago" in details[0] and "active" in details[0]
+    assert "13" in details[1] and "2h ago" in details[1] and "recent" in details[1]
+
+
+def test_cluster_view_shows_sm_clock_and_nvlink(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(monkeypatch, _xid_payload())
+
+    result, output = _run("pc_123")
+
+    assert result.exit_code == 0, result.output
+    assert "SM CLOCK" in output and "NVLINK" in output
+    assert "1410 MHz" in output and "1980 MHz" in output
+    assert "120 GiB/s (7/8)" in output
+
+
+def test_node_view_shows_health_and_xid_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _xid_payload()
+    payload["nodes"] = payload["nodes"][:1]
+    _install(monkeypatch, payload)
+
+    result, output = _run("pc_123", "--node", "gpu-01")
+
+    assert result.exit_code == 0, result.output
+    assert "GPU error" in output and "2 (1 active)" in output
+    assert "SM CLOCK" in output and "1410 MHz" in output
+    assert "GPU fell off the bus" in output and "LAST SEEN" in output
+
+
+def test_xids_pass_through_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _xid_payload()
+    _install(monkeypatch, payload)
+
+    result = runner.invoke(
+        app, ["factory", "metrics", "pc_123", "--json", "--current-only"], env=TEST_ENV
+    )
+
+    assert result.exit_code == 0, result.output
+    nodes = json.loads(result.stdout)["nodes"]
+    assert nodes[0]["health"] == "gpu_error"
+    assert nodes[0]["xid_errors"] == payload["nodes"][0]["xid_errors"]

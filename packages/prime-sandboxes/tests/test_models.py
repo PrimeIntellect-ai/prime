@@ -27,7 +27,6 @@ def test_create_sandbox_request_defaults():
     assert request.gpu_count == 0
     assert request.gpu_type is None
     assert request.timeout_minutes == 60
-    assert request.region is None
     assert request.labels == []
     assert request.start_command is None
 
@@ -122,18 +121,6 @@ def test_vm_rejects_legacy_string_start_command():
         )
 
 
-def test_create_sandbox_request_accepts_region():
-    """Test region is accepted for multi-cluster sandbox creation"""
-    request = CreateSandboxRequest(
-        name="regional-sandbox",
-        docker_image="python:3.11-slim",
-        region="eu-west",
-    )
-
-    assert request.region == "eu-west"
-    assert request.model_dump(exclude_none=True)["region"] == "eu-west"
-
-
 def test_create_sandbox_request_requires_gpu_type_for_gpu_count():
     """Test gpu_type is required when gpu_count > 0"""
     with pytest.raises(ValidationError):
@@ -193,6 +180,32 @@ def test_idle_timeout_is_supported():
     assert request.idle_timeout_minutes == 10
 
 
+def test_restart_policy_fields():
+    """restart_policy='always' needs an interval; the checkpoint fields need 'always'."""
+    request = CreateSandboxRequest(
+        name="restartable",
+        docker_image="python:3.11-slim",
+        restart_policy="always",
+        checkpoint_interval_minutes=15,
+        checkpoint_retention=3,
+    )
+    payload = request.model_dump(exclude_none=True)
+    assert payload["restart_policy"] == "always"
+    assert payload["checkpoint_interval_minutes"] == 15
+    assert payload["checkpoint_retention"] == 3
+    assert "restart_policy" not in CreateSandboxRequest(
+        name="plain", docker_image="python:3.11-slim"
+    ).model_dump(exclude_none=True)
+    for bad in (
+        {"restart_policy": "always"},
+        {"checkpoint_interval_minutes": 15},
+        {"restart_policy": "never", "checkpoint_retention": 2},
+        {"restart_policy": "always", "checkpoint_interval_minutes": 1},
+    ):
+        with pytest.raises(ValidationError):
+            CreateSandboxRequest(name="bad", docker_image="python:3.11-slim", **bad)
+
+
 def test_sandbox_status_enum():
     """Test SandboxStatus enum values"""
     assert SandboxStatus.PENDING == "PENDING"
@@ -218,7 +231,6 @@ def test_sandbox_model_with_alias():
         "labels": ["test"],
         "createdAt": "2024-01-01T00:00:00Z",
         "updatedAt": "2024-01-01T00:00:00Z",
-        "region": "eu-west",
     }
 
     sandbox = Sandbox.model_validate(data)
@@ -230,7 +242,6 @@ def test_sandbox_model_with_alias():
     assert sandbox.status == "RUNNING"
     assert sandbox.gpu_type == "H100_80GB"
     assert sandbox.vm is True
-    assert sandbox.region == "eu-west"
 
 
 def test_image_update_source_forms_are_mutually_exclusive():
@@ -313,3 +324,17 @@ def test_update_images_response_parses_owner_union():
         }
     )
     assert isinstance(response.results[0].after.owner, PlatformImageOwner)
+
+
+def test_spot_requires_gpus_and_is_omitted_by_default() -> None:
+    """spot is sent only when set, and only for GPU sandboxes."""
+    on_demand = CreateSandboxRequest(name="a", docker_image="python:3.11-slim")
+    assert "spot" not in on_demand.model_dump(exclude_none=True)
+
+    spot = CreateSandboxRequest(
+        name="b", docker_image="python:3.11-slim", gpu_count=1, gpu_type="RTX_PRO_6000", spot=True
+    )
+    assert spot.model_dump(exclude_none=True)["spot"] is True
+
+    with pytest.raises(ValueError, match="spot requires gpu_count"):
+        CreateSandboxRequest(name="c", docker_image="python:3.11-slim", spot=True)

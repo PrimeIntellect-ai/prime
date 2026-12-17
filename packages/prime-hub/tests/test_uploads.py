@@ -182,7 +182,7 @@ def test_an_interrupted_large_upload_resumes(client, hub, large):
 
     hub.intercept = intercept
     item = client.tasks.upload(large, owner="research").items[0]
-    assert item.status == "failed" and "403" in item.error
+    assert item.status == "failed" and item.error == "The upload was refused"
     hub.intercept = None
     sent = hub.calls("PUT", "/upload-")
     assert client.tasks.upload(large, owner="research").items[0].status == "created"

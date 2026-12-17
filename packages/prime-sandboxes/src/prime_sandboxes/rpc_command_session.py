@@ -9,6 +9,7 @@ from google.protobuf.message import Message
 
 from ._connectrpc import PYQWEST_BODY_READ_ERROR_MARKERS
 from ._proto.command_session import command_session_pb2
+from .exceptions import ProcessOutputLostError
 
 
 class _CommandSpecLike(Protocol):
@@ -73,6 +74,9 @@ class _CommandSessionDataEventLike(Protocol):
 class _CommandSessionEndEventLike(Protocol):
     exit_code: int
     output_sequence: int
+    status: str
+    kill_cause: int
+    output_truncated: bool
 
 
 class _CommandSessionEventLike(Protocol):
@@ -231,6 +235,76 @@ def is_transient_control_fault(error: ConnectError) -> bool:
     )
 
 
+class ReplayCursor:
+    """Output-replay bookkeeping for one command session across re-attaches.
+
+    ``accept`` validates each streamed event before its bytes are exposed: a
+    changed pid, a sequence gap, or an end event that disagrees with the
+    received sequence raises ProcessOutputLostError instead of yielding
+    incomplete output. It returns False for a replayed duplicate to skip.
+    """
+
+    def __init__(self, sandbox_id: str | None = None) -> None:
+        self.sandbox_id = sandbox_id
+        self.sequence = 0
+        self.replay: bool | None = None
+        self.interrupted = False
+        self.pid: int | None = None
+
+    def _lost(self, message: str) -> ProcessOutputLostError:
+        prefix = f"sandbox {self.sandbox_id}: " if self.sandbox_id else ""
+        return ProcessOutputLostError(prefix + message, sandbox_id=self.sandbox_id)
+
+    def accept(self, response: Message) -> bool:
+        event = cast(_CommandSessionStartResponseLike, response).event
+        kind = event.WhichOneof("event")
+        if kind == "start":
+            pid = int(event.start.pid)
+            if self.pid is not None and self.pid != pid:
+                raise self._lost(
+                    "Process identity changed while reconnecting "
+                    "(the sandbox service restarted or the VM was replaced)"
+                )
+            self.pid = pid
+            supported = event.start.output_replay
+            if (self.interrupted or self.replay is True) and not supported:
+                raise self._lost(
+                    "Process stream interrupted, but the sandbox does not support output replay; "
+                    "complete output cannot be guaranteed"
+                )
+            self.replay = supported
+        elif kind == "data" and self.replay:
+            sequence = event.data.sequence
+            if sequence == 0 or sequence > self.sequence + 1:
+                raise self._lost(
+                    f"Process output gap: expected sequence {self.sequence + 1}, "
+                    f"received {sequence} (output buffer rolled over or the sandbox restarted)"
+                )
+            if sequence <= self.sequence:
+                return False
+            self.sequence = sequence
+        elif kind == "end" and self.replay:
+            # A truncated end reports output the node dropped on purpose; the
+            # caller sees output_truncated instead of a lost-output error.
+            truncated = bool(getattr(event.end, "output_truncated", False))
+            if not truncated and event.end.output_sequence != self.sequence:
+                raise self._lost(
+                    f"Process exited with missing output: received sequence "
+                    f"{self.sequence}, final sequence {event.end.output_sequence} "
+                    "(buffered output was evicted before delivery)"
+                )
+        return True
+
+    def interrupt(self, error: BaseException | None) -> None:
+        """Record a dropped stream; without replay, output already lost is unrecoverable."""
+        self.interrupted = True
+        if self.replay is False:
+            raise self._lost(
+                "Process stream interrupted, but the sandbox does not support output replay; "
+                "complete output cannot be guaranteed"
+            ) from error
+
+
 def build_command_session_start_request(
     *,
     command: str,
@@ -328,25 +402,48 @@ def parse_command_session_start_event(
     return None
 
 
-def collect_command_session_start_event(
-    response: Message,
-    stdout_parts: bytearray,
-    stderr_parts: bytearray,
-) -> Optional[int]:
-    event = parse_command_session_start_event(response)
-    if event is None:
-        return None
-    kind, value = event
-    if kind == "stdout":
-        assert isinstance(value, bytes)
-        if value:
-            stdout_parts.extend(value)
-    elif kind == "stderr":
-        assert isinstance(value, bytes)
-        if value:
-            stderr_parts.extend(value)
-    elif kind == "end":
-        assert isinstance(value, int)
-        return value
+_KILL_CAUSE_NAMES: Dict[int, str] = {
+    1: "timeout",
+    2: "oom",
+    3: "signal",
+}
 
-    return None
+
+class CommandEndInfo:
+    """Structured terminal metadata from a CommandSession EndEvent."""
+
+    __slots__ = ("exit_code", "kill_cause", "status", "output_truncated")
+
+    def __init__(
+        self,
+        exit_code: int,
+        kill_cause: Optional[str] = None,
+        status: Optional[str] = None,
+        output_truncated: bool = False,
+    ) -> None:
+        self.exit_code = exit_code
+        self.kill_cause = kill_cause
+        self.status = status
+        self.output_truncated = output_truncated
+
+
+def parse_command_session_end_info(response: Message) -> Optional[CommandEndInfo]:
+    """Extract terminal EndEvent metadata when present."""
+    start_response = cast(_CommandSessionStartResponseLike, response)
+    if not start_response.HasField("event"):
+        return None
+    event = start_response.event
+    if event.WhichOneof("event") != "end":
+        return None
+    end = event.end
+    raw_kill_cause = int(getattr(end, "kill_cause", 0) or 0)
+    kill_cause = _KILL_CAUSE_NAMES.get(raw_kill_cause)
+    raw_status = getattr(end, "status", "") or ""
+    status = raw_status.strip() or None
+    output_truncated = bool(getattr(end, "output_truncated", False))
+    return CommandEndInfo(
+        exit_code=int(end.exit_code),
+        kill_cause=kill_cause,
+        status=status,
+        output_truncated=output_truncated,
+    )

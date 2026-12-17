@@ -29,6 +29,7 @@ from prime_sandboxes.image_references import is_docker_hub_reference
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
+from ..core import is_http_status
 from ..utils import get_console
 
 console = get_console()
@@ -481,7 +482,7 @@ def submit_source_build(
     except APIError as e:
         if _is_quota_429(e):
             raise QuotaExceededError(str(e)) from e
-        if _is_http_429(e):
+        if is_http_status(e, 429):
             raise SubmitRateLimited(str(e), retry_after=SOURCE_RATE_LIMIT_PAUSE_SECONDS) from e
         raise
 
@@ -762,13 +763,33 @@ def load_harbor_specs(
 _QUOTA_DETAIL_MARKERS = ("image limit exceeded", "image storage limit exceeded")
 
 
-def _is_http_429(error: APIError) -> bool:
-    return "HTTP 429" in str(error)
+_BULK_SIGNED_URL_RE = re.compile(r"https?://[^\s'\")]+")
+
+
+def _sanitize_bulk_upload_error(exc: BaseException) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        reason = exc.response.reason_phrase or ""
+        header = f"Upload failed: HTTP {status} {reason}".strip()
+        body = (exc.response.text or "").strip()
+        if body:
+            body = _BULK_SIGNED_URL_RE.sub("<redacted-url>", body)[:300]
+            return f"{header}: {body}"
+        return header
+    if isinstance(exc, httpx.HTTPError):
+        return _BULK_SIGNED_URL_RE.sub(
+            "<redacted-url>", f"Upload failed: {exc.__class__.__name__}: {exc}"
+        )
+    return str(exc)
 
 
 def _is_quota_429(error: APIError) -> bool:
+    if not is_http_status(error, 429):
+        return False
+    if getattr(error, "retryable", None) is False:
+        return True
     message = str(error).lower()
-    return _is_http_429(error) and any(marker in message for marker in _QUOTA_DETAIL_MARKERS)
+    return any(marker in message for marker in _QUOTA_DETAIL_MARKERS)
 
 
 def _request_with_rate_limit_retry(
@@ -788,7 +809,7 @@ def _request_with_rate_limit_retry(
         except APIError as e:
             if _is_quota_429(e):
                 raise QuotaExceededError(str(e)) from e
-            if not _is_http_429(e) or attempt == RATE_LIMIT_MAX_ATTEMPTS:
+            if not is_http_status(e, 429) or attempt == RATE_LIMIT_MAX_ATTEMPTS:
                 raise
             time.sleep(delay)
             delay = min(delay * 2, RATE_LIMIT_BACKOFF_MAX_SECONDS)
@@ -959,7 +980,13 @@ def run_bulk_jobs(
                         raise
                     except (APIError, httpx.HTTPError, OSError) as e:
                         consecutive_deferrals = 0
-                        record(BuildOutcome(spec=spec, status="SUBMIT_FAILED", error=str(e)))
+                        record(
+                            BuildOutcome(
+                                spec=spec,
+                                status="SUBMIT_FAILED",
+                                error=_sanitize_bulk_upload_error(e),
+                            )
+                        )
                     else:
                         consecutive_deferrals = 0
                         in_flight[build_id] = _InFlightBuild(

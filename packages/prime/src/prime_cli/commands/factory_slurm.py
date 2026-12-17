@@ -16,7 +16,7 @@ from ..api.factory_slurm import (
     FactorySlurmMember,
 )
 from ..client import APIClient, APIError
-from ..core import Config
+from ..core import Config, is_http_status
 from ..utils import (
     PlainTyper,
     confirm_or_skip,
@@ -418,32 +418,23 @@ RESIZE_JSON_HELP = json_output_help(
 
 
 RESIZE_ERROR_HINTS = {
-    "HTTP 400": ("Ensure numNodes is >= 1 and <= 512 with sufficient resources."),
-    "HTTP 403": (
+    400: ("Ensure numNodes is >= 1 and <= 512 with sufficient resources."),
+    403: (
         "Resizing requires an API key with the factory:write scope, team admin "
         "privileges, and a cluster with self-service enabled."
     ),
-    "HTTP 404": "Cluster not found. Check the cluster ID and team context.",
-    "HTTP 409": (
+    404: "Cluster not found. Check the cluster ID and team context.",
+    409: (
         "The cluster may not be running, another operation is in progress, "
         "or there are insufficient idle nodes."
     ),
-    "HTTP 502": "Node labels were changed but verification failed. Check cluster status.",
-    "HTTP 503": ("Slurm state unavailable. This is likely temporary - please retry in a moment."),
+    502: "Node labels were changed but verification failed. Check cluster status.",
+    503: ("Slurm state unavailable. This is likely temporary - please retry in a moment."),
 }
 LOOKUP_403_HINT = "Looking up the cluster requires an API key with the slurm_clusters:read scope."
 
 RESIZE_WAIT_TIMEOUT_S = 300
 RESIZE_POLL_INTERVAL_S = 5
-
-
-def _resize_error_hint(error: APIError) -> Optional[str]:
-    """Status-code-specific guidance for a failed resize request."""
-    error_str = str(error)
-    for status, hint in RESIZE_ERROR_HINTS.items():
-        if status in error_str:
-            return hint
-    return None
 
 
 def _target_gpu_count(
@@ -546,7 +537,7 @@ def resize_cluster(
         cluster = _find_cluster(team_id, cluster_id, err_console)
     except (APIError, ValueError) as e:
         err_console.print(f"[red]Error:[/red] {escape(str(e))}")
-        if "HTTP 403" in str(e):
+        if is_http_status(e, 403):
             err_console.print(f"[dim]{LOOKUP_403_HINT}[/dim]")
         raise typer.Exit(1)
     gpus_before = cluster.gpu_count
@@ -567,7 +558,7 @@ def resize_cluster(
         response = _client().resize_cluster(team_id, cluster_id, nodes)
     except APIError as e:
         err_console.print(f"[red]Error:[/red] {escape(str(e))}")
-        hint = _resize_error_hint(e)
+        hint = RESIZE_ERROR_HINTS.get(e.status_code)
         if hint:
             err_console.print(f"[dim]{hint}[/dim]")
         raise typer.Exit(1)

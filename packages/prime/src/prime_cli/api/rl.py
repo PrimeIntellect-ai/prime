@@ -2,8 +2,9 @@
 
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 from prime_cli.core import APIClient, APIError
 
@@ -106,6 +107,9 @@ class RLRun(BaseModel):
     started_at: Optional[datetime] = Field(None, alias="startedAt")
     completed_at: Optional[datetime] = Field(None, alias="completedAt")
     error_message: Optional[str] = Field(None, alias="errorMessage")
+    # The operator's startup stage (PreparingConfiguration while the cluster
+    # resolves the config).
+    stage: Optional[str] = None
     created_at: datetime = Field(..., alias="createdAt")
     updated_at: datetime = Field(..., alias="updatedAt")
 
@@ -139,6 +143,34 @@ class RLCheckpoint(BaseModel):
     uploaded_at: Optional[datetime] = Field(None, alias="uploadedAt")
 
     model_config = ConfigDict(populate_by_name=True)
+
+
+class CheckpointDownloadFile(BaseModel):
+    """One file of a checkpoint with its presigned URL. The URL carries a
+    signature: never print or log it."""
+
+    filename: str
+    # Relative to the step directory; == filename for shared hosted runs.
+    path: str
+    url: str = Field(..., repr=False)
+    size: int = Field(..., ge=0)
+
+
+class CheckpointDownloadPage(BaseModel):
+    """One page of GET /rft/checkpoints/{id}/download. total_size and
+    file_count cover the whole checkpoint; next_offset is None on the last
+    page. Shared hosted runs return a single page with run_id, step and
+    expires_at None."""
+
+    checkpoint_id: str
+    run_id: Optional[str] = None
+    step: Optional[int] = None
+    files: List[CheckpointDownloadFile] = Field(default_factory=list)
+    total_size: int = Field(..., ge=0)
+    file_count: int = Field(..., ge=0)
+    offset: int = 0
+    next_offset: Optional[int] = None
+    expires_at: Optional[datetime] = None
 
 
 class EnvServerInfo(BaseModel):
@@ -198,29 +230,24 @@ class RLClient:
                 params["mine"] = "true"
             response = self.client.get("/rft/runs", params=params)
             return RLRunPage.model_validate(response)
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to list Hosted Training runs: {e.response.text}")
-            raise APIError(f"Failed to list Hosted Training runs: {str(e)}")
+        except ValidationError as e:
+            raise APIError(
+                "Failed to list Hosted Training runs: unexpected response from the server."
+            ) from e
 
     def stop_run(self, run_id: str) -> RLRun:
         """Stop a running Hosted Training run."""
         try:
             response = self.client.request("PUT", f"/rft/runs/{run_id}/stop")
             return RLRun.model_validate(response.get("run"))
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to stop Hosted Training run: {e.response.text}")
-            raise APIError(f"Failed to stop Hosted Training run: {str(e)}")
+        except ValidationError as e:
+            raise APIError(
+                "Failed to stop Hosted Training run: unexpected response from the server."
+            ) from e
 
     def delete_run(self, run_id: str) -> None:
         """Delete a Hosted Training run."""
-        try:
-            self.client.delete(f"/rft/runs/{run_id}")
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to delete Hosted Training run: {e.response.text}")
-            raise APIError(f"Failed to delete Hosted Training run: {str(e)}")
+        self.client.delete(f"/rft/runs/{run_id}")
 
     def rename_run(self, run_id: str, name: str) -> RLRun:
         """Rename a Hosted Training run. The server trims `name` and requires
@@ -228,12 +255,10 @@ class RLClient:
         try:
             response = self.client.patch(f"/rft/runs/{run_id}", json={"name": name})
             return RLRun.model_validate(response.get("run"))
-        except APIError:
-            raise
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to rename Hosted Training run: {e.response.text}")
-            raise APIError(f"Failed to rename Hosted Training run: {str(e)}")
+        except ValidationError as e:
+            raise APIError(
+                "Failed to rename Hosted Training run: unexpected response from the server."
+            ) from e
 
     def restart_run(self, run_id: str) -> RLRun:
         """Restart a running Hosted Training run from its latest checkpoint.
@@ -244,10 +269,10 @@ class RLClient:
         try:
             response = self.client.request("PUT", f"/rft/runs/{run_id}/restart")
             return RLRun.model_validate(response.get("run"))
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to restart Hosted Training run: {e.response.text}")
-            raise APIError(f"Failed to restart Hosted Training run: {str(e)}")
+        except ValidationError as e:
+            raise APIError(
+                "Failed to restart Hosted Training run: unexpected response from the server."
+            ) from e
 
     def list_checkpoints(
         self, run_id: str, status_filter: Optional[str] = None
@@ -263,10 +288,31 @@ class RLClient:
             )
             checkpoints_data = response.get("checkpoints", [])
             return [RLCheckpoint.model_validate(cp) for cp in checkpoints_data]
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to list checkpoints: {e.response.text}")
-            raise APIError(f"Failed to list checkpoints: {str(e)}")
+        except ValidationError as e:
+            raise APIError(
+                "Failed to list checkpoints: unexpected response from the server."
+            ) from e
+
+    def get_checkpoint_download_page(
+        self, checkpoint_id: str, offset: int = 0, limit: int = 1000
+    ) -> CheckpointDownloadPage:
+        """One page of presigned download URLs for a checkpoint's files.
+
+        Typed APIError subclasses (NotFoundError, ServerError, ...) pass
+        through unwrapped so callers can branch on 404/409/503.
+        """
+        response = self.client.get(
+            f"/rft/checkpoints/{quote(checkpoint_id, safe='')}/download",
+            params={"offset": offset, "limit": limit},
+        )
+        try:
+            return CheckpointDownloadPage.model_validate(response)
+        except ValidationError as e:
+            # The error text echoes input values, which include presigned URLs.
+            fields = sorted({".".join(str(p) for p in err["loc"]) for err in e.errors()})
+            raise APIError(
+                f"Unexpected checkpoint download response (invalid: {', '.join(fields)})"
+            ) from None
 
     def get_run(self, run_id: str, timeout: Optional[int] = None) -> RLRun:
         """Get details of a specific Hosted Training run.
@@ -282,15 +328,10 @@ class RLClient:
             kwargs = {"timeout": timeout} if timeout is not None else {}
             response = self.client.get(f"/rft/runs/{run_id}", **kwargs)
             return RLRun.model_validate(response.get("run"))
-        except APIError:
-            # Preserve typed subclasses (NotFoundError, UnauthorizedError, …)
-            # so callers like `prime train delete` can branch on the run-
-            # missing case rather than string-matching a wrapped message.
-            raise
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to get Hosted Training run: {e.response.text}")
-            raise APIError(f"Failed to get Hosted Training run: {str(e)}")
+        except ValidationError as e:
+            raise APIError(
+                "Failed to get Hosted Training run: unexpected response from the server."
+            ) from e
 
     def get_logs(
         self,
@@ -334,23 +375,18 @@ class RLClient:
             params["pod_index"] = pod_index
         if env_name:
             params["env_name"] = env_name
-        try:
-            response = self.client.get(f"/rft/runs/{run_id}/logs", params=params)
-            return response.get("logs", "")
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to get Hosted Training run logs: {e.response.text}")
-            raise APIError(f"Failed to get Hosted Training run logs: {str(e)}")
+        response = self.client.get(f"/rft/runs/{run_id}/logs", params=params)
+        return response.get("logs", "")
 
     def list_env_servers(self, run_id: str) -> List[EnvServerInfo]:
         """List env-server pods for a Hosted Training run."""
         try:
             response = self.client.get(f"/rft/runs/{run_id}/env-servers")
             return [EnvServerInfo.model_validate(p) for p in response.get("env_servers", [])]
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to list env servers: {e.response.text}")
-            raise APIError(f"Failed to list env servers: {str(e)}")
+        except ValidationError as e:
+            raise APIError(
+                "Failed to list env servers: unexpected response from the server."
+            ) from e
 
     def get_env_server_logs(
         self,
@@ -378,16 +414,11 @@ class RLClient:
             params["level"] = level
         if since_seconds is not None:
             params["since_seconds"] = since_seconds
-        try:
-            response = self.client.get(
-                f"/rft/runs/{run_id}/env-server-logs",
-                params=params,
-            )
-            return response.get("logs", "")
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to get env server logs: {e.response.text}")
-            raise APIError(f"Failed to get env server logs: {str(e)}")
+        response = self.client.get(
+            f"/rft/runs/{run_id}/env-server-logs",
+            params=params,
+        )
+        return response.get("logs", "")
 
     def get_metrics(
         self,
@@ -397,23 +428,16 @@ class RLClient:
         limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Get metrics for a Hosted Training run."""
-        try:
-            params: Dict[str, Any] = {}
-            if min_step is not None:
-                params["min_step"] = min_step
-            if max_step is not None:
-                params["max_step"] = max_step
-            if limit is not None:
-                params["limit"] = limit
+        params: Dict[str, Any] = {}
+        if min_step is not None:
+            params["min_step"] = min_step
+        if max_step is not None:
+            params["max_step"] = max_step
+        if limit is not None:
+            params["limit"] = limit
 
-            response = self.client.get(
-                f"/rft/runs/{run_id}/metrics", params=params if params else None
-            )
-            return response.get("metrics", [])
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to get Hosted Training run metrics: {e.response.text}")
-            raise APIError(f"Failed to get Hosted Training run metrics: {str(e)}")
+        response = self.client.get(f"/rft/runs/{run_id}/metrics", params=params if params else None)
+        return response.get("metrics", [])
 
     def get_rollouts(
         self,
@@ -423,41 +447,31 @@ class RLClient:
         limit: int = 100,
     ) -> Dict[str, Any]:
         """Get rollout samples for a Hosted Training run."""
-        try:
-            params: Dict[str, Any] = {
-                "page": page,
-                "limit": limit,
-                "step": step,
-            }
+        params: Dict[str, Any] = {
+            "page": page,
+            "limit": limit,
+            "step": step,
+        }
 
-            response = self.client.get(f"/rft/runs/{run_id}/samples", params=params)
-            return {
-                "run_id": response.get("run_id", run_id),
-                "samples": response.get("samples", []),
-                "total": response.get("total", 0),
-                "page": response.get("page", page),
-                "limit": response.get("limit", limit),
-                "total_pages": response.get("total_pages", 0),
-            }
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to get Hosted Training run rollouts: {e.response.text}")
-            raise APIError(f"Failed to get Hosted Training run rollouts: {str(e)}")
+        response = self.client.get(f"/rft/runs/{run_id}/samples", params=params)
+        return {
+            "run_id": response.get("run_id", run_id),
+            "samples": response.get("samples", []),
+            "total": response.get("total", 0),
+            "page": response.get("page", page),
+            "limit": response.get("limit", limit),
+            "total_pages": response.get("total_pages", 0),
+        }
 
     def get_progress(self, run_id: str) -> Dict[str, Any]:
         """Get progress information for a Hosted Training run."""
-        try:
-            response = self.client.get(f"/rft/runs/{run_id}/progress")
-            return {
-                "latest_step": response.get("latestStep"),
-                "steps_with_samples": response.get("stepsWithSamples", []),
-                "steps_with_distributions": response.get("stepsWithDistributions", []),
-                "last_updated_at": response.get("lastUpdatedAt"),
-            }
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(f"Failed to get Hosted Training run progress: {e.response.text}")
-            raise APIError(f"Failed to get Hosted Training run progress: {str(e)}")
+        response = self.client.get(f"/rft/runs/{run_id}/progress")
+        return {
+            "latest_step": response.get("latestStep"),
+            "steps_with_samples": response.get("stepsWithSamples", []),
+            "steps_with_distributions": response.get("stepsWithDistributions", []),
+            "last_updated_at": response.get("lastUpdatedAt"),
+        }
 
     def get_distributions(
         self,
@@ -466,25 +480,18 @@ class RLClient:
         step: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Get reward/advantage distribution histogram for a Hosted Training run."""
-        try:
-            params: Dict[str, Any] = {}
-            if distribution_type is not None:
-                params["type"] = distribution_type
-            if step is not None:
-                params["step"] = step
+        params: Dict[str, Any] = {}
+        if distribution_type is not None:
+            params["type"] = distribution_type
+        if step is not None:
+            params["step"] = step
 
-            response = self.client.get(f"/rft/runs/{run_id}/distributions", params=params)
-            chart_data = response.get("chartData") or response.get("chart_data")
-            bins = response.get("bins")
-            if bins is None and isinstance(chart_data, dict):
-                bins = chart_data.get("histogramData")
-            return {
-                "bins": bins or [],
-                "step": response.get("step"),
-            }
-        except Exception as e:
-            if hasattr(e, "response") and hasattr(e.response, "text"):
-                raise APIError(
-                    f"Failed to get Hosted Training run distributions: {e.response.text}"
-                )
-            raise APIError(f"Failed to get Hosted Training run distributions: {str(e)}")
+        response = self.client.get(f"/rft/runs/{run_id}/distributions", params=params)
+        chart_data = response.get("chartData") or response.get("chart_data")
+        bins = response.get("bins")
+        if bins is None and isinstance(chart_data, dict):
+            bins = chart_data.get("histogramData")
+        return {
+            "bins": bins or [],
+            "step": response.get("step"),
+        }

@@ -15,12 +15,15 @@ authors = [
 #
 # Kept to what is actually imported. This package models no response bodies
 # (so no direct `pydantic`; it arrives transitively through prime-traces) and
-# takes its error mapping and backoff from `prime_traces.core` rather than
-# `tenacity`. Nothing is added to what verifiers and prime-rl already carry.
+# takes its error mapping, backoff and JSON encoding from `prime_traces`
+# rather than `tenacity` and `msgspec`. Nothing is added to what verifiers and
+# prime-rl already carry.
+#
+# The prime-traces floor is the release that added `prime_traces._json`, so
+# prime-traces must publish before this package does.
 dependencies = [
     "httpx>=0.25.0",
-    "orjson>=3.11.6",
-    "prime-traces>=0.0.12",
+    "prime-traces>=0.0.15",
 ]
 keywords = ["evals", "evaluations", "training", "runs", "traces", "observability"]
 classifiers = [
@@ -58,7 +61,7 @@ dev = [
 prime-traces = { workspace = true }
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.version]

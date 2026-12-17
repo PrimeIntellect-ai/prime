@@ -153,10 +153,11 @@ def test_a_validation_error_says_what_is_wrong(client, hub):
 
 
 def test_an_answer_that_is_not_the_hubs(client, hub):
-    hub.intercept = lambda request: httpx.Response(404, text="nope")
+    hub.intercept = lambda request: httpx.Response(404, text="<html>nope</html>")
     with pytest.raises(NotFoundError) as caught:
         client.tasks.list()
-    assert caught.value.code == "http_error"
+    assert caught.value.code == "http_error" and caught.value.status_code == 404
+    assert str(caught.value) == "Not Found"
     hub.intercept = lambda request: httpx.Response(200, text="<html>")
     with pytest.raises(TransportError):
         client.tasks.list()
@@ -167,6 +168,17 @@ def test_waiting_ends(client, hub):
     with pytest.raises(RateLimitedError):
         client.tasks.list()
     assert len(hub.requests) == 8
+
+
+def test_no_answer_is_said_without_the_address(client, hub):
+    def intercept(request):
+        raise httpx.ConnectError("[Errno 61] refused")
+
+    hub.intercept = intercept
+    with pytest.raises(TransportError) as caught:
+        client.tasks.list()
+    assert str(caught.value) == "Couldn't reach the Hub; check your connection and try again."
+    assert isinstance(caught.value.__cause__, httpx.ConnectError)
 
 
 def test_a_rename_is_not_repeated_blindly(client, hub, many):

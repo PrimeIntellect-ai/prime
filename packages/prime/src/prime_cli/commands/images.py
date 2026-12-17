@@ -1,5 +1,6 @@
 """Commands for managing image artifacts in the Prime Intellect registry."""
 
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Optional
@@ -28,8 +29,11 @@ from prime_sandboxes import (
     UpdateImagesRequest,
 )
 from prime_sandboxes.image_references import is_docker_hub_reference
+from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
+
+from prime_cli.core import is_http_status
 
 from ..utils import (
     PlainTyper,
@@ -110,6 +114,23 @@ _STATUS_LABELS: dict[ImageBuildStatus, tuple[str, str]] = {
     ImageBuildStatus.FAILED: ("Failed", "red"),
     ImageBuildStatus.CANCELLED: ("Cancelled", "dim"),
 }
+
+
+_SIGNED_URL_RE = re.compile(r"https?://[^\s'\")]+")
+
+
+def _sanitize_upload_error(exc: httpx.HTTPError) -> str:
+    """Format an upload httpx error without leaking signed storage URLs."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        reason = exc.response.reason_phrase or ""
+        header = f"HTTP {status} {reason}".strip()
+        body = (exc.response.text or "").strip()
+        if body:
+            body = _SIGNED_URL_RE.sub("<redacted-url>", body)[:300]
+            return f"{header}: {body}"
+        return header
+    return _SIGNED_URL_RE.sub("<redacted-url>", f"{exc.__class__.__name__}: {exc}")
 
 
 def _empty_dash() -> Text:
@@ -596,7 +617,7 @@ def push_image(
                     )
                     upload_response.raise_for_status()
             except httpx.HTTPError as e:
-                console.print(f"[red]Upload failed: {e}[/red]")
+                console.print(f"[red]Upload failed: {escape(_sanitize_upload_error(e))}[/red]")
                 raise typer.Exit(1)
 
             console.print("[green]✓[/green] Build context uploaded")
@@ -791,6 +812,17 @@ def list_images(
             console.size.width, is_team_listing=is_team_listing
         )
 
+        # One group per owner/name:tag; each group renders its latest row.
+        sortable: list[tuple[datetime, ImageRow]] = []
+        for _key, artifacts in grouped.items():
+            latest = _latest(artifacts)
+            sortable.append((_row_timestamp(latest), latest))
+        sortable.sort(key=lambda item: item[0], reverse=True)
+
+        has_errors = any(
+            bool(getattr(preferred, "error_message", None)) for _ts, preferred in sortable
+        )
+
         table = Table(title=title)
         table.add_column(
             "Image Reference",
@@ -806,13 +838,8 @@ def list_images(
         table.add_column("Visibility", justify="center", no_wrap=True)
         table.add_column("Size", justify="right", no_wrap=True)
         table.add_column("Created", style="dim", no_wrap=True, min_width=16)
-
-        # One group per owner/name:tag; each group renders its latest row.
-        sortable: list[tuple[datetime, ImageRow]] = []
-        for _key, artifacts in grouped.items():
-            latest = _latest(artifacts)
-            sortable.append((_row_timestamp(latest), latest))
-        sortable.sort(key=lambda item: item[0], reverse=True)
+        if has_errors:
+            table.add_column("Error", style="red")
 
         for _ts, preferred in sortable:
             image_ref: str = _truncate_ref_left(
@@ -833,6 +860,9 @@ def list_images(
                 )
                 row.append(owner_display)
             row.extend([status_display, visibility_display, size_mb, date_str])
+            if has_errors:
+                err_msg = getattr(preferred, "error_message", None)
+                row.append(Text(err_msg, style="red") if err_msg else _empty_dash())
             table.add_row(*row)
 
         console.print()
@@ -1396,9 +1426,9 @@ def delete_image(
         console.print("[red]Error: Not authenticated. Please run 'prime login' first.[/red]")
         raise typer.Exit(1)
     except APIError as e:
-        if "404" in str(e):
+        if is_http_status(e, 404):
             console.print(f"[red]Error: Image {original_reference} not found[/red]")
-        elif "403" in str(e):
+        elif is_http_status(e, 403):
             console.print(
                 "[red]Error: You don't have permission to delete this image. "
                 "Only the image creator or team admins can delete team images.[/red]"

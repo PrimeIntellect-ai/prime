@@ -88,7 +88,7 @@ def error_from(response: httpx.Response) -> HubError:
     except (ValueError, KeyError, TypeError, AttributeError):
         # A proxy in front of the Hub, or an older deployment without the route.
         code, details = "http_error", {}
-        message = response.text.strip()[:300] or response.reason_phrase or f"HTTP {status}"
+        message = response.reason_phrase or "The Hub gave no reason"
     if code == "invalid_request" and isinstance(details.get("errors"), list):
         problems = [
             f"{'.'.join(str(part) for part in item.get('loc', []))}: {item.get('msg')}"

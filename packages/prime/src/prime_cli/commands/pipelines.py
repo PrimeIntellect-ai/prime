@@ -823,7 +823,7 @@ def calls(
     run_id: str,
     output: str = typer.Option("json", "--output", "-o", help="json or pretty"),
 ) -> None:
-    """List available Flow methods and their access classes for this run and key.
+    """List the methods this key can call on this run, with their access classes.
 
     Use 'describe RUN_ID METHOD' for positional argument schemas and 'call RUN_ID
     pipeline' for the stage graph and job data schemas.
@@ -837,7 +837,7 @@ def describe(
     method: str,
     output: str = typer.Option("json", "--output", "-o", help="json or pretty"),
 ) -> None:
-    """Ask the run's Flow for METHOD's description and ordered argument schemas.
+    """Show METHOD's description and ordered argument schemas, as this run defines them.
 
     Requires a live run with 'describe' listed by 'prime pipelines calls'.
     """

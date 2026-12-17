@@ -502,6 +502,11 @@ _EXEC_REATTACH_CODES = frozenset({Code.INTERNAL, Code.UNAVAILABLE, Code.UNKNOWN}
 _EXEC_TRANSPORT_FAILURE_CODES = _EXEC_REATTACH_CODES | {Code.ABORTED, Code.FAILED_PRECONDITION}
 
 
+def _command_stream_headers(token: str) -> Dict[str, str]:
+    # Ask sandboxd to send an event before the gateway's 60-second idle timeout.
+    return {"Authorization": f"Bearer {token}", "Keepalive-Ping-Interval": "20"}
+
+
 class _ExecSession:
     """One execute_command run as an idempotent command session.
 
@@ -4393,7 +4398,7 @@ class SandboxClient:
             auth = self._auth_cache.get_or_refresh(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
-            headers = {"Authorization": f"Bearer {auth['token']}"}
+            headers = _command_stream_headers(auth["token"])
             error: Optional[BaseException] = None
 
             command_lease = contextlib.ExitStack()
@@ -7094,7 +7099,7 @@ class AsyncSandboxClient:
         auth = await self._sandbox_auth(sandbox_id)
         gateway_url = auth["gateway_url"].rstrip("/")
         base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
-        headers = {"Authorization": f"Bearer {auth['token']}"}
+        headers = _command_stream_headers(auth["token"])
         # Lease one slot for the process lifetime, including reconnects. The
         # command pool limits long-lived streams per connection and leaves room
         # for control RPCs, without opening a connection for every command.
@@ -7180,7 +7185,7 @@ class AsyncSandboxClient:
                     stream = client.execute_server_stream(
                         request=reattach_request,
                         method=method,
-                        headers={"Authorization": f"Bearer {auth['token']}"},
+                        headers=_command_stream_headers(auth["token"]),
                         timeout_ms=timeout_ms,
                     )
                     async for response in stream:
@@ -7338,7 +7343,7 @@ class AsyncSandboxClient:
             auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
-            headers = {"Authorization": f"Bearer {auth['token']}"}
+            headers = _command_stream_headers(auth["token"])
             error: Optional[BaseException] = None
 
             command_lease = contextlib.ExitStack()

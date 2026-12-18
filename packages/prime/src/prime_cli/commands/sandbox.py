@@ -2748,12 +2748,12 @@ def set_timeout(
             )
             failed = True
             continue
-        deadline = _sandbox_deadline(sandbox)
         if sandbox.timeout_minutes < 1:
             expiry = "no deadline"
-        elif deadline is None:
+        elif sandbox.started_at is None:
             expiry = "counts down once the sandbox is running"
         else:
+            deadline = to_utc(sandbox.started_at) + timedelta(minutes=sandbox.timeout_minutes)
             expiry = f"expires at {iso_timestamp(deadline)}"
         console.print(
             f"[green]Updated {escape(sandbox_id)}[/green]: timeout "

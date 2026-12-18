@@ -33,6 +33,8 @@ class FakeHub:
         # What a test wants answered instead: called with each request.
         self.intercept: Optional[Callable[[httpx.Request], Optional[httpx.Response]]] = None
         self.writable = {"research", "alice"}
+        self.username: Optional[str] = "alice"
+        self.team_slug: Optional[str] = "research"
         self._lock = threading.RLock()
 
     @property
@@ -54,9 +56,9 @@ class FakeHub:
                 return self._storage(request)
             path = request.url.path
             if path == "/api/v1/user/whoami":
-                return httpx.Response(200, json={"data": {"slug": "alice"}})
+                return httpx.Response(200, json={"data": {"slug": self.username}})
             if path == "/api/v1/user/teams":
-                teams = [{"teamId": "team-1", "slug": "research"}]
+                teams = [{"teamId": "team-1", "name": "Research", "slug": self.team_slug}]
                 return httpx.Response(200, json={"data": teams, "total_count": 1})
             assert request.headers["Authorization"] == "Bearer test-key"
             assert path.startswith("/api/v1/hub/"), path

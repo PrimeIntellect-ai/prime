@@ -46,11 +46,26 @@ jobs:
             echo "Tag $TAG does not exist"
           fi
 
-      - name: Refuse untagged releases outside main
-        if: github.event_name == 'workflow_dispatch' && steps.check_tag.outputs.exists != 'true' && github.ref != 'refs/heads/main'
+      - name: Refuse manual releases outside main
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
         run: |
-          echo "::error title=Invalid release ref::New prime-runs releases must be dispatched from main, not ${{ github.ref }}."
+          echo "::error title=Invalid release ref::prime-runs releases must be dispatched from main, not ${{ github.ref }}."
           exit 1
+
+      # A tag name alone proves nothing: anyone with write access can push or
+      # re-point a prime-runs-v* tag at any commit. A forced release may only
+      # rebuild a commit that actually reached main, so verify the tagged
+      # commit is part of main's history before building it.
+      - name: Verify forced release tag is on main
+        if: steps.check_tag.outputs.exists == 'true' && inputs.force_release == 'true'
+        run: |
+          TAG="prime-runs-v${{ steps.version.outputs.version }}"
+          git fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main" || true
+          TAG_COMMIT=$(git rev-parse "$TAG^{commit}")
+          if ! git merge-base --is-ancestor "$TAG_COMMIT" refs/remotes/origin/main; then
+            echo "::error title=Invalid release tag::Tag $TAG points to commit $TAG_COMMIT, which is not on main; forced releases may only rebuild a main commit."
+            exit 1
+          fi
 
       # A forced release must build the tagged source, not whatever the
       # dispatch ref currently points at.

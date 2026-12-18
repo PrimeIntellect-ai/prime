@@ -3465,6 +3465,19 @@ class SandboxClient:
             )
         return PausedSandbox.model_validate(response)
 
+    def update_timeout(self, sandbox_id: str, timeout_minutes: int) -> Sandbox:
+        """Set the lifetime of an existing VM sandbox to ``timeout_minutes``.
+
+        The value is the total lifetime counted from the sandbox's start, not
+        additional time from now, and follows the same rules as ``create``. The
+        backend rejects a value whose deadline has already passed."""
+        response = self.client.request(
+            "PUT",
+            f"/sandbox/{sandbox_id}/timeout",
+            json={"timeout_minutes": timeout_minutes},
+        )
+        return Sandbox.model_validate(response)
+
     def resume(self, sandbox_id: str) -> Sandbox:
         """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously
         (``wait_for_resume`` waits for it)."""
@@ -6083,6 +6096,19 @@ class AsyncSandboxClient:
                 "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
             )
         return PausedSandbox.model_validate(response)
+
+    async def update_timeout(self, sandbox_id: str, timeout_minutes: int) -> Sandbox:
+        """Set the lifetime of an existing VM sandbox to ``timeout_minutes``.
+
+        The value is the total lifetime counted from the sandbox's start, not
+        additional time from now, and follows the same rules as ``create``. The
+        backend rejects a value whose deadline has already passed."""
+        response = await self.client.request(
+            "PUT",
+            f"/sandbox/{sandbox_id}/timeout",
+            json={"timeout_minutes": timeout_minutes},
+        )
+        return Sandbox.model_validate(response)
 
     async def resume(self, sandbox_id: str) -> Sandbox:
         """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously

@@ -879,6 +879,37 @@ async def test_async_pause_and_resume_requests(monkeypatch: pytest.MonkeyPatch) 
     assert calls == [("POST", "/sandbox/sandbox-1/pause"), ("POST", "/sandbox/sandbox-1/resume")]
 
 
+def test_update_timeout_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = SandboxClient(APIClient(api_key="test-key"))
+    calls: list[tuple[str, str, dict]] = []
+
+    def request(method: str, path: str, **kwargs) -> dict:
+        calls.append((method, path, kwargs))
+        return {**sandbox_response(), "timeout_minutes": 720}
+
+    monkeypatch.setattr(client.client, "request", request)
+    sandbox = client.update_timeout("sandbox-1", 720)
+
+    assert sandbox.timeout_minutes == 720
+    assert calls == [("PUT", "/sandbox/sandbox-1/timeout", {"json": {"timeout_minutes": 720}})]
+
+
+@pytest.mark.asyncio
+async def test_async_update_timeout_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with AsyncSandboxClient(api_key="test-key") as client:
+        calls: list[tuple[str, str, dict]] = []
+
+        async def request(method: str, path: str, **kwargs) -> dict:
+            calls.append((method, path, kwargs))
+            return {**sandbox_response(), "timeout_minutes": 720}
+
+        monkeypatch.setattr(client.client, "request", request)
+        sandbox = await client.update_timeout("sandbox-1", 720)
+
+    assert sandbox.timeout_minutes == 720
+    assert calls == [("PUT", "/sandbox/sandbox-1/timeout", {"json": {"timeout_minutes": 720}})]
+
+
 def test_pause_with_auto_resume_options(monkeypatch: pytest.MonkeyPatch) -> None:
     client = SandboxClient(APIClient(api_key="test-key"))
     calls: list[tuple[str, str, dict]] = []

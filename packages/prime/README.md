@@ -251,6 +251,9 @@ prime sandbox volumes publish data --sandbox <sandbox-id> [--no-wait]
 # Create a volume and import a local directory into it
 prime sandbox volumes create data --from ~/datasets/my-data
 
+# Change the timeout of running sandboxes (total lifetime from start, in minutes)
+prime sandbox set-timeout <sandbox-id>[,<sandbox-id>...] --timeout-minutes 720
+
 # Clean up
 prime sandbox delete <sandbox-id>
 ```

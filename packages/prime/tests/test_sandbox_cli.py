@@ -1799,6 +1799,46 @@ def test_pause_and_resume_commands(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls == [("pause", "sandbox-1"), ("resume", "sandbox-1")]
 
 
+def test_set_timeout_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_cli(monkeypatch)
+    started_at = datetime(2026, 12, 10, 8, 0, 0, tzinfo=timezone.utc)
+    calls: list[tuple[str, int]] = []
+
+    def update_timeout(self: Any, sandbox_id: str, timeout_minutes: int) -> SimpleNamespace:
+        calls.append((sandbox_id, timeout_minutes))
+        if sandbox_id == "sandbox-3":
+            raise APIError("deadline already passed")
+        if sandbox_id == "sandbox-4":
+            return _fake_sandbox(
+                id=sandbox_id, status="PENDING", started_at=None, timeout_minutes=timeout_minutes
+            )
+        status = "PAUSED" if sandbox_id == "sandbox-2" else "RUNNING"
+        return _fake_sandbox(
+            id=sandbox_id, status=status, started_at=started_at, timeout_minutes=timeout_minutes
+        )
+
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.update_timeout", update_timeout)
+
+    updated = runner.invoke(
+        app, ["sandbox", "set-timeout", "sandbox-1,sandbox-2", "sandbox-1", "-t", "720"]
+    )
+    assert updated.exit_code == 0, updated.output
+    assert calls == [("sandbox-1", 720), ("sandbox-2", 720)]
+    assert _flat(strip_ansi(updated.output)).count("expires at 2026-12-10 20:00:00 UTC") == 2
+
+    pending = runner.invoke(app, ["sandbox", "set-timeout", "sandbox-4", "-t", "720"])
+    assert pending.exit_code == 0, pending.output
+    assert "counts down once the sandbox is running" in _flat(strip_ansi(pending.output))
+
+    failed = runner.invoke(
+        app, ["sandbox", "set-timeout", "sandbox-3", "sandbox-1", "--timeout-minutes", "60"]
+    )
+    assert failed.exit_code == 1, failed.output
+    output = _flat(strip_ansi(failed.output))
+    assert "Failed to update sandbox-3: deadline already passed" in output
+    assert "Updated sandbox-1" in output
+
+
 def test_pause_command_with_auto_resume_options(monkeypatch: pytest.MonkeyPatch) -> None:
     _configure_cli(monkeypatch)
     calls: list[tuple[str, dict[str, Any]]] = []

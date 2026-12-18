@@ -199,3 +199,50 @@ async def test_failed_precondition_control_rpc_is_not_retried(monkeypatch):
         await process.aclose()
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_nowait_writes_keep_order_and_close_stdin_follows_them(monkeypatch):
+    fake = _ControlFakeConnectClient()
+
+    client, process = await _open_process(monkeypatch, lambda *_args, **_kwargs: fake)
+    try:
+        process.write_stdin_nowait(b"one\n")
+        process.write_stdin_nowait(b"two\n")
+        await process.close_stdin()
+        await process.close_stdin()  # idempotent: no second RPC
+
+        inputs = [request.input for request in fake.input_requests]
+        assert [i.WhichOneof("input") for i in inputs] == ["stdin", "stdin", "close_stdin"]
+        assert [inputs[0].stdin, inputs[1].stdin] == [b"one\n", b"two\n"]
+        assert len({request.input_uuid for request in fake.input_requests}) == 3
+
+        with pytest.raises(BrokenPipeError, match="stdin is closed"):
+            await process.write_stdin(b"late\n")
+
+        await process.terminate()
+        assert await process.wait() == 0
+        await process.aclose()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_nowait_write_fails_later_stdin_calls(monkeypatch):
+    fake = _ControlFakeConnectClient()
+    fake.unary_faults = [ConnectError(Code.FAILED_PRECONDITION, "stdin not enabled")]
+
+    client, process = await _open_process(monkeypatch, lambda *_args, **_kwargs: fake)
+    try:
+        process.write_stdin_nowait(b"lost\n")
+        with pytest.raises(APIError, match="failed_precondition"):
+            await process.write_stdin(b"next\n")
+        assert len(fake.input_requests) == 1  # the queued write after it was never sent
+        with pytest.raises(APIError, match="failed_precondition"):
+            process.write_stdin_nowait(b"again\n")
+
+        await process.terminate()
+        assert await process.wait() == 0
+        await process.aclose()
+    finally:
+        await client.aclose()

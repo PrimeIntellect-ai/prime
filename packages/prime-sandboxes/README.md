@@ -314,6 +314,22 @@ all reachable guests before releasing this SDK: older servers can ignore the
 protobuf field and execute as their default user. Existing guests must be upgraded
 or recreated before using this option.
 
+### Live Process Stdin
+
+`write_stdin()` waits until sandboxd applies the write. `write_stdin_nowait()` queues
+it and returns at once, so a relay does not wait a round trip per write. Both keep
+call order and retry safely. `close_stdin()` sends EOF after queued writes:
+
+```python
+process = await client.open_process(sandbox.id, "python3 relay.py")
+for line in lines:
+    process.write_stdin_nowait(line)
+await process.close_stdin()  # the process reads EOF
+```
+
+A failed write fails every later stdin call with its error. `close_stdin()` needs a
+sandboxd with `close_stdin` support; an older one answers `unimplemented`.
+
 ### Native Process Output Recovery
 
 `AsyncSandboxClient.open_process()` resumes interrupted output streams by session

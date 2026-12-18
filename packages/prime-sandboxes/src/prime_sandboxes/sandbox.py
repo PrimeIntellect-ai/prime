@@ -29,10 +29,12 @@ from typing import (
     Dict,
     Generic,
     Hashable,
+    Iterable,
     List,
     Literal,
     NoReturn,
     Optional,
+    Sequence,
     Tuple,
     TypeVar,
     Union,
@@ -63,6 +65,12 @@ from ._connectrpc import GOOGLE_PROTOBUF_BINARY_CODEC, drain_stream, raise_if_ca
 from ._direct_lan import KEEPALIVE_EXPIRY_SECONDS as DIRECT_LAN_KEEPALIVE_EXPIRY_SECONDS
 from ._direct_lan import DirectLanRoutes
 from ._direct_lan import FallbackTransport as DirectLanFallbackTransport
+from ._freeze import (
+    DEFAULT_FREEZE_CGROUP,
+    build_freeze_command,
+    parse_freeze_response,
+    validate_cgroup_name,
+)
 from ._polling import (
     CHECKPOINT_POLL_FAST_DELAY,
     CHECKPOINT_POLL_FAST_WINDOW,
@@ -124,6 +132,7 @@ from .models import (
     SandboxClockResponse,
     SandboxErrorContext,
     SandboxEvent,
+    SandboxFreezeResponse,
     SandboxListResponse,
     SandboxLogsResponse,
     SandboxStatusSnapshot,
@@ -4462,6 +4471,104 @@ class SandboxClient:
         result = self.execute_command(sandbox_id, command, user="root", timeout=timeout)
         return _parse_clock_response(sandbox_id, epoch, result)
 
+    def freeze_processes(
+        self,
+        sandbox_id: str,
+        *,
+        cgroup: str = DEFAULT_FREEZE_CGROUP,
+        exclude_pids: Optional[Sequence[int]] = None,
+        exclude_comms: Optional[Iterable[str]] = None,
+        exclude_substrings: Optional[Iterable[str]] = None,
+        protect_relay: bool = True,
+        timeout: int = 15,
+    ) -> SandboxFreezeResponse:
+        """Freeze background workload processes inside a microVM sandbox.
+
+        Uses Linux cgroup v2 (`cgroup.freeze`) when available (fast, atomic, works
+        on GPU and volume sandboxes without snapshotting VM memory), falling back
+        to start-time-verified `SIGSTOP` otherwise. Never freezes `/init`,
+        `sandboxd`, `sshd`, `frpc`, `exclude_pids`, or active interception-relay
+        harness processes when `protect_relay=True`.
+        """
+        _validate_timeout(timeout)
+        safe_cgroup = validate_cgroup_name(cgroup)
+        command = build_freeze_command(
+            "freeze",
+            cgroup=safe_cgroup,
+            exclude_pids=exclude_pids,
+            exclude_comms=exclude_comms,
+            exclude_substrings=exclude_substrings,
+            protect_relay=protect_relay,
+        )
+        result = self.execute_command(sandbox_id, command, user="root", timeout=timeout)
+        return parse_freeze_response(sandbox_id, safe_cgroup, "freeze", result)
+
+    def unfreeze_processes(
+        self,
+        sandbox_id: str,
+        *,
+        cgroup: str = DEFAULT_FREEZE_CGROUP,
+        timeout: int = 15,
+    ) -> SandboxFreezeResponse:
+        """Resume processes previously frozen by `freeze_processes`."""
+        _validate_timeout(timeout)
+        safe_cgroup = validate_cgroup_name(cgroup)
+        command = build_freeze_command("unfreeze", cgroup=safe_cgroup)
+        result = self.execute_command(sandbox_id, command, user="root", timeout=timeout)
+        return parse_freeze_response(sandbox_id, safe_cgroup, "unfreeze", result)
+
+    def get_freeze_status(
+        self,
+        sandbox_id: str,
+        *,
+        cgroup: str = DEFAULT_FREEZE_CGROUP,
+        exclude_pids: Optional[Sequence[int]] = None,
+        exclude_comms: Optional[Iterable[str]] = None,
+        exclude_substrings: Optional[Iterable[str]] = None,
+        protect_relay: bool = True,
+        timeout: int = 15,
+    ) -> SandboxFreezeResponse:
+        """Return whether `cgroup` is frozen and how many non-protected workload processes exist."""
+        _validate_timeout(timeout)
+        safe_cgroup = validate_cgroup_name(cgroup)
+        command = build_freeze_command(
+            "status",
+            cgroup=safe_cgroup,
+            exclude_pids=exclude_pids,
+            exclude_comms=exclude_comms,
+            exclude_substrings=exclude_substrings,
+            protect_relay=protect_relay,
+        )
+        result = self.execute_command(sandbox_id, command, user="root", timeout=timeout)
+        return parse_freeze_response(sandbox_id, safe_cgroup, "status", result)
+
+    def snapshot_process_ids(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: int = 15,
+    ) -> List[int]:
+        """Return currently running non-kernel user PIDs inside the sandbox (for `exclude_pids`)."""
+        _validate_timeout(timeout)
+        command = build_freeze_command("snapshot_pids")
+        result = self.execute_command(sandbox_id, command, user="root", timeout=timeout)
+        if result.exit_code != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise SandboxError(
+                f"Failed to snapshot process IDs on sandbox {sandbox_id} "
+                f"(exit {result.exit_code}): {detail}"
+            )
+        lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+        if not lines:
+            return []
+        try:
+            data = json.loads(lines[-1])
+        except ValueError as exc:
+            raise SandboxError(
+                f"Malformed snapshot_process_ids output on sandbox {sandbox_id}: {lines[-1]!r}"
+            ) from exc
+        return [int(p) for p in data.get("pids", ())]
+
     def _execute_command_connect_rpc(
         self,
         sandbox_id: str,
@@ -7117,6 +7224,104 @@ class AsyncSandboxClient:
         command = _build_set_clock_command(epoch)
         result = await self.execute_command(sandbox_id, command, user="root", timeout=timeout)
         return _parse_clock_response(sandbox_id, epoch, result)
+
+    async def freeze_processes(
+        self,
+        sandbox_id: str,
+        *,
+        cgroup: str = DEFAULT_FREEZE_CGROUP,
+        exclude_pids: Optional[Sequence[int]] = None,
+        exclude_comms: Optional[Iterable[str]] = None,
+        exclude_substrings: Optional[Iterable[str]] = None,
+        protect_relay: bool = True,
+        timeout: int = 15,
+    ) -> SandboxFreezeResponse:
+        """Freeze background workload processes inside a microVM sandbox (async).
+
+        Uses Linux cgroup v2 (`cgroup.freeze`) when available (fast, atomic, works
+        on GPU and volume sandboxes without snapshotting VM memory), falling back
+        to start-time-verified `SIGSTOP` otherwise. Never freezes `/init`,
+        `sandboxd`, `sshd`, `frpc`, `exclude_pids`, or active interception-relay
+        harness processes when `protect_relay=True`.
+        """
+        _validate_timeout(timeout)
+        safe_cgroup = validate_cgroup_name(cgroup)
+        command = build_freeze_command(
+            "freeze",
+            cgroup=safe_cgroup,
+            exclude_pids=exclude_pids,
+            exclude_comms=exclude_comms,
+            exclude_substrings=exclude_substrings,
+            protect_relay=protect_relay,
+        )
+        result = await self.execute_command(sandbox_id, command, user="root", timeout=timeout)
+        return parse_freeze_response(sandbox_id, safe_cgroup, "freeze", result)
+
+    async def unfreeze_processes(
+        self,
+        sandbox_id: str,
+        *,
+        cgroup: str = DEFAULT_FREEZE_CGROUP,
+        timeout: int = 15,
+    ) -> SandboxFreezeResponse:
+        """Resume processes previously frozen by `freeze_processes` (async)."""
+        _validate_timeout(timeout)
+        safe_cgroup = validate_cgroup_name(cgroup)
+        command = build_freeze_command("unfreeze", cgroup=safe_cgroup)
+        result = await self.execute_command(sandbox_id, command, user="root", timeout=timeout)
+        return parse_freeze_response(sandbox_id, safe_cgroup, "unfreeze", result)
+
+    async def get_freeze_status(
+        self,
+        sandbox_id: str,
+        *,
+        cgroup: str = DEFAULT_FREEZE_CGROUP,
+        exclude_pids: Optional[Sequence[int]] = None,
+        exclude_comms: Optional[Iterable[str]] = None,
+        exclude_substrings: Optional[Iterable[str]] = None,
+        protect_relay: bool = True,
+        timeout: int = 15,
+    ) -> SandboxFreezeResponse:
+        """Return freeze state and live non-protected workload process count (async)."""
+        _validate_timeout(timeout)
+        safe_cgroup = validate_cgroup_name(cgroup)
+        command = build_freeze_command(
+            "status",
+            cgroup=safe_cgroup,
+            exclude_pids=exclude_pids,
+            exclude_comms=exclude_comms,
+            exclude_substrings=exclude_substrings,
+            protect_relay=protect_relay,
+        )
+        result = await self.execute_command(sandbox_id, command, user="root", timeout=timeout)
+        return parse_freeze_response(sandbox_id, safe_cgroup, "status", result)
+
+    async def snapshot_process_ids(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: int = 15,
+    ) -> List[int]:
+        """Return currently running non-kernel user PIDs inside the sandbox (async)."""
+        _validate_timeout(timeout)
+        command = build_freeze_command("snapshot_pids")
+        result = await self.execute_command(sandbox_id, command, user="root", timeout=timeout)
+        if result.exit_code != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise SandboxError(
+                f"Failed to snapshot process IDs on sandbox {sandbox_id} "
+                f"(exit {result.exit_code}): {detail}"
+            )
+        lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+        if not lines:
+            return []
+        try:
+            data = json.loads(lines[-1])
+        except ValueError as exc:
+            raise SandboxError(
+                f"Malformed snapshot_process_ids output on sandbox {sandbox_id}: {lines[-1]!r}"
+            ) from exc
+        return [int(p) for p in data.get("pids", ())]
 
     async def open_process(
         self,

@@ -1409,3 +1409,13 @@ class SandboxClockResponse(BaseModel):
     epoch_seconds: float
     iso_timestamp: str
     guest_epoch_seconds: Optional[float] = None
+
+
+class SandboxFreezeResponse(BaseModel):
+    """Result of freezing, unfreezing, or inspecting background workload processes in a sandbox."""
+
+    sandbox_id: str
+    frozen: bool
+    cgroup: str
+    method: str
+    process_count: int

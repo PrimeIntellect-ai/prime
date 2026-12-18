@@ -101,8 +101,10 @@ jobs:
       with:
         persist-credentials: false
 
-    - name: Assert every setup-uv step pins an exact uv version and checksum
-      run: python3 .github/scripts/check_setup_uv_pins.py
+    - name: Assert every uv install pins an exact version and checksum
+      run: |
+        python3 -m unittest discover -s .github/scripts -p "test_check_setup_uv_pins.py"
+        python3 .github/scripts/check_setup_uv_pins.py
 
   lock-check:
     # Advisory check: warns (does not fail) if uv.lock has drifted from

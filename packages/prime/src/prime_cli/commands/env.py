@@ -63,6 +63,8 @@ from ..utils.prompt import (
 )
 from ..utils.time_utils import format_time_ago, iso_timestamp
 from ..utils.workspace_python import resolve_workspace_python
+from .fork import FORK_JSON_HELP
+from .fork import fork as fork_command
 
 app = PlainTyper(help="Manage verifiers environments", no_args_is_help=True)
 console = get_console()
@@ -3297,3 +3299,7 @@ def var_delete(
     except APIError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1)
+
+
+# Registered last: help panels appear in the order of their first command, and Explore comes first.
+app.command("fork", rich_help_panel="Manage", epilog=FORK_JSON_HELP)(fork_command)

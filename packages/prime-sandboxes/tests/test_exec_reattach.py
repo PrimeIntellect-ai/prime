@@ -37,12 +37,14 @@ def _sync_client(monkeypatch, fake_client) -> SandboxClient:
 @pytest.mark.asyncio
 async def test_drop_after_start_reattaches_from_last_sequence(monkeypatch):
     calls = []
+    ping_intervals = []
 
     class _FakeConnectClient:
         def __init__(self, _address: str, **_kwargs):
             pass
 
         def execute_server_stream(self, **kwargs):
+            ping_intervals.append(kwargs["headers"].get("Keepalive-Ping-Interval"))
             method, request = kwargs["method"].name, kwargs["request"]
             calls.append((method, request))
 
@@ -71,6 +73,7 @@ async def test_drop_after_start_reattaches_from_last_sequence(monkeypatch):
     finally:
         await client.aclose()
 
+    assert ping_intervals == ["20", "20"]
     assert (result.stdout, result.exit_code) == ("ab", 3)
     (start_method, start), (connect_method, connect) = calls
     assert (start_method, connect_method) == ("Start", "Connect")
@@ -81,12 +84,14 @@ async def test_drop_after_start_reattaches_from_last_sequence(monkeypatch):
 
 def test_drop_before_start_resends_identical_start(monkeypatch):
     requests = []
+    ping_intervals = []
 
     class _FakeConnectClient:
         def __init__(self, _address: str, **_kwargs):
             pass
 
         def execute_server_stream(self, **kwargs):
+            ping_intervals.append(kwargs["headers"].get("Keepalive-Ping-Interval"))
             requests.append((kwargs["method"].name, kwargs["request"]))
             if len(requests) == 1:
                 raise ConnectError(Code.UNAVAILABLE, "upstream connect error")
@@ -97,6 +102,7 @@ def test_drop_before_start_resends_identical_start(monkeypatch):
 
     result = _sync_client(monkeypatch, _FakeConnectClient).execute_command("sbx", "true")
 
+    assert ping_intervals == ["20", "20"]
     assert result.exit_code == 0
     assert [method for method, _ in requests] == ["Start", "Start"]
     assert requests[0][1] == requests[1][1]

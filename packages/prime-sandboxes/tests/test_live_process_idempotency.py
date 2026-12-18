@@ -33,6 +33,7 @@ async def _open_process(monkeypatch, fake_client_factory, command="cat", **kwarg
 async def test_reconnect_selects_session_uuid_and_replays_exit(monkeypatch):
     """A post-PID drop re-attaches by session selector; a missed exit is replayed."""
     connect_selectors = []
+    ping_intervals = []
     session_uuids = []
 
     class _FakeConnectClient:
@@ -40,6 +41,7 @@ async def test_reconnect_selects_session_uuid_and_replays_exit(monkeypatch):
             pass
 
         def execute_server_stream(self, **kwargs):
+            ping_intervals.append(kwargs["headers"].get("Keepalive-Ping-Interval"))
             method = kwargs["method"].name
 
             async def events():
@@ -65,6 +67,7 @@ async def test_reconnect_selects_session_uuid_and_replays_exit(monkeypatch):
     client, process = await _open_process(monkeypatch, _FakeConnectClient)
     try:
         assert await process.wait() == 5
+        assert ping_intervals == ["20", "20"]
         assert connect_selectors == [("session_uuid", session_uuids[0])]
         await process.aclose()
     finally:

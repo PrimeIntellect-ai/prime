@@ -55,6 +55,9 @@ jobs:
       - name: Install uv
         if: steps.check_tag.outputs.exists != 'true' || inputs.force_release == 'true'
         uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
+        with:
+          version: "0.13.15"
+          checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
 
       - name: Build package
         if: steps.check_tag.outputs.exists != 'true' || inputs.force_release == 'true'

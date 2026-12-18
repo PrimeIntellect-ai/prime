@@ -25,6 +25,19 @@ from prime_sandboxes import APIClient, CreateSandboxRequest, SandboxClient
 DEFAULT_MODEL = "openai/gpt-5.6-luna"
 DEFAULT_HOSTED_TIMEOUT_MINUTES = "120"
 DEFAULT_SANDBOX_IMAGE = "python:3.11-bookworm"
+# uv installed in the sandbox that receives PRIME_API_KEY; hashes are the PyPI
+# wheel sha256 values for linux x86_64 and aarch64. Bump with the setup-uv pins.
+UV_REQUIREMENT = (
+    "uv==0.13.15"
+    # manylinux x86_64
+    " --hash=sha256:58264a947daa2a6da71cd7d63542c0cb3369e70aec905fa13d936d7c67c93b28"
+    # musllinux x86_64
+    " --hash=sha256:cbcd4a8fac06e9877de0351aca0dc0a5960cbf4fb56a4033cdc294ffa5e63a18"
+    # manylinux_2_28 aarch64
+    " --hash=sha256:7f8d136d62775710dbcf4b00b784ffbee59151d6f6a68e5dc832505290fb4086"
+    # manylinux2014/musllinux aarch64
+    " --hash=sha256:90cdd39dec3db716a6cfcc3b90747c380c47ec5b5996f3c68df472f58ec34e77"
+)
 
 ARCHIVE_SKIP_DIRS = {
     ".git",
@@ -209,6 +222,7 @@ def remote_script(config: RemoteConfig) -> str:
         from pathlib import Path
 
         CONFIG = __CONFIG_JSON__
+        UV_REQUIREMENT = __UV_REQUIREMENT__
         WORKSPACE = Path("/workspace")
         SOURCE_ROOT = WORKSPACE / "prime"
         LAB_ROOT = WORKSPACE / "release-e2e"
@@ -347,7 +361,23 @@ def remote_script(config: RemoteConfig) -> str:
         def install_candidate_cli() -> None:
             run([sys.executable, "-m", "venv", str(VENV)], timeout=300)
             python = str(VENV / "bin" / "python")
-            run([python, "-m", "pip", "install", "--upgrade", "pip", "uv"], timeout=600)
+            run([python, "-m", "pip", "install", "--upgrade", "pip"], timeout=600)
+            uv_requirements = WORKSPACE / "uv-requirements.txt"
+            uv_requirements.write_text(UV_REQUIREMENT + "\\n", encoding="utf-8")
+            run(
+                [
+                    python,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--require-hashes",
+                    "--only-binary",
+                    ":all:",
+                    "-r",
+                    str(uv_requirements),
+                ],
+                timeout=600,
+            )
             uv = str(VENV / "bin" / "uv")
             run(
                 [
@@ -666,7 +696,11 @@ def remote_script(config: RemoteConfig) -> str:
             except CommandFailed as exc:
                 raise SystemExit(exc.returncode) from exc
         """
-    return textwrap.dedent(template).replace("__CONFIG_JSON__", config_literal)
+    return (
+        textwrap.dedent(template)
+        .replace("__CONFIG_JSON__", config_literal)
+        .replace("__UV_REQUIREMENT__", repr(UV_REQUIREMENT))
+    )
 
 
 def sandbox_environment_vars() -> dict[str, str]:

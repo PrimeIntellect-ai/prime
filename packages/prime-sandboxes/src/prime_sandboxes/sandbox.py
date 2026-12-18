@@ -35,6 +35,7 @@ from typing import (
     Optional,
     Tuple,
     TypeVar,
+    Union,
     cast,
 )
 
@@ -120,6 +121,7 @@ from .models import (
     ReadFileResponse,
     Sandbox,
     SandboxCheckpoint,
+    SandboxClockResponse,
     SandboxErrorContext,
     SandboxEvent,
     SandboxListResponse,
@@ -196,6 +198,60 @@ _MAX_PAUSE_RESUME_AFTER_SECONDS = 14 * 24 * 3600
 def _validate_timeout(timeout_seconds: float) -> None:
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and greater than zero")
+
+
+def _normalize_clock_epoch(at: Union[float, int, datetime]) -> float:
+    """Validate and convert a target wall-clock timestamp into non-negative Unix epoch seconds."""
+    if isinstance(at, bool):
+        raise ValueError("at must be a datetime or numeric Unix epoch timestamp, not bool")
+    if isinstance(at, datetime):
+        dt = at if at.tzinfo is not None else at.replace(tzinfo=timezone.utc)
+        epoch = dt.timestamp()
+    elif isinstance(at, (int, float)):
+        epoch = float(at)
+    else:
+        raise TypeError(f"at must be a datetime, int, or float, got {type(at).__name__}")
+    if not math.isfinite(epoch) or epoch < 0.0:
+        raise ValueError(f"epoch_seconds must be finite and >= 0, got {epoch}")
+    return epoch
+
+
+def _build_set_clock_command(epoch_seconds: float) -> str:
+    """Build a POSIX-portable guest command that sets `CLOCK_REALTIME` inside a microVM."""
+    epoch_str = f"{epoch_seconds:.6f}"
+    epoch_int = int(epoch_seconds)
+    return (
+        "if command -v python3 >/dev/null 2>&1; then "
+        "python3 -c 'import time; "
+        f"time.clock_settime(time.CLOCK_REALTIME, {epoch_str}); "
+        'print(f"{time.time():.6f}")\'; '
+        f"else date -u -s '@{epoch_str}' >/dev/null 2>&1 "
+        f"|| date -u -s '@{epoch_int}' >/dev/null; "
+        "date -u '+%s'; fi"
+    )
+
+
+def _parse_clock_response(
+    sandbox_id: str,
+    epoch_seconds: float,
+    result: CommandResponse,
+) -> SandboxClockResponse:
+    if result.exit_code != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise SandboxError(
+            f"Failed to set clock on sandbox {sandbox_id} (exit {result.exit_code}): {detail}"
+        )
+    guest_epoch: Optional[float] = None
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    if lines:
+        with contextlib.suppress(ValueError):
+            guest_epoch = float(lines[-1])
+    return SandboxClockResponse(
+        sandbox_id=sandbox_id,
+        epoch_seconds=epoch_seconds,
+        iso_timestamp=datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).isoformat(),
+        guest_epoch_seconds=guest_epoch,
+    )
 
 
 def _build_pause_payload(
@@ -4387,6 +4443,25 @@ class SandboxClient:
             user=user,
         )
 
+    def set_clock(
+        self,
+        sandbox_id: str,
+        at: Union[float, int, datetime],
+        *,
+        timeout: int = 15,
+    ) -> SandboxClockResponse:
+        """Synchronize a microVM sandbox's guest wall clock (`CLOCK_REALTIME`).
+
+        Sets the isolated guest kernel clock via `clock_settime` (with a POSIX
+        `date -u -s` fallback when Python is unavailable in the image). Useful
+        for deterministic modeled virtual time in RL and evaluations.
+        """
+        _validate_timeout(timeout)
+        epoch = _normalize_clock_epoch(at)
+        command = _build_set_clock_command(epoch)
+        result = self.execute_command(sandbox_id, command, user="root", timeout=timeout)
+        return _parse_clock_response(sandbox_id, epoch, result)
+
     def _execute_command_connect_rpc(
         self,
         sandbox_id: str,
@@ -7023,6 +7098,25 @@ class AsyncSandboxClient:
             timeout=timeout,
             user=user,
         )
+
+    async def set_clock(
+        self,
+        sandbox_id: str,
+        at: Union[float, int, datetime],
+        *,
+        timeout: int = 15,
+    ) -> SandboxClockResponse:
+        """Synchronize a microVM sandbox's guest wall clock (`CLOCK_REALTIME`, async).
+
+        Sets the isolated guest kernel clock via `clock_settime` (with a POSIX
+        `date -u -s` fallback when Python is unavailable in the image). Useful
+        for deterministic modeled virtual time in RL and evaluations.
+        """
+        _validate_timeout(timeout)
+        epoch = _normalize_clock_epoch(at)
+        command = _build_set_clock_command(epoch)
+        result = await self.execute_command(sandbox_id, command, user="root", timeout=timeout)
+        return _parse_clock_response(sandbox_id, epoch, result)
 
     async def open_process(
         self,

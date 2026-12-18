@@ -1400,3 +1400,12 @@ class BatchBackgroundJobStatusResponse(BaseModel):
 
     statuses: List[BackgroundJobStatusSnapshot]
     errors: List[BackgroundJobStatusLookupError]
+
+
+class SandboxClockResponse(BaseModel):
+    """Result of synchronizing a sandbox microVM's guest wall clock (`CLOCK_REALTIME`)."""
+
+    sandbox_id: str
+    epoch_seconds: float
+    iso_timestamp: str
+    guest_epoch_seconds: Optional[float] = None

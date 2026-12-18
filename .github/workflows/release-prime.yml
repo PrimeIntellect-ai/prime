@@ -81,19 +81,31 @@ jobs:
       - name: Get version from input
         if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
         id: manual_version
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
         run: |
-          VERSION=${{ inputs.tag }}
-          VERSION=${VERSION#v}
+          VERSION="${TAG_INPUT#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9.+-]*)?$ ]]; then
+            echo "::error::Invalid tag input: expected a semantic version like 1.2.3"
+            exit 1
+          fi
           echo "VERSION=$VERSION"
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       # Combine versions and verify
       - name: Set final version
         id: version
+        env:
+          AUTO_VERSION: ${{ steps.auto_version.outputs.version }}
+          MANUAL_VERSION: ${{ steps.manual_version.outputs.version }}
         run: |
-          VERSION="${{ steps.auto_version.outputs.version || steps.manual_version.outputs.version }}"
+          VERSION="${AUTO_VERSION:-$MANUAL_VERSION}"
           if [ -z "$VERSION" ]; then
             echo "Error: No version found"
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9.+-]*)?$ ]]; then
+            echo "::error::Invalid version: expected a semantic version like 1.2.3"
             exit 1
           fi
           echo "VERSION=$VERSION"
@@ -102,10 +114,12 @@ jobs:
       # Check if tag exists
       - name: Check for existing tag
         id: check_tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if git tag -l "v${{ steps.version.outputs.version }}" | grep -q .; then
+          if git tag -l "v$VERSION" | grep -q .; then
             echo "exists=true" >> $GITHUB_OUTPUT
-            echo "Tag v${{ steps.version.outputs.version }} already exists. Skipping release."
+            echo "Tag v$VERSION already exists. Skipping release."
             exit 0
           else
             echo "exists=false" >> $GITHUB_OUTPUT
@@ -114,11 +128,13 @@ jobs:
       # Create new tag if it doesn't exist
       - name: Create tag
         if: steps.check_tag.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           git config --global user.name 'github-actions[bot]'
           git config --global user.email 'github-actions[bot]@users.noreply.github.com'
-          git tag -a "v${{ steps.version.outputs.version }}" -m "Release v${{ steps.version.outputs.version }}"
-          git push origin "v${{ steps.version.outputs.version }}"
+          git tag -a "v$VERSION" -m "Release v$VERSION"
+          git push origin "v$VERSION"
 
       # Setup Python for build
       - name: Set up Python
@@ -205,8 +221,10 @@ jobs:
 
       - name: Set release status
         id: release_status
+        env:
+          EXISTS: ${{ steps.check_tag.outputs.exists }}
         run: |
-          if [ "${{ steps.check_tag.outputs.exists }}" = "true" ]; then
+          if [ "$EXISTS" = "true" ]; then
             echo "created=false" >> "$GITHUB_OUTPUT"
           else
             echo "created=true" >> "$GITHUB_OUTPUT"
@@ -238,7 +256,8 @@ jobs:
       - name: Log in to GitHub Container Registry
         env:
           CR_PAT: ${{ github.token }}
-        run: echo "$CR_PAT" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          ACTOR: ${{ github.actor }}
+        run: echo "$CR_PAT" | docker login ghcr.io -u "$ACTOR" --password-stdin
 
       - name: Build and push Docker image
         env:

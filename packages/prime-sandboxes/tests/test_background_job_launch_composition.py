@@ -82,7 +82,7 @@ class TestSyncLaunchComposition:
 class TestAsyncLaunchComposition:
     @pytest.mark.asyncio
     async def test_launches_heredoc_command_without_trailing_newline(self):
-        client = AsyncSandboxClient(APIClient(api_key="test-key"))
+        client = AsyncSandboxClient(api_key="test-key")
         scripts = []
 
         async def execute(_sandbox_id, command, **_kwargs):
@@ -95,7 +95,7 @@ class TestAsyncLaunchComposition:
 
     @pytest.mark.asyncio
     async def test_launches_command_with_trailing_newline(self):
-        client = AsyncSandboxClient(APIClient(api_key="test-key"))
+        client = AsyncSandboxClient(api_key="test-key")
         scripts = []
 
         async def execute(_sandbox_id, command, **_kwargs):

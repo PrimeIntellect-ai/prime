@@ -24,7 +24,7 @@ import httpx
 from prime_traces._json import encode
 from prime_traces.core.client import AMBIGUOUS_TRANSPORT_ERRORS, raise_for_response, retry_delay
 
-from . import _fork
+from . import _dpop, _fork
 from .exceptions import APIError, APITimeoutError, RetryableAPIError, TransportError
 
 DEFAULT_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
@@ -92,18 +92,25 @@ class PlatformClient:
         self.internal = api_path == INTERNAL_API_PATH
         self.max_attempts = max(1, max_attempts)
         self._owns_client = client is None
-        self._headers = {"Authorization": f"Bearer {api_key}", "User-Agent": _user_agent()}
+        authorization, self._hooks = _dpop.client_auth(api_key)
+        self._headers = {"Authorization": authorization, "User-Agent": _user_agent()}
         if self.internal:
             # The internal router reads a hosted run's own token from this header.
             self._headers["x-api-key"] = api_key
         self._timeout = timeout
+        if client is not None:
+            # An injected client signs too, each attempt and redirect afresh.
+            client.event_hooks["request"] = [*client.event_hooks["request"], *self._hooks]
         self._client = client or self._new_client()
         if self._owns_client:  # only a pool we opened is ours to rebuild after a fork
             _fork.register(self)
 
     def _new_client(self) -> httpx.Client:
         return httpx.Client(
-            headers=dict(self._headers), follow_redirects=True, timeout=self._timeout
+            headers=dict(self._headers),
+            event_hooks={"request": self._hooks},
+            follow_redirects=True,
+            timeout=self._timeout,
         )
 
     def reset_after_fork(self) -> None:

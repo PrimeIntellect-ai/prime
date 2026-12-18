@@ -596,6 +596,21 @@ class PausedSandbox(Sandbox):
     checkpoint_id: str = Field(alias="checkpointId")
 
 
+class SandboxHold(BaseModel):
+    """The time hold state of a VM sandbox.
+
+    While ``held``, the VM is stopped and its guest clocks do not advance, until
+    ``release`` or ``expires_at``. ``held_total_ms`` counts the hold time used by
+    this launch of the sandbox, which the platform caps at ``cap_ms``."""
+
+    sandbox_id: str
+    lease_id: Optional[str] = None
+    held: bool
+    expires_at: Optional[datetime] = None
+    held_total_ms: int
+    cap_ms: int
+
+
 class SandboxListResponse(BaseModel):
     """Sandbox list response model"""
 

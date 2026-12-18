@@ -910,6 +910,96 @@ async def test_async_update_timeout_request(monkeypatch: pytest.MonkeyPatch) -> 
     assert calls == [("PUT", "/sandbox/sandbox-1/timeout", {"json": {"timeout_minutes": 720}})]
 
 
+def hold_response(held: bool = True) -> dict:
+    return {
+        "sandbox_id": "sandbox-1",
+        "lease_id": "lease-1",
+        "held": held,
+        "expires_at": "2026-12-18T12:01:00Z" if held else None,
+        "held_total_ms": 1500,
+        "cap_ms": 240000,
+    }
+
+
+def test_hold_release_and_get_hold_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = SandboxClient(APIClient(api_key="test-key"))
+    calls: list[tuple[str, str, dict]] = []
+
+    def request(method: str, path: str, **kwargs) -> dict:
+        calls.append((method, path, kwargs))
+        return hold_response(held=path.endswith("/hold"))
+
+    monkeypatch.setattr(client.client, "request", request)
+    hold = client.hold("sandbox-1", ttl_seconds=30, lease_id="lease-1")
+    released = client.release("sandbox-1", "lease-1")
+    status = client.get_hold("sandbox-1")
+
+    assert hold.held and hold.expires_at == datetime(2026, 12, 18, 12, 1, tzinfo=timezone.utc)
+    assert not released.held and released.expires_at is None
+    assert status.cap_ms == 240000
+    assert calls == [
+        (
+            "POST",
+            "/sandbox/sandbox-1/hold",
+            {"json": {"ttl_seconds": 30, "lease_id": "lease-1"}, "idempotent_post": True},
+        ),
+        (
+            "POST",
+            "/sandbox/sandbox-1/release",
+            {"json": {"lease_id": "lease-1"}, "idempotent_post": True},
+        ),
+        ("GET", "/sandbox/sandbox-1/hold", {}),
+    ]
+
+
+def test_hold_without_lease_id_sends_a_new_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = SandboxClient(APIClient(api_key="test-key"))
+    bodies: list[dict] = []
+
+    def request(method: str, path: str, **kwargs) -> dict:
+        bodies.append(kwargs["json"])
+        return hold_response()
+
+    monkeypatch.setattr(client.client, "request", request)
+    client.hold("sandbox-1")
+    client.hold("sandbox-1")
+
+    assert [body["ttl_seconds"] for body in bodies] == [60, 60]
+    assert bodies[0]["lease_id"] != bodies[1]["lease_id"]
+
+
+@pytest.mark.asyncio
+async def test_async_hold_release_and_get_hold_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with AsyncSandboxClient(api_key="test-key") as client:
+        calls: list[tuple[str, str, dict]] = []
+
+        async def request(method: str, path: str, **kwargs) -> dict:
+            calls.append((method, path, kwargs))
+            return hold_response(held=path.endswith("/hold"))
+
+        monkeypatch.setattr(client.client, "request", request)
+        hold = await client.hold("sandbox-1", lease_id="lease-1")
+        released = await client.release("sandbox-1", "lease-1")
+        status = await client.get_hold("sandbox-1")
+
+    assert hold.held and not released.held and status.held_total_ms == 1500
+    assert calls == [
+        (
+            "POST",
+            "/sandbox/sandbox-1/hold",
+            {"json": {"ttl_seconds": 60, "lease_id": "lease-1"}, "idempotent_post": True},
+        ),
+        (
+            "POST",
+            "/sandbox/sandbox-1/release",
+            {"json": {"lease_id": "lease-1"}, "idempotent_post": True},
+        ),
+        ("GET", "/sandbox/sandbox-1/hold", {}),
+    ]
+
+
 def test_pause_with_auto_resume_options(monkeypatch: pytest.MonkeyPatch) -> None:
     client = SandboxClient(APIClient(api_key="test-key"))
     calls: list[tuple[str, str, dict]] = []

@@ -41,7 +41,6 @@ from prime_cli.volume_gateway import GatewayError, relay
 
 from ..utils import (
     PlainTyper,
-    api_detail,
     confirm_or_skip,
     get_console,
     human_age,
@@ -408,7 +407,7 @@ def _wait_for_connection(client, name: str, session, team_id, ui=console):
     on a dead session, a timeout, or a status API that keeps failing; a
     single failed poll (network blip, 5xx) is retried.
 
-    Match `prime pods ssh`: poll, then invoke local ssh. The spinner follows
+    Poll until ready, then invoke local ssh. The spinner follows
     the session's phase (creating, then staging with rclone's progress).
     """
     errors = 0
@@ -491,7 +490,7 @@ def _open_session(
         except APIError as exc:
             # 409: one read-write session per volume (someone else's is live,
             # or an upload is in progress). Reported as is, never retried.
-            detail = api_detail(exc)
+            detail = str(exc)
             ui.print(f"[red]Error:[/red] {escape(detail)}")
             if from_ssh and not read_only and "active read-write session" in detail:
                 console.print(
@@ -656,12 +655,12 @@ def _refuse_long(rel: str, prefix: str = "", shown: str = "", *, error_console=N
     raise typer.Exit(2)
 
 
-def _transfer_failed(alias: str, code: int, via_gateway: bool) -> None:
+def _transfer_failed(code: int, via_gateway: bool) -> None:
     """The connectivity hint a failed transfer (or symlink check) reports."""
     if via_gateway:
         reach = "that you can reach the gateway (outbound TCP 443)"
     else:
-        reach = f"that you are on the tailnet (host {alias} must resolve)"
+        reach = "your network connection and that the session is running"
     console.print(f"[red]Transfer failed.[/red] Check {reach} and the path exists.")
     if code == 255:
         console.print(
@@ -699,7 +698,7 @@ def _remote_tree_has_symlink(alias: str, config: Path, remote: str, via_gateway:
         text=True,
     )
     if check.returncode:
-        _transfer_failed(alias, check.returncode, via_gateway)
+        _transfer_failed(check.returncode, via_gateway)
     return bool(check.stdout.strip())
 
 
@@ -922,7 +921,7 @@ def _transfer(
         # 409 (single writer: another read-write session or an upload is
         # live, or yours uses an old key) or 400 (e.g. a root put's
         # entries refused): report it; only a 404 falls back.
-        console.print(f"[red]Error:[/red] {escape(api_detail(exc))}")
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     if route is not None and route.via == "r2":
         if note := getattr(route, "note", None):
@@ -995,7 +994,7 @@ def _transfer(
             code = _parallel_rsync(cmd, tree, src, dst, entries) if entries else None
             if code is not None:
                 if code:
-                    _transfer_failed(alias, code, via_gateway)
+                    _transfer_failed(code, via_gateway)
                 return
         cmd += [local, remote_arg] if upload else [remote_arg, local]
         code = subprocess.run(cmd, check=False).returncode
@@ -1003,7 +1002,7 @@ def _transfer(
         console.print(f"[red]Could not start transfer:[/red] {exc}")
         raise typer.Exit(1) from exc
     if code:
-        _transfer_failed(alias, code, via_gateway)
+        _transfer_failed(code, via_gateway)
 
 
 # --- Direct get/put against the volume's R2 prefix (ENG-6585) --------------
@@ -1040,7 +1039,7 @@ def _r2_client(refresh, route):
         try:
             r = refresh()
         except APIError as exc:
-            raise RuntimeError(api_detail(exc)) from exc
+            raise RuntimeError(str(exc)) from exc
         if r.via != "r2":
             raise RuntimeError("a session started on the volume; rerun the command")
         return metadata(r)
@@ -1091,6 +1090,21 @@ def _r2_head(s3, bucket: str, key: str) -> dict | None:
         if exc.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
             return None
         raise
+
+
+def _storage_error(exc: Exception, path: str, fallback: str) -> str:
+    from boto3.exceptions import Boto3Error
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    if not isinstance(exc, (Boto3Error, BotoCoreError, ClientError)):
+        return str(exc)
+    cause = exc if isinstance(exc, ClientError) else exc.__context__
+    code = cause.response.get("Error", {}).get("Code") if isinstance(cause, ClientError) else None
+    if code in ("404", "NoSuchKey", "NotFound"):
+        return f"No such file on the volume: {path}"
+    if code in ("403", "AccessDenied"):
+        return "Access denied to that path on the volume."
+    return fallback
 
 
 def _put_plan(s3, bucket: str, prefix: str, local: str, rel: str):
@@ -1317,7 +1331,7 @@ def _read_route(client, name: str, team_id, live: bool = False):
     try:
         route = client.route_volume_transfer(name, "get", "", None, team_id=team_id, live=live)
     except APIError as exc:
-        raise RuntimeError(api_detail(exc)) from exc
+        raise RuntimeError(str(exc)) from exc
     if route.via != "r2" and not live:
         raise RuntimeError("a session started on the volume; rerun the command")
     return route
@@ -1466,12 +1480,8 @@ def _volume_reads(name: str, path: str):
     except typer.Exit:
         raise
     except (APIError, BotoCoreError, ClientError, OSError, RuntimeError, ValueError) as exc:
-        err_console.print(
-            f"Error: {api_detail(exc) if isinstance(exc, APIError) else exc}",
-            markup=False,
-            highlight=False,
-            soft_wrap=True,
-        )
+        message = _storage_error(exc, path, "Couldn't read the volume; try again.")
+        err_console.print(f"Error: {message}", markup=False, highlight=False, soft_wrap=True)
         raise typer.Exit(1) from exc
     finally:
         if s3 is not None:
@@ -1735,7 +1745,8 @@ def _r2_run(client, name: str, team_id, s3, route, rel: str, local: str, upload:
     except typer.Exit:
         raise
     except (Boto3Error, BotoCoreError, ClientError, OSError, RuntimeError) as exc:
-        console.print(f"[red]Transfer failed:[/red] {escape(str(exc))}")
+        message = _storage_error(exc, rel, "Couldn't transfer the files; try again.")
+        console.print(f"[red]Transfer failed:[/red] {escape(message)}")
         raise typer.Exit(1) from exc
 
 

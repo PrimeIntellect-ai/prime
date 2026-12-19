@@ -34,10 +34,30 @@ class SandboxSshTransport(NamedTuple):
     port: int
     key_path: str
     proxy_command: str
+    # known_hosts pinning the sandbox's reported host key; None when the
+    # sandbox predates reporting one.
+    known_hosts_path: Optional[str] = None
 
     def identity_args(self) -> list[str]:
         """Limit authentication to configured identities, including the session key."""
         return ["-i", self.key_path, "-o", "IdentitiesOnly=yes"]
+
+    def host_key_args(self) -> list[str]:
+        """Verify the sandbox's host key against the one the platform reported.
+
+        The gateway hop is plain TCP, so without the pin anyone on the path
+        could impersonate the sandbox.
+        """
+        if self.known_hosts_path:
+            return [
+                "-o",
+                f"UserKnownHostsFile={self.known_hosts_path}",
+                "-o",
+                "StrictHostKeyChecking=yes",
+            ]
+        # ponytail: sandboxes whose sandboxd predates reporting its host key
+        # get no pin; drop this branch once every running sandbox reports one.
+        return ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
 
 
 @contextmanager
@@ -96,6 +116,13 @@ def ssh_transport(sandbox_client: SandboxClient, sandbox_id: str) -> Iterator[Sa
 
         session = sandbox_client.create_ssh_session(sandbox_id, public_key)
         session_id = session.session_id
+        known_hosts_path = None
+        if host_public_key := getattr(session, "host_public_key", None):
+            known_hosts_path = os.path.join(temp_dir, "known_hosts")
+            # ssh looks port 22 up by bare host name, any other port as [host]:port.
+            entry = session.host if session.port == 22 else f"[{session.host}]:{session.port}"
+            with open(known_hosts_path, "w") as known_hosts:
+                known_hosts.write(f"{entry} {host_public_key}\n")
         yield SandboxSshTransport(
             user=session.session_id,
             host=session.host,
@@ -111,6 +138,7 @@ def ssh_transport(sandbox_client: SandboxClient, sandbox_id: str) -> Iterator[Sa
                     session.session_id,
                 ]
             ),
+            known_hosts_path=known_hosts_path,
         )
     finally:
         if session_id:

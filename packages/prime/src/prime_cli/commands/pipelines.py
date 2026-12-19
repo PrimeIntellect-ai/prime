@@ -5,6 +5,7 @@ import math
 import os
 import re
 import shlex
+import sys
 import tempfile
 import time
 import tomllib
@@ -85,6 +86,8 @@ GET_JSON_HELP = json_output_help(
     ".machines[] = {n, vm?, up_at, down_at?, seconds, cost} — each time a machine was up for "
     "the run; cost is dollars at list price, and isn't billed",
     ".secret_names[] = the names of the secrets the run started with, never their values",
+    ".secret_bindings[] = {name, source} — which of them are registered secrets: the platform "
+    "looks them up again for a new machine or a fork",
     ".state.jobs = {<status>: number} — how many jobs are ready, waiting, held or terminal (done)",
     ".state.stages.<stage> = {<status>: number}",
     ".state.waiting_on_people[] = {job, stage, reason, by?} — what waits on you",
@@ -215,9 +218,12 @@ def _launch(path: Path) -> dict[str, Any]:
 
 
 def _secrets_of(run: dict[str, Any], doing: str) -> dict[str, str]:
-    """The secrets a run started with, taken again from this environment by their names: the
-    platform keeps the names and never the values. `doing` is what they are for."""
-    names = [str(name) for name in run.get("secret_names") or []]
+    """The secrets a run was given from its starter's environment, taken again from this one by
+    their names: the platform keeps the names and never the values. The registered secrets bound
+    to it are left out, as the platform looks those up again itself. `doing` is what they are
+    for."""
+    bound = {str(binding.get("name")) for binding in run.get("secret_bindings") or []}
+    names = [str(name) for name in run.get("secret_names") or [] if str(name) not in bound]
     missing = [name for name in names if name not in os.environ]
     if missing:
         _fail(
@@ -413,8 +419,9 @@ def run(
         metavar="RUN",
         help="Fork a run you can see: a new run of yours, of the same pipeline and package "
         "release, whose machine comes up with a copy of that run's saved files and nothing "
-        "running, for you to launch. It works with your access, not that run's. The secrets "
-        "that run started with are taken from your environment, by the same names.",
+        "running, for you to launch. It works with your access, not that run's. Registered "
+        "secrets bound to that run are looked up again; the others it started with are taken "
+        "from your environment, by the same names.",
     ),
     launch: Optional[Path] = typer.Option(
         None,
@@ -483,7 +490,8 @@ def run(
                     "--from forks a run as it is: it takes no package or pipeline, and none of "
                     "--launch, --team, --name, --pipeline, --spend-limit, --secret and "
                     "--allow-host. The fork runs that run's package and launch, in its account, "
-                    "with its hosts, and takes its secrets from your environment by name."
+                    "with its hosts and registered secrets, and takes its other secrets from your "
+                    "environment by name."
                 )
             )
         _fork(source, run_package, output == "json")
@@ -549,8 +557,8 @@ def run(
 
 
 def _fork(run_id: str, agreed: bool, as_json: bool) -> None:
-    """Fork the run, with its secrets taken from this environment by name, and say what came
-    of it."""
+    """Fork the run, with the secrets it was given inline taken from this environment by name,
+    and say what came of it."""
     secrets = _secrets_of(_run(run_id), "a fork")
     forked = _start(
         {"secrets": secrets},
@@ -784,6 +792,75 @@ def get(
         console.print(f"Output: {escape(out['node'] + '/' + out['name'])} ({out['bytes']} bytes)")
 
 
+def _board(run_id: str, output: str, method: Optional[str] = None, args: str = "[]") -> None:
+    """Pass the board's JSON through unchanged, including its result envelope."""
+    try:
+        if output not in ("json", "pretty"):
+            raise ValueError("--output must be json or pretty")
+        if not _ID.fullmatch(run_id):
+            raise ValueError("Expected a run ID")
+        path = f"/pipelines/runs/{run_id}/board"
+        if method is None:
+            response = APIClient().get(f"{path}/calls")
+        else:
+            values = json.loads(sys.stdin.buffer.read() if args == "-" else args)
+            if not isinstance(values, list):
+                raise ValueError("--args must be a JSON array of positional arguments")
+            body = {"method": method, "args": values}
+            json.dumps(body, allow_nan=False)
+            response = APIClient().post(f"{path}/call", json=body, timeout=150)
+    except (APIError, ValueError) as error:
+        typer.echo(
+            json.dumps({"error": str(error), "status": getattr(error, "status_code", None)}),
+            err=True,
+        )
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(response, indent=2 if output == "pretty" else None))
+
+
+@app.command("calls")
+def calls(
+    run_id: str,
+    output: str = typer.Option("json", "--output", "-o", help="json or pretty"),
+) -> None:
+    """List the methods this key can call on this run, with their access classes.
+
+    Use 'describe RUN_ID METHOD' for positional argument schemas and 'call RUN_ID
+    pipeline' for the stage graph and job data schemas.
+    """
+    _board(run_id, output)
+
+
+@app.command("describe")
+def describe(
+    run_id: str,
+    method: str,
+    output: str = typer.Option("json", "--output", "-o", help="json or pretty"),
+) -> None:
+    """Show METHOD's description and ordered argument schemas, as this run defines them.
+
+    Requires a live run with 'describe' listed by 'prime pipelines calls'.
+    """
+    _board(run_id, output, "describe", json.dumps([method]))
+
+
+@app.command("call")
+def call(
+    run_id: str,
+    method: str,
+    args: str = typer.Option(
+        "[]", "--args", help="Positional JSON array, or - to read it from stdin."
+    ),
+    output: str = typer.Option("json", "--output", "-o", help="json or pretty"),
+) -> None:
+    """Invoke a method listed by 'prime pipelines calls RUN_ID'.
+
+    Example: prime pipelines call RUN_ID jobs --args '[{"status":"held"}]'.
+    Read 'job' before steering and pass its revision as the expected revision.
+    """
+    _board(run_id, output, method, args)
+
+
 def _control(run_id: str, control: dict[str, Any]) -> int:
     """Queue a control for the run; its seq."""
     try:
@@ -886,9 +963,9 @@ def launch_again(
 ) -> None:
     """Start a run again, on its own files, as the run's page does. An idle run (its process has
     ended, its machine is still up) starts at once. A run that has ended gets a machine first,
-    which fetches the run's saved files and its package's code: that takes a few minutes, and the
-    secrets the run started with are taken from your environment, by the same names. Only the
-    person who started the run can."""
+    which fetches the run's saved files and its package's code: that takes a few minutes.
+    Registered secrets bound to the run are looked up again; the others it started with are taken
+    from your environment, by the same names. Only the person who started the run can."""
     found = _run(run_id)
     again = shlex.join(["prime", "pipelines", "launch", run_id])
     get = shlex.join(["prime", "pipelines", "get", run_id])

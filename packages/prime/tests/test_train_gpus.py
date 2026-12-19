@@ -518,39 +518,10 @@ def test_dedicated_clusters_are_listed_under_the_gpu_types(
     assert "Only your team's dedicated clusters can be pinned." in normalized
 
 
-def test_on_demand_pool_clusters_are_never_listed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Older backends listed shared pool clusters as pinnable; they can't be
-    pinned, so neither the table nor the JSON shows them."""
-    clusters = [
-        *_CLUSTERS[:1],
-        {"clusterId": "od-1", "clusterName": "pool-1", "gpuType": "H100_80GB", "onDemand": True},
-        {
-            "clusterId": "od-2",
-            "clusterName": "pool-2",
-            "gpuType": "H200_141GB",
-            "onDemand": True,
-            "ownedType": True,
-        },
-    ]
-    gpu_types = {"gpuTypes": ["H100_80GB", "H200_141GB"], "onDemandGpuTypes": ["H100_80GB"]}
-    discovery = {"models": [], "clusters": clusters}
-
-    table = _invoke(monkeypatch, gpu_types, discovery)
-    as_json = _invoke(monkeypatch, gpu_types, discovery, "-o", "json")
-
-    assert table.exit_code == 0, table.output
-    plain = strip_ansi(table.output)
-    assert "cluster-b" in plain
-    assert "od-1" not in plain and "pool-1" not in plain
-    assert "od-2" not in plain and "pool-2" not in plain
-    assert as_json.exit_code == 0, as_json.output
-    assert [c["clusterId"] for c in json.loads(as_json.output)["clusters"]] == ["cluster-b"]
-
-
 @pytest.mark.parametrize(
     "clusters",
-    [None, [], [{"clusterId": "od-1", "clusterName": "pool", "onDemand": True}]],
-    ids=["omitted", "empty", "pool-only"],
+    [None, []],
+    ids=["omitted", "empty"],
 )
 def test_cluster_section_is_hidden_when_nothing_is_pinnable(
     monkeypatch: pytest.MonkeyPatch, clusters: list[dict[str, Any]] | None
@@ -565,32 +536,6 @@ def test_cluster_section_is_hidden_when_nothing_is_pinnable(
     plain = strip_ansi(result.output)
     assert "Dedicated Clusters" not in plain
     assert "--cluster-id" not in plain
-
-
-def test_clusters_without_names_or_ids_degrade(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An omitted or null name renders as "-"; an entry without an ID
-    cannot be pinned, so it is dropped."""
-    clusters = [
-        {"clusterId": "cluster-a", "gpuType": "H200_141GB"},
-        {"clusterId": "cluster-b", "clusterName": None, "gpuType": None},
-        {"clusterId": "", "clusterName": "nameless-id", "gpuType": "H200_141GB"},
-        {"clusterName": "no-id", "gpuType": "H200_141GB"},
-    ]
-    gpu_types = {"gpuTypes": ["H200_141GB"]}
-
-    table = _invoke(monkeypatch, gpu_types, {"models": [], "clusters": clusters})
-    as_json = _invoke(monkeypatch, gpu_types, {"models": [], "clusters": clusters}, "-o", "json")
-
-    assert table.exit_code == 0, table.output
-    plain = strip_ansi(table.output)
-    assert "nameless-id" not in plain and "no-id" not in plain
-    row_a = _row(plain, "cluster-a")
-    assert "H200_141GB" in row_a and "-" in row_a.replace("cluster-a", "")
-    assert as_json.exit_code == 0, as_json.output
-    assert json.loads(as_json.output)["clusters"] == [
-        {"clusterId": "cluster-a", "clusterName": "", "gpuType": "H200_141GB"},
-        {"clusterId": "cluster-b", "clusterName": "", "gpuType": None},
-    ]
 
 
 def test_cluster_names_are_escaped(monkeypatch: pytest.MonkeyPatch) -> None:

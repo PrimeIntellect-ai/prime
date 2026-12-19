@@ -48,8 +48,10 @@ jobs:
 
       - name: Refuse manual releases outside main
         if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        env:
+          REF: ${{ github.ref }}
         run: |
-          echo "::error title=Invalid release ref::prime-runs releases must be dispatched from main, not ${{ github.ref }}."
+          echo "::error title=Invalid release ref::prime-runs releases must be dispatched from main, not $REF."
           exit 1
 
       # A tag name alone proves nothing: anyone with write access can push or

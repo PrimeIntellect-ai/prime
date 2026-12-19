@@ -518,6 +518,9 @@ class SSHSession(BaseModel):
     port: int
     expires_at: datetime
     ttl_seconds: int
+    # The sandbox SSH server's host key (authorized_keys format) to pin. None
+    # for sandboxes that predate reporting it.
+    host_public_key: Optional[str] = None
 
 
 class AdvancedConfigs(BaseModel):
@@ -578,7 +581,6 @@ class Sandbox(BaseModel):
     error_message: Optional[str] = Field(None, alias="errorMessage")
     user_id: Optional[str] = Field(None, alias="userId")
     team_id: Optional[str] = Field(None, alias="teamId")
-    region: Optional[str] = None
     pending_image_build_id: Optional[str] = Field(default=None, alias="pendingImageBuildId")
     resume_at: Optional[datetime] = Field(default=None, alias="resumeAt")
 
@@ -863,7 +865,6 @@ class CreateSandboxRequest(BaseModel):
     secrets: Optional[Dict[str, str]] = None
     labels: List[str] = Field(default_factory=list)
     team_id: Optional[str] = None
-    region: Optional[str] = None
     advanced_configs: Optional[AdvancedConfigs] = None
     idempotency_key: Optional[str] = None
     # Client-side only: when set, the sandbox joins this LAN network with these
@@ -967,6 +968,15 @@ class SandboxLogsResponse(BaseModel):
     """Sandbox logs response model"""
 
     logs: str
+
+
+class GPUAvailability(BaseModel):
+    """Whether a sandbox asking for that many GPUs of ``gpu_type`` could be
+    placed now, from GET /sandbox/gpu-availability. A snapshot, not a reservation."""
+
+    gpu_type: str
+    available: bool
+    sxm: bool = False  # NVSwitch node: a sandbox takes 1 GPU or the whole node
 
 
 class SandboxEvent(BaseModel):

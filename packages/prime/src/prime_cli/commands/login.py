@@ -237,9 +237,14 @@ def login(
             "encryptionPublicKey": public_pem,
             **({"limits": key_limits} if key_limits else {}),
         }
+        # `ath` covers the encryption key, so the platform refuses this proof
+        # on a challenge whose minted key would be encrypted to anyone else.
         response = httpx.post(
             generate_url,
-            json={**body, "dpopProof": dpop.sign_proof(device_key, "POST", generate_url)},
+            json={
+                **body,
+                "dpopProof": dpop.sign_proof(device_key, "POST", generate_url, public_pem),
+            },
         )
         if response.status_code == 422:
             # A platform without device binding refuses the proof; log in unbound.

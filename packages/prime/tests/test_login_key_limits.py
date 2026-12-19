@@ -1,4 +1,6 @@
 import base64
+import hashlib
+import json
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -107,7 +109,10 @@ def test_login_binds_the_key_to_this_device(backend: FakeBackend) -> None:
     result = runner.invoke(app, ["login", "--headless"], env=TEST_ENV)
 
     assert result.exit_code == 0, result.output
-    assert "dpopProof" in backend.generate_bodies[0]
+    body = backend.generate_bodies[0]
+    claims = json.loads(base64.urlsafe_b64decode(body["dpopProof"].split(".")[1] + "=="))
+    encryption_key_hash = hashlib.sha256(body["encryptionPublicKey"].encode()).digest()
+    assert claims["ath"] == base64.urlsafe_b64encode(encryption_key_hash).rstrip(b"=").decode()
     device_key = dpop.load_device_key("pit_minted")
     assert device_key is not None
     assert dpop.device_code(device_key) in result.output

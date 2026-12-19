@@ -3,13 +3,12 @@ from typing import Any, Dict
 
 import httpx
 import pytest
+from prime_cli.api.training import HostedTrainingClient, TrainingValidation
 from prime_cli.commands.rl import _load_config_stack
 from prime_cli.main import app
 from prime_cli.utils import prime_rl_recipes
 from prime_cli.utils.prime_rl_recipes import PrimeRLSource
 from typer.testing import CliRunner
-
-pytestmark = pytest.mark.usefixtures("stub_local_schema_validation")
 
 SHA = "a" * 40
 
@@ -275,22 +274,25 @@ def test_nested_rl_layout_lists_and_expands(github_nested_rl: list) -> None:
 def test_nested_rl_layout_validate_and_dispatch_pin_gpu(
     github_nested_rl: list, dispatched: list, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    validated_configs: list[dict[str, Any]] = []
+    validated: list[dict[str, Any]] = []
 
-    def fake_compile(config: dict[str, Any], preparation: dict[str, Any], **_: object) -> dict:
-        validated_configs.append(config)
-        return {"mode": preparation["mode"], "schema_commit": SHA}
+    def validate_run(self: Any, payload: dict[str, Any]) -> TrainingValidation:
+        validated.append(payload)
+        return TrainingValidation.model_validate(
+            {"image": "prime-rl:main", "footprint": {"gpus": 32, "nodes": 4}}
+        )
 
-    monkeypatch.setattr("prime_cli.utils.training_compiler.compile_locally", fake_compile)
+    monkeypatch.setattr(HostedTrainingClient, "validate_run", validate_run)
 
     val = runner.invoke(
         app, ["train", "validate", "recipe:b300-only/swe", "-o", "json"], env=TEST_ENV
     )
     assert val.exit_code == 0, val.output
-    assert len(validated_configs) == 1
-    assert validated_configs[0]["deployment"] == {"num_train_nodes": 4}
-    assert validated_configs[0]["orchestrator"] == {"batch_size": 8}
-    assert "gpu_type" not in validated_configs[0]
+    assert len(validated) == 1
+    assert validated[0]["gpuType"] == "B300_288GB"
+    assert validated[0]["config"]["deployment"] == {"num_train_nodes": 4}
+    assert validated[0]["config"]["orchestrator"] == {"batch_size": 8}
+    assert "gpu_type" not in validated[0]["config"]
 
     run = runner.invoke(app, ["train", "recipe:b300-only/swe", "-y", "-o", "json"], env=TEST_ENV)
     assert run.exit_code == 0, run.output

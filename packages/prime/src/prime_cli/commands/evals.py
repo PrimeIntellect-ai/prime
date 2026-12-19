@@ -761,8 +761,7 @@ def _resolve_hosted_environment(
     try:
         response = api_client.get(f"/environmentshub/{owner}/{env_name}/@latest")
     except APIError as exc:
-        message = str(exc).lower()
-        if "404" in message or "not found" in message:
+        if is_http_status(exc, 404) or "not found" in str(exc).lower():
             console.print(
                 "[red]Error:[/red] hosted evaluations require an environment "
                 "that is published to the platform"

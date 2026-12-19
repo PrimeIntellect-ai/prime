@@ -29,6 +29,7 @@ from prime_sandboxes.image_references import is_docker_hub_reference
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
+from ..core import is_http_status
 from ..utils import get_console
 
 console = get_console()
@@ -481,7 +482,7 @@ def submit_source_build(
     except APIError as e:
         if _is_quota_429(e):
             raise QuotaExceededError(str(e)) from e
-        if _is_http_429(e):
+        if is_http_status(e, 429):
             raise SubmitRateLimited(str(e), retry_after=SOURCE_RATE_LIMIT_PAUSE_SECONDS) from e
         raise
 
@@ -782,15 +783,8 @@ def _sanitize_bulk_upload_error(exc: BaseException) -> str:
     return str(exc)
 
 
-def _is_http_429(error: APIError) -> bool:
-    status_code = getattr(error, "status_code", None)
-    if status_code is not None:
-        return status_code == 429
-    return "HTTP 429" in str(error)
-
-
 def _is_quota_429(error: APIError) -> bool:
-    if not _is_http_429(error):
+    if not is_http_status(error, 429):
         return False
     if getattr(error, "retryable", None) is False:
         return True
@@ -815,7 +809,7 @@ def _request_with_rate_limit_retry(
         except APIError as e:
             if _is_quota_429(e):
                 raise QuotaExceededError(str(e)) from e
-            if not _is_http_429(e) or attempt == RATE_LIMIT_MAX_ATTEMPTS:
+            if not is_http_status(e, 429) or attempt == RATE_LIMIT_MAX_ATTEMPTS:
                 raise
             time.sleep(delay)
             delay = min(delay * 2, RATE_LIMIT_BACKOFF_MAX_SECONDS)

@@ -38,13 +38,6 @@ def format_ip_display(ip: Optional[Union[str, List[str]]]) -> str:
     return str(ip)
 
 
-def format_price(value: float) -> str:
-    """Format price value as currency string."""
-    if value == float("inf"):
-        return "N/A"
-    return f"${value:.2f}"
-
-
 def format_usd(value: float) -> str:
     """Format a USD amount with sub-cent precision when the value is tiny.
 
@@ -76,11 +69,6 @@ def format_resources(cpu_cores: float, memory_gb: float, gpu_count: int = 0) -> 
     if gpu_count > 0:
         resources += f"/{gpu_count}GPU"
     return resources
-
-
-def format_gpu_spec(gpu_type: str, gpu_count: int) -> str:
-    """Format GPU specification as 'Type x Count'."""
-    return f"{gpu_type} x{gpu_count}"
 
 
 def format_file_size(size_bytes: int) -> str:

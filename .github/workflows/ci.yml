@@ -371,3 +371,25 @@ jobs:
     - name: Run ty type checker
       working-directory: packages/prime
       run: uv run ty check src/
+
+  workflow-injection-audit:
+    # release-prime.yml pastes workflow_dispatch inputs into bash run: blocks; zizmor's
+    # template-injection audit must stay clean for it so that injection class cannot return.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
+      with:
+        version: "latest"
+
+    - name: Audit release workflow for template injection
+      run: |
+        uvx zizmor@1.33.1 --version >/dev/null
+        REPORT=$(uvx zizmor@1.33.1 .github/workflows/release-prime.yml 2>&1) || true
+        printf '%s\n' "$REPORT"
+        if printf '%s' "$REPORT" | grep -q template-injection; then
+          echo "::error::template injection detected in .github/workflows/release-prime.yml"
+          exit 1
+        fi

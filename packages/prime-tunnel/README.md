@@ -17,13 +17,48 @@ pip install prime-tunnel
 ## Quick Start
 
 ```python
+import asyncio
+
 from prime_tunnel import Tunnel
 
-# Create and start a tunnel
-async with Tunnel(local_port=8765) as tunnel:
-    print(f"Tunnel URL: {tunnel.url}")
-    # Your local service on port 8765 is now accessible at tunnel.url
+async def main():
+    async with Tunnel(local_port=8765) as tunnel:
+        print(f"Tunnel URL: {tunnel.url}")
+        await asyncio.Event().wait()  # Keep serving until cancelled
+
+asyncio.run(main())
 ```
+
+### Choose who can connect
+
+Tunnels are public by default, even when you select a team.
+To restrict access, pass one of these options to `Tunnel`.
+
+| Who can connect | Option |
+| --- | --- |
+| Only the creator's Prime account | `access="owner"` |
+| Current members of a team | `access="team", team_id="your-team-id"` |
+| Anyone with the tunnel credentials | `http_user="alice"` |
+
+**Prime sign-in** uses each visitor's Prime account. Team access requires
+a team ID. If you omit `team_id`, the SDK checks `PRIME_TEAM_ID`, then your
+configured team. For owner access on a team tunnel, the creator must
+remain a member.
+
+Prime sign-in removes the visitor's `Authorization` header. Apps that
+require this header for Bearer tokens or other credentials won't work
+with Prime sign-in.
+
+Each tunnel session lasts one hour from sign-in. After it expires, reload
+the page to sign in again. **Sign out of tunnel** ends only this browser's
+session for that tunnel. Signing out of Prime leaves tunnel sessions active.
+On shared devices, sign out of each tunnel, then sign out of Prime.
+
+**HTTP Basic auth** requires the username you choose and a generated
+password. Read `tunnel.http_password` after startup. You can't combine
+`http_user` and `access`.
+
+### Restarting a tunnel
 
 If a tunnel stops serving while it should stay at the same URL, restart its
 client. The registration is kept, so `tunnel.url` does not change:
@@ -58,11 +93,23 @@ If your service itself is down, nothing is restarted. If the tunnel was deleted
 or expired, the task raises `TunnelGoneError`, and you need a new tunnel with a
 new URL. Cancel the task to stop watching.
 
+`keep_serving()` requires public or Basic-authenticated access. Its HTTP
+probe cannot sign in through a browser.
+
 ## CLI Usage
 
 ```bash
-# Start a tunnel
+# Start a public tunnel
 prime tunnel start --port 8765
+
+# Restrict access to your Prime account
+prime tunnel start --port 8765 --access owner
+
+# Share the URL with members of a team
+prime tunnel start --port 8765 --access team --team-id YOUR_TEAM_ID
+
+# Require a username and password
+prime tunnel start --port 8765 --basic-auth alice
 
 # List active tunnels
 prime tunnel list
@@ -70,6 +117,9 @@ prime tunnel list
 # Get tunnel status
 prime tunnel status <tunnel_id>
 ```
+
+`--auth USER` remains an alias for `--basic-auth USER`. Neither spelling
+can be combined with `--access`.
 
 ## Documentation
 

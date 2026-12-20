@@ -99,9 +99,11 @@ async def test_attach_process_reconnects_with_connect(monkeypatch):
     Connect: there is no Start request to retry."""
     monkeypatch.setattr("prime_sandboxes.process._STREAM_RECONNECT_BACKOFF_SECONDS", 0)
     methods = []
+    ping_intervals = []
 
     class _DroppingClient(_FakeConnectClient):
         def execute_server_stream(self, **kwargs):
+            ping_intervals.append(kwargs["headers"].get("Keepalive-Ping-Interval"))
             methods.append(kwargs["method"].name)
             if len(methods) == 1:
 
@@ -118,6 +120,7 @@ async def test_attach_process_reconnects_with_connect(monkeypatch):
     try:
         process = await client.attach_process("sbx-vm", "session-1")
         assert await process.wait() == 3
+        assert ping_intervals == ["20", "20"]
         assert methods == ["Connect", "Connect"]
     finally:
         await client.aclose()

@@ -1,7 +1,8 @@
 """Guard-rail checks for the PyPI release workflows.
 
 Every release workflow that publishes to PyPI must refuse a workflow_dispatch
-started from a ref other than main unless it is recovering an existing tag,
+started from a ref other than main (release-runs refuses every off-main
+dispatch; the others still allow recovering an existing tag),
 and no release workflow may interpolate untrusted contexts (workflow inputs,
 github.ref, github.head_ref, github.event) into shell run blocks.
 """
@@ -13,7 +14,10 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 
-GUARD_STEP_NAME = "Refuse untagged releases outside main"
+GUARD_STEP_NAMES = (
+    "Refuse untagged releases outside main",
+    "Refuse manual releases outside main",
+)
 CHECKOUT_STEP_NAME = "Check out existing tag"
 PUBLISH_ACTION = "pypa/gh-action-pypi-publish"
 
@@ -62,8 +66,11 @@ def test_every_pypi_release_workflow_refuses_dispatch_outside_main():
                 for i, step in enumerate(steps)
                 if str(step.get("uses", "")).startswith(PUBLISH_ACTION)
             ]
-            guard_index, guard = _find_step(steps, GUARD_STEP_NAME)
-            assert guard is not None, f"{path.name}/{job_name}: missing {GUARD_STEP_NAME!r}"
+            guard_index, guard = next(
+                (found for name in GUARD_STEP_NAMES if (found := _find_step(steps, name))[1]),
+                (None, None),
+            )
+            assert guard is not None, f"{path.name}/{job_name}: missing one of {GUARD_STEP_NAMES!r}"
             condition = guard.get("if", "")
             assert "github.event_name == 'workflow_dispatch'" in condition
             assert "github.ref != 'refs/heads/main'" in condition

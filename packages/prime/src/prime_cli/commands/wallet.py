@@ -11,6 +11,7 @@ from rich.markup import escape as rich_escape
 from prime_cli.api.wallet import BillingEntry, Wallet, WalletClient
 from prime_cli.core import APIClient, APIError, Config
 from prime_cli.utils import (
+    PlainTyper,
     build_table,
     get_console,
     json_output_help,
@@ -26,6 +27,12 @@ WALLET_JSON_HELP = json_output_help(
     ". = {wallet_id, team_id?, balance_usd, currency, total_billings, "
     "recent_billings: [{id, created_at, updated_at, last_billed_at?, "
     "amount_usd, currency, resource_type, resource_id?}]}"
+)
+
+app = PlainTyper(
+    help="Show wallet balance and most recent billing rows.",
+    epilog=WALLET_JSON_HELP,
+    no_args_is_help=False,
 )
 
 
@@ -77,6 +84,7 @@ def _build_billings_table(wallet: Wallet) -> object:
     return table
 
 
+@app.callback(invoke_without_command=True)
 def wallet_command(
     limit: int = typer.Option(
         20,

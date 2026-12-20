@@ -35,6 +35,7 @@ _STREAM_RECONNECT_MAX_DELAY_SECONDS = 30
 _STREAM_RECONNECT_RESET_SECONDS = 120
 
 _WriteStdin = Callable[[bytes], Awaitable[None]]
+_CloseStdin = Callable[[], Awaitable[None]]
 _SendSignal = Callable[[Literal["terminate", "kill"]], Awaitable[None]]
 _ReleaseTransport = Callable[[], None]
 # Arguments are whether Start was observed and the last queued output sequence;
@@ -79,10 +80,8 @@ class _AsyncProcessStream(AsyncIterator[bytes]):
 class AsyncSandboxProcess:
     """A live command running in a VM sandbox.
 
-    ``stdout`` and ``stderr`` are independent async byte iterators. Stdin stays
-    open until the process exits; the VM command-session protocol currently has
-    no stdin-EOF operation, so callers should use their application's graceful
-    shutdown message or ``terminate()``/``kill()``.
+    ``stdout`` and ``stderr`` are independent async byte iterators. Stdin writes
+    are delivered in call order; ``close_stdin()`` sends EOF after them.
     """
 
     def __init__(
@@ -96,6 +95,7 @@ class AsyncSandboxProcess:
         session_uuid: str | None = None,
         sandbox_id: str | None = None,
         check_sandbox_state: _CheckSandboxState | None = None,
+        close_stdin: _CloseStdin | None = None,
     ) -> None:
         self.stdout = _AsyncProcessStream()
         self.stderr = _AsyncProcessStream()
@@ -103,6 +103,14 @@ class AsyncSandboxProcess:
         self._stream = stream
         self._release_transport = release_transport
         self._write_stdin = write_stdin
+        self._close_stdin = close_stdin
+        # Stdin operations run one at a time, in call order, on one sender task.
+        self._stdin_queue: asyncio.Queue[
+            tuple[Callable[[], Awaitable[None]], asyncio.Future[None]]
+        ] = asyncio.Queue()
+        self._stdin_task: asyncio.Task[None] | None = None
+        self._stdin_error: BaseException | None = None
+        self._stdin_eof: asyncio.Future[None] | None = None
         self._send_process_signal = send_signal
         self._reconnect = reconnect
         self.session_uuid = session_uuid
@@ -144,6 +152,7 @@ class AsyncSandboxProcess:
         attached: bool = False,
         sandbox_id: str | None = None,
         check_sandbox_state: _CheckSandboxState | None = None,
+        close_stdin: _CloseStdin | None = None,
     ) -> "AsyncSandboxProcess":
         """``attached`` streams a process that outlives this handle (``attach_process``):
         a failed or cancelled attach detaches from it instead of stopping it."""
@@ -157,6 +166,7 @@ class AsyncSandboxProcess:
             session_uuid,
             sandbox_id=sandbox_id,
             check_sandbox_state=check_sandbox_state,
+            close_stdin=close_stdin,
         )
         try:
             await asyncio.shield(process._started)
@@ -192,12 +202,72 @@ class AsyncSandboxProcess:
             return None
 
     async def write_stdin(self, data: bytes) -> None:
-        """Write bytes to the process's standard input."""
-        if not data:
-            return
+        """Write bytes to the process's standard input and wait until sandboxd
+        has applied them, after any earlier queued writes."""
+        if data:
+            await asyncio.shield(self._queue_stdin(lambda: self._write_stdin(data)))
+
+    def write_stdin_nowait(self, data: bytes) -> None:
+        """Queue bytes for the process's standard input without waiting for them
+        to be applied, so a relay pays no round trip per write. Writes keep call
+        order. A failed write fails every later stdin call with its error."""
+        if data:
+            self._queue_stdin(lambda: self._write_stdin(data))
+
+    async def close_stdin(self) -> None:
+        """Close the process's standard input after queued writes, so it reads
+        EOF. Closing again, or after the process exited, returns at once."""
+        if self._stdin_eof is None:
+            if self._remote_exited:
+                return
+            if self._close_stdin is None:
+                raise NotImplementedError("this process handle cannot close stdin")
+            self._stdin_eof = self._queue_stdin(self._close_stdin)
+        await asyncio.shield(self._stdin_eof)
+
+    def _queue_stdin(self, operation: Callable[[], Awaitable[None]]) -> asyncio.Future[None]:
+        if self._stdin_error is not None:
+            raise self._stdin_error
         if self._closed or self._remote_exited:
             raise BrokenPipeError("process has exited")
-        await self._write_stdin(data)
+        if self._stdin_eof is not None:
+            raise BrokenPipeError("stdin is closed")
+        result: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        # A nowait write's error is raised by the next stdin call instead.
+        result.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        self._stdin_queue.put_nowait((operation, result))
+        if self._stdin_task is None:
+            self._stdin_task = asyncio.create_task(self._send_stdin())
+        return result
+
+    async def _send_stdin(self) -> None:
+        while True:
+            operation, result = await self._stdin_queue.get()
+            if self._stdin_error is None:
+                try:
+                    await operation()
+                except asyncio.CancelledError:
+                    result.set_exception(BrokenPipeError("process handle closed"))
+                    raise
+                except BaseException as error:
+                    self._stdin_error = error
+            if result.done():
+                continue
+            if self._stdin_error is None:
+                result.set_result(None)
+            else:
+                result.set_exception(self._stdin_error)
+
+    async def _stop_stdin(self) -> None:
+        """Abort the stdin sender and fail operations still queued."""
+        if self._stdin_task is not None and not self._stdin_task.done():
+            self._stdin_task.cancel()
+            with contextlib.suppress(BaseException):
+                await self._stdin_task
+        while not self._stdin_queue.empty():
+            _, result = self._stdin_queue.get_nowait()
+            if not result.done():
+                result.set_exception(BrokenPipeError("process handle closed"))
 
     async def wait(self) -> int:
         """Wait for the process to exit and return its exit code."""
@@ -258,6 +328,7 @@ class AsyncSandboxProcess:
                 self._pump_task.cancel()
             with contextlib.suppress(BaseException):
                 await self._pump_task
+            await self._stop_stdin()
             if not self._exit.done():
                 self._exit.set_exception(
                     APIError("Process closed before its exit status was observed")
@@ -280,6 +351,7 @@ class AsyncSandboxProcess:
                 self._pump_task.cancel()
             with contextlib.suppress(BaseException):
                 await self._pump_task
+            await self._stop_stdin()
             if not self._exit.done():
                 self._exit.set_exception(APIError("Process detached before its exit was observed"))
             await self._stream_client.close()

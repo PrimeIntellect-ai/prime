@@ -122,6 +122,7 @@ from .models import (
     SandboxCheckpoint,
     SandboxErrorContext,
     SandboxEvent,
+    SandboxHold,
     SandboxListResponse,
     SandboxLogsResponse,
     SandboxStatusSnapshot,
@@ -3478,6 +3479,43 @@ class SandboxClient:
         )
         return Sandbox.model_validate(response)
 
+    def hold(
+        self, sandbox_id: str, ttl_seconds: int = 60, lease_id: Optional[str] = None
+    ) -> SandboxHold:
+        """Stop a running VM sandbox's time for up to ``ttl_seconds``.
+
+        The VM is paused in place: its processes and guest clocks do not advance
+        until ``release`` or until the hold expires. Calling again with the active
+        ``lease_id`` renews the hold; a renewal never shortens it. Without a
+        ``lease_id``, a new one is generated, so a retried request renews the same
+        hold. A hold lasts at most 120 s from its start, renewals included; the
+        platform caps the total hold time per launch and rejects holds on GPU
+        sandboxes."""
+        response = self.client.request(
+            "POST",
+            f"/sandbox/{sandbox_id}/hold",
+            json={"ttl_seconds": ttl_seconds, "lease_id": lease_id or str(uuid.uuid4())},
+            idempotent_post=True,
+        )
+        return SandboxHold.model_validate(response)
+
+    def release(self, sandbox_id: str, lease_id: str) -> SandboxHold:
+        """End the hold ``lease_id`` on a VM sandbox so its time runs again.
+
+        Releasing the last lease again is a no-op that returns ``held=False``."""
+        response = self.client.request(
+            "POST",
+            f"/sandbox/{sandbox_id}/release",
+            json={"lease_id": lease_id},
+            idempotent_post=True,
+        )
+        return SandboxHold.model_validate(response)
+
+    def get_hold(self, sandbox_id: str) -> SandboxHold:
+        """Get the time hold state of a VM sandbox."""
+        response = self.client.request("GET", f"/sandbox/{sandbox_id}/hold")
+        return SandboxHold.model_validate(response)
+
     def resume(self, sandbox_id: str) -> Sandbox:
         """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously
         (``wait_for_resume`` waits for it)."""
@@ -6109,6 +6147,43 @@ class AsyncSandboxClient:
             json={"timeout_minutes": timeout_minutes},
         )
         return Sandbox.model_validate(response)
+
+    async def hold(
+        self, sandbox_id: str, ttl_seconds: int = 60, lease_id: Optional[str] = None
+    ) -> SandboxHold:
+        """Stop a running VM sandbox's time for up to ``ttl_seconds``.
+
+        The VM is paused in place: its processes and guest clocks do not advance
+        until ``release`` or until the hold expires. Calling again with the active
+        ``lease_id`` renews the hold; a renewal never shortens it. Without a
+        ``lease_id``, a new one is generated, so a retried request renews the same
+        hold. A hold lasts at most 120 s from its start, renewals included; the
+        platform caps the total hold time per launch and rejects holds on GPU
+        sandboxes."""
+        response = await self.client.request(
+            "POST",
+            f"/sandbox/{sandbox_id}/hold",
+            json={"ttl_seconds": ttl_seconds, "lease_id": lease_id or str(uuid.uuid4())},
+            idempotent_post=True,
+        )
+        return SandboxHold.model_validate(response)
+
+    async def release(self, sandbox_id: str, lease_id: str) -> SandboxHold:
+        """End the hold ``lease_id`` on a VM sandbox so its time runs again.
+
+        Releasing the last lease again is a no-op that returns ``held=False``."""
+        response = await self.client.request(
+            "POST",
+            f"/sandbox/{sandbox_id}/release",
+            json={"lease_id": lease_id},
+            idempotent_post=True,
+        )
+        return SandboxHold.model_validate(response)
+
+    async def get_hold(self, sandbox_id: str) -> SandboxHold:
+        """Get the time hold state of a VM sandbox."""
+        response = await self.client.request("GET", f"/sandbox/{sandbox_id}/hold")
+        return SandboxHold.model_validate(response)
 
     async def resume(self, sandbox_id: str) -> Sandbox:
         """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously

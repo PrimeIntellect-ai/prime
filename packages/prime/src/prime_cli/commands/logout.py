@@ -2,8 +2,9 @@ import json
 import os
 
 import typer
+from keyring.errors import KeyringError
 
-from prime_cli.core import Config
+from prime_cli.core import Config, dpop
 
 from ..utils import PlainTyper, get_console, kube_token_cache, require_persistent_context
 
@@ -86,6 +87,14 @@ def logout(
     ):
         raise typer.Exit(0)
 
+    if raw.get("api_key"):
+        try:
+            dpop.delete_device_key(raw["api_key"])
+        except KeyringError as e:
+            console.print(
+                f"[yellow]Couldn't check the keychain for this device's key ({e}). "
+                f"If it has a '{dpop.KEYRING_SERVICE}' entry, remove it by hand.[/yellow]"
+            )
     config.set_api_key("")
     config.set_team(None)
     config.set_user_id(None)

@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from .core import APIError, AsyncAPIClient
+from .core import APIError, AsyncAPIClient, dpop
 from .exceptions import EvalsAPIError, InvalidEvaluationError
 
 
@@ -25,14 +25,16 @@ def _build_user_agent() -> str:
     return f"prime-evals/{__version__} python/{python_version}"
 
 
-def _samples_upload_headers(api_key: Optional[str]) -> Dict[str, str]:
+def _samples_upload_client(api_key: Optional[str], *, asynchronous: bool = False) -> Dict[str, Any]:
+    """httpx client kwargs for uploading samples to the platform API."""
     headers = {
         "Content-Type": "application/json",
         "User-Agent": _build_user_agent(),
     }
+    hooks: list = []
     if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    return headers
+        headers["Authorization"], hooks = dpop.client_auth(api_key, asynchronous=asynchronous)
+    return {"headers": headers, "event_hooks": {"request": hooks}, "timeout": 300.0}
 
 
 class EvalsClient:
@@ -236,9 +238,7 @@ class EvalsClient:
 
         total_samples_pushed = 0
         errors = []
-        headers = _samples_upload_headers(self.client.api_key)
-
-        with httpx.Client(headers=headers, timeout=300.0) as http_client:
+        with httpx.Client(**_samples_upload_client(self.client.api_key)) as http_client:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = {
                     executor.submit(self._upload_batch, http_client, evaluation_id, b): i
@@ -634,7 +634,6 @@ class AsyncEvalsClient:
         errors: List[str] = []
 
         base_url = self.client.base_url
-        headers = _samples_upload_headers(self.client.api_key)
 
         async def upload_batch(
             http_client: httpx.AsyncClient, idx: int, batch: List[Dict[str, Any]]
@@ -665,7 +664,8 @@ class AsyncEvalsClient:
                     errors.append(f"Batch {idx + 1}: {e}")
                     return 0
 
-        async with httpx.AsyncClient(headers=headers, timeout=300.0) as http_client:
+        upload_client = _samples_upload_client(self.client.api_key, asynchronous=True)
+        async with httpx.AsyncClient(**upload_client) as http_client:
             results = await asyncio.gather(
                 *[upload_batch(http_client, i, b) for i, b in enumerate(batches)]
             )

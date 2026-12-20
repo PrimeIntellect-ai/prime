@@ -7,10 +7,10 @@ import httpx
 import typer
 from click.exceptions import Abort
 from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
-from cryptography.hazmat.primitives.asymmetric import rsa
 
-from prime_cli.core import Config
+from prime_cli.core import Config, dpop
 
 from ..client import APIClient, APIError
 from ..utils import PlainTyper, get_console, require_persistent_context
@@ -226,13 +226,30 @@ def login(
         # Generate secure keypair
         private_key, public_pem = generate_ephemeral_keypair()
 
+        # The issued key gets bound to this device key, so it only works on the
+        # platform API together with proofs signed here. PRIME_DPOP_KEY's, when
+        # set: the CLI signs every request with it.
+        device_key: Optional[ec.EllipticCurvePrivateKey] = (
+            dpop.env_device_key() or dpop.generate_key()
+        )
+        generate_url = f"{settings['base_url']}/api/v1/auth_challenge/generate"
+        body = {
+            "encryptionPublicKey": public_pem,
+            **({"limits": key_limits} if key_limits else {}),
+        }
+        # `ath` covers the encryption key, so the platform refuses this proof
+        # on a challenge whose minted key would be encrypted to anyone else.
         response = httpx.post(
-            f"{settings['base_url']}/api/v1/auth_challenge/generate",
+            generate_url,
             json={
-                "encryptionPublicKey": public_pem,
-                **({"limits": key_limits} if key_limits else {}),
+                **body,
+                "dpopProof": dpop.sign_proof(device_key, "POST", generate_url, public_pem),
             },
         )
+        if response.status_code == 422:
+            # A platform without device binding refuses the proof; log in unbound.
+            device_key = None
+            response = httpx.post(generate_url, json=body)
 
         if response.status_code != 200:
             console.print(
@@ -267,6 +284,11 @@ def login(
             f"[bold yellow]2.[/bold yellow] Your code should be pre-filled. Code:\n\n"
             f"[bold green]{challenge_code}[/bold green]\n"
         )
+        if device_key:
+            console.print(
+                "[bold yellow]3.[/bold yellow] Approve only if the page shows this device "
+                f"code: [bold cyan]{dpop.device_code(device_key)}[/bold cyan]\n"
+            )
         console.print("[dim]Waiting for authentication...[/dim]")
 
         # Try to open the browser automatically (after all prints to avoid errors polluting output)
@@ -299,6 +321,8 @@ def login(
                     if decrypted_result:
                         # Update config with decrypted token
                         api_key = decrypted_result.decode()
+                        if device_key:
+                            dpop.store_device_key(api_key, device_key)
                         config.set_api_key(api_key)
                         # Also update the current environment's saved file
                         config.update_current_environment_file()

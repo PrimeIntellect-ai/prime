@@ -19,7 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 from ..client import APIClient, APIError
-from ..core import is_http_status
+from ..core import dpop, is_http_status
 from ..utils import (
     PlainTyper,
     get_console,
@@ -1062,9 +1062,7 @@ def pull(
                         headers = _download_headers(download_url, client)
                         with httpx.Client(
                             follow_redirects=True,
-                            event_hooks={
-                                "request": [_strip_api_key_outside_allowed_origins(client)]
-                            },
+                            event_hooks={"request": _download_hooks(client)},
                         ) as dl_client:
                             with dl_client.stream(
                                 "GET", download_url, headers=headers, timeout=60.0
@@ -1263,8 +1261,17 @@ def _download_headers(url: str, client: APIClient) -> Dict[str, str]:
     """Headers for a package download: API key only on allowed origins."""
     headers = {}
     if client.api_key and _origin_allows_api_key(url, client):
-        headers["Authorization"] = f"Bearer {client.api_key}"
+        headers["Authorization"], _ = dpop.client_auth(client.api_key)
     return headers
+
+
+def _download_hooks(client: APIClient) -> list:
+    # Stripping first, so a proof is only signed for a request that still
+    # carries the key.
+    hooks = [_strip_api_key_outside_allowed_origins(client)]
+    if client.api_key:
+        hooks += dpop.client_auth(client.api_key)[1]
+    return hooks
 
 
 def _strip_api_key_outside_allowed_origins(client: APIClient):
@@ -2407,7 +2414,7 @@ def _pull_and_build_private_env(
 
             with httpx.Client(
                 follow_redirects=True,
-                event_hooks={"request": [_strip_api_key_outside_allowed_origins(client)]},
+                event_hooks={"request": _download_hooks(client)},
             ) as dl_client:
                 with dl_client.stream("GET", download_url, headers=headers, timeout=60.0) as resp:
                     resp.raise_for_status()

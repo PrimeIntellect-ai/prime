@@ -42,14 +42,15 @@ from typing import NoReturn
 
 import httpx
 import typer
+from cryptography.hazmat.primitives import serialization
 
-from prime_cli.core import Config
+from prime_cli.core import Config, dpop
 
 from ..utils import PlainTyper
 from ..utils import kube_token_cache as token_cache
 
 app = PlainTyper(
-    help="Authentication helpers (used by other tools, not usually by hand)",
+    help="Device keys, and credential plugins for other tools",
     no_args_is_help=True,
 )
 
@@ -129,7 +130,7 @@ def _post_same_origin(url: str, *, api_key: str, params) -> httpx.Response:
     for _ in range(_MAX_REDIRECTS + 1):
         response = httpx.post(
             url,
-            headers={"Authorization": f"Bearer {api_key}"},
+            headers=dpop.auth_headers(api_key, "POST", url),
             params=params,
             timeout=_TIMEOUT_SECONDS,
             follow_redirects=False,
@@ -141,6 +142,34 @@ def _post_same_origin(url: str, *, api_key: str, params) -> httpx.Response:
             raise _CrossOriginRedirect(str(target))
         url, params = str(target), None
     return response
+
+
+@app.command()
+def keygen() -> None:
+    """Make a device key pair for automation (CI, scripts, agents).
+
+    Paste the public key when creating the API key in the dashboard, and store
+    the private key as the PRIME_DPOP_KEY secret next to PRIME_API_KEY.
+    """
+    key = dpop.generate_key()
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    public_pem = (
+        key.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode()
+    )
+    print(f"{dpop.DPOP_KEY_ENV_VAR} (secret, one line):", file=sys.stderr)
+    print(private_pem.strip().replace("\n", "\\n"))
+    print("\nPublic key (paste into the dashboard):", file=sys.stderr)
+    print(public_pem.strip())
+    print(f"\nDevice code: {dpop.device_code(key)}", file=sys.stderr)
 
 
 @app.command("k8s-token")

@@ -16,6 +16,7 @@ from tenacity import (
 )
 from tenacity.wait import wait_base
 
+from . import dpop
 from .config import Config
 
 # Retry configuration for transient connection errors. POST only retries errors
@@ -529,12 +530,14 @@ class APIClient:
         self.base_url = self.config.base_url
 
         headers = {"Content-Type": "application/json"}
+        hooks: list = []
         if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+            headers["Authorization"], hooks = dpop.client_auth(self.api_key)
         headers["User-Agent"] = user_agent if user_agent else _default_user_agent()
 
         self.client = httpx.Client(
             headers=headers,
+            event_hooks={"request": hooks},
             follow_redirects=True,
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
@@ -720,12 +723,14 @@ class AsyncAPIClient:
         self.base_url = self.config.base_url
 
         headers = {"Content-Type": "application/json"}
+        hooks: list = []
         if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+            headers["Authorization"], hooks = dpop.client_auth(self.api_key, asynchronous=True)
         headers["User-Agent"] = user_agent if user_agent else _default_user_agent()
 
         self.client = httpx.AsyncClient(
             headers=headers,
+            event_hooks={"request": hooks},
             follow_redirects=True,
             timeout=httpx.Timeout(30.0, connect=10.0),
             limits=httpx.Limits(

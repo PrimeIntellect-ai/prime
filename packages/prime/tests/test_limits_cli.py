@@ -395,6 +395,21 @@ class TestLimitsList:
         assert "--team takes a team ID" in _plain(result)
         assert api.calls == []
 
+    @pytest.mark.parametrize("team", ["", "   "])
+    def test_blank_team_is_rejected(self, api: FakeAPI, team: str) -> None:
+        result = _run(["limits", "list", "--team", team])
+
+        assert result.exit_code == 1
+        assert "--team takes a team ID" in _plain(result)
+        assert api.calls == []
+
+    def test_hints_repeat_team_flag(self, api: FakeAPI) -> None:
+        api.on("GET", "/limits", body=_limits_payload(TEAM_ID))
+
+        result = _run(["limits", "list", "--team", TEAM_ID])
+
+        assert f"prime limits request --team {TEAM_ID}" in _plain(result)
+
     def test_forbidden_hint(self, api: FakeAPI) -> None:
         api.on("GET", "/limits", status=403, body={"detail": "Missing billing scope"})
 
@@ -493,8 +508,17 @@ class TestLimitsRequestFlags:
 
         assert result.exit_code == 1
         assert result.stdout == ""
-        assert "--limit, --value, --reason" in " ".join(result.stderr.split())
+        stderr = " ".join(result.stderr.split())
+        assert "--limit, --value, --reason" in stderr
+        assert "JSON output never prompts" in stderr
+        assert "run in a terminal" not in stderr
         assert api.calls == []
+
+    def test_missing_flags_hint_repeats_team(self, api: FakeAPI) -> None:
+        result = _run(["limits", "request", "--team", TEAM_ID])
+
+        assert result.exit_code == 1
+        assert f"prime limits list --requestable --team {TEAM_ID}" in _plain(result)
 
     @pytest.mark.parametrize("value", ["0", "-3", "abc", "nan", "inf"])
     def test_invalid_value(self, api: FakeAPI, value: str) -> None:
@@ -527,6 +551,19 @@ class TestLimitsRequestFlags:
         assert "A pending request already exists for this limit" in plain
         assert "prime limits requests list --status pending --limit-key instances" in plain
         assert "prime limits requests cancel" in plain
+
+    def test_conflict_hint_repeats_team(self, api: FakeAPI) -> None:
+        api.on("POST", "/limits/requests", status=409, body={"detail": "Already pending"})
+
+        result = _run(
+            ["limits", "request", "-l", "instances", "-v", "24", "-r", REASON, "-t", TEAM_ID]
+        )
+
+        assert result.exit_code == 1
+        assert (
+            f"prime limits requests list --status pending --limit-key instances --team {TEAM_ID}"
+            in _plain(result)
+        )
 
     def test_forbidden_hint_mentions_write_scope_and_admin(self, api: FakeAPI) -> None:
         api.on("POST", "/limits/requests", status=403, body={"detail": "Team admin required"})
@@ -771,6 +808,26 @@ class TestRequestsList:
             "limit": "20",
             "offset": "10",
         }
+
+    @pytest.mark.parametrize("key", ["", "  "])
+    def test_blank_limit_key_is_rejected(self, api: FakeAPI, key: str) -> None:
+        result = _run(["limits", "requests", "list", "--limit-key", key])
+
+        assert result.exit_code == 1
+        assert "--limit-key can't be blank" in _plain(result)
+        assert api.calls == []
+
+    def test_unparseable_timestamp_is_escaped(self, api: FakeAPI) -> None:
+        api.on(
+            "GET",
+            "/limits/requests",
+            body={"data": [_request_payload(created_at="[red]soon[/red]")], "total_count": 1},
+        )
+
+        result = _run(["limits", "requests", "list"])
+
+        assert result.exit_code == 0, result.output
+        assert "[red]soon[/red]" in strip_ansi(result.output)
 
     def test_invalid_status(self, api: FakeAPI) -> None:
         result = _run(["limits", "requests", "list", "--status", "done"])

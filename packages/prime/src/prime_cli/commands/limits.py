@@ -114,10 +114,12 @@ def _api_fail(
     error: APIError,
     action: str = "read",
     limit_key: Optional[str] = None,
+    team_arg: str = "",
 ) -> typer.Exit:
     """Print an API error with a hint for the failures a user can act on.
 
     `action` is "read" (wallet-scoped reads), "get", "create" or "cancel".
+    `team_arg` is the `--team` flag to repeat in suggested commands.
     """
     writes = action in ("create", "cancel")
     hint: Optional[str] = None
@@ -138,8 +140,8 @@ def _api_fail(
             filter_hint = f" --limit-key {limit_key}" if limit_key else ""
             hint = (
                 "A pending request already exists for this limit. See it with "
-                f"`prime limits requests list --status pending{filter_hint}`, or cancel it "
-                "with `prime limits requests cancel <request_id>`."
+                f"`prime limits requests list --status pending{filter_hint}{team_arg}`, or cancel "
+                "it with `prime limits requests cancel <request_id>`."
             )
         else:
             hint = "Only pending requests can be canceled."
@@ -152,18 +154,18 @@ def _api_fail(
         hint = "Too many requests; wait a moment and try again."
     elif is_http_status(error, 400) and action == "create":
         hint = (
-            "`prime limits list --requestable` shows each limit's current value and the "
-            "most you can request."
+            f"`prime limits list --requestable{team_arg}` shows each limit's current value "
+            "and the most you can request."
         )
     return _fail(err, str(error), hint)
 
 
 def _resolve_team(team: Optional[str], err: Console) -> Optional[str]:
     """The wallet's team: `--team`, else the selected account context (None = personal)."""
-    if team is None or not team.strip():
+    if team is None:
         return Config().team_id
     team = team.strip()
-    if not validate_team_id(team):
+    if not team or not validate_team_id(team):
         raise _fail(
             err,
             f"--team takes a team ID, and {team!r} isn't one.",
@@ -182,6 +184,11 @@ def _wallet_label(team_id: Optional[str], team_flag: Optional[str]) -> str:
     if not (team_flag and team_flag.strip()) and not config.team_id_from_env:
         name = config.team_name
     return f"team {name or team_id}"
+
+
+def _team_arg(team_flag: Optional[str]) -> str:
+    """The `--team` flag to repeat in suggested follow-up commands."""
+    return f" --team {team_flag.strip()}" if team_flag else ""
 
 
 def _fmt_num(value: Optional[Number]) -> str:
@@ -251,7 +258,7 @@ def _when(timestamp: Optional[str]) -> str:
     try:
         return format_time_ago(timestamp)
     except ValueError:
-        return timestamp
+        return escape(timestamp)
 
 
 def _status_text(status: str) -> str:
@@ -332,7 +339,7 @@ def list_limits(
     try:
         response = _client().list_limits(team_id)
     except APIError as e:
-        raise _api_fail(err, e)
+        raise _api_fail(err, e, team_arg=_team_arg(team))
 
     limits = response.limits
     if category:
@@ -360,7 +367,9 @@ def list_limits(
 
     console.print(_limits_table(limits, f"Limits ({escape(wallet)})"))
     if any(lim.requestable and lim.pending_request is None for lim in limits):
-        console.print("[dim]Request an increase with `prime limits request`.[/dim]")
+        console.print(
+            f"[dim]Request an increase with `prime limits request{escape(_team_arg(team))}`.[/dim]"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -379,7 +388,7 @@ def _limit_choice_label(item: Dict[str, Any]) -> str:
     )
 
 
-def _select_limit(limits: List[Limit], wallet: str) -> Limit:
+def _select_limit(limits: List[Limit], wallet: str, team_arg: str = "") -> Limit:
     requestable = [lim for lim in limits if lim.requestable]
     pending = [lim for lim in requestable if lim.pending_request is not None]
     choices = [lim for lim in requestable if lim.pending_request is None]
@@ -389,7 +398,10 @@ def _select_limit(limits: List[Limit], wallet: str) -> Limit:
                 f"[yellow]Every requestable limit ({escape(wallet)}) already has a pending "
                 "request.[/yellow]"
             )
-            console.print("[dim]See them with `prime limits requests list --status pending`.[/dim]")
+            console.print(
+                "[dim]See them with "
+                f"`prime limits requests list --status pending{escape(team_arg)}`.[/dim]"
+            )
         else:
             console.print(f"[yellow]No requestable limits ({escape(wallet)}).[/yellow]")
         raise typer.Exit()
@@ -408,19 +420,19 @@ def _select_limit(limits: List[Limit], wallet: str) -> Limit:
     return selected["limit"]
 
 
-def _find_limit(limits: List[Limit], key: str, err: Console) -> Limit:
+def _find_limit(limits: List[Limit], key: str, err: Console, team_arg: str = "") -> Limit:
     limit = next((lim for lim in limits if lim.key == key), None)
     if limit is None:
         raise _fail(
             err,
             f"Unknown limit {key!r}.",
-            "`prime limits list --requestable` shows the limits you can request.",
+            f"`prime limits list --requestable{team_arg}` shows the limits you can request.",
         )
     if not limit.requestable:
         raise _fail(
             err,
             f"The {key!r} limit can't be increased by request.",
-            "`prime limits list --requestable` shows the limits you can request.",
+            f"`prime limits list --requestable{team_arg}` shows the limits you can request.",
         )
     if limit.pending_request is not None:
         raise _fail(
@@ -481,6 +493,7 @@ def request_increase(
     err = _err_console(output)
     team_id = _resolve_team(team, err)
     interactive = output != "json" and _is_interactive()
+    team_arg = _team_arg(team)
 
     missing = [
         flag
@@ -488,11 +501,15 @@ def request_increase(
         if given is None or not given.strip()
     ]
     if missing and not interactive:
+        how = (
+            "JSON output never prompts: pass --limit, --value and --reason."
+            if output == "json"
+            else "Pass --limit, --value and --reason, or run in a terminal to be prompted."
+        )
         raise _fail(
             err,
             f"Missing required option(s): {', '.join(missing)}.",
-            "Pass --limit, --value and --reason, or run in a terminal to be prompted. "
-            "`prime limits list --requestable` shows the limits you can request.",
+            f"{how} `prime limits list --requestable{team_arg}` shows the limits you can request.",
         )
 
     requested: Optional[Number] = None
@@ -514,10 +531,14 @@ def request_increase(
         try:
             limits = client.list_limits(team_id).limits
         except APIError as e:
-            raise _api_fail(err, e)
+            raise _api_fail(err, e, team_arg=team_arg)
 
         try:
-            limit = _find_limit(limits, key, err) if key else _select_limit(limits, wallet)
+            limit = (
+                _find_limit(limits, key, err, team_arg)
+                if key
+                else _select_limit(limits, wallet, team_arg)
+            )
             key = limit.key
 
             if requested is None:
@@ -557,7 +578,7 @@ def request_increase(
     try:
         created = client.create_request(key, requested, reason, team_id=team_id)
     except APIError as e:
-        raise _api_fail(err, e, action="create", limit_key=key)
+        raise _api_fail(err, e, action="create", limit_key=key, team_arg=team_arg)
 
     if output == "json":
         output_data_as_json(created.model_dump(mode="json"), console)
@@ -621,18 +642,22 @@ def list_requests(
                 f"Invalid --status {status!r}.",
                 f"Use one of: {', '.join(REQUEST_STATUSES)}.",
             )
+    if limit_key is not None:
+        limit_key = limit_key.strip()
+        if not limit_key:
+            raise _fail(err, "--limit-key can't be blank.")
     team_id = _resolve_team(team, err)
 
     try:
         page = _client().list_requests(
             team_id=team_id,
             status=status,
-            limit_key=limit_key.strip() if limit_key else None,
+            limit_key=limit_key,
             limit=limit,
             offset=offset,
         )
     except APIError as e:
-        raise _api_fail(err, e)
+        raise _api_fail(err, e, team_arg=_team_arg(team))
 
     if output == "json":
         output_data_as_json(page.model_dump(mode="json"), console)

@@ -262,6 +262,17 @@ jobs:
           name: dist
           path: packages/prime/dist
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
+        with:
+          version: "0.13.15"
+          checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
+
+      # The image installs third-party dependencies from this hash-locked export of uv.lock
+      # instead of resolving them from PyPI at build time.
+      - name: Export hash-locked runtime requirements
+        run: uv export --frozen --no-dev --package prime --no-emit-workspace --no-header -o packages/prime/requirements.txt
+
       - name: Log in to GitHub Container Registry
         env:
           CR_PAT: ${{ github.token }}
@@ -277,10 +288,10 @@ jobs:
           IMAGE_PATH=$(echo "$REPOSITORY" | tr '[:upper:]' '[:lower:]')
           IMAGE="ghcr.io/$IMAGE_PATH"
           PY_TAG="py${PYTHON_VERSION}"
-          # pip resolves the wheel's dependencies from PyPI inside the build. Even after
-          # await-sdk-releases has seen a freshly published SDK, a later request can still be
-          # served a stale index by the PyPI CDN, so retry the build before giving up. Layers
-          # before the pip install stay cached, so each retry only repeats the install step.
+          # The build fetches the first-party SDKs from PyPI. Even after await-sdk-releases
+          # has seen a freshly published SDK, a later request can still be served a stale
+          # index by the PyPI CDN, so retry the build before giving up. Layers before the
+          # pip install stay cached, so each retry only repeats the install step.
           MAX_ATTEMPTS=6
           for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
             if docker build --build-arg PRIME_VERSION="$VERSION" \

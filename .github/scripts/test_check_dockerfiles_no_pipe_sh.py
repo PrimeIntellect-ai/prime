@@ -18,7 +18,7 @@ class CheckDockerfileTest(unittest.TestCase):
     def test_pinned_dockerfile_passes(self):
         text = BASES + (
             "FROM base-${PYTHON_VERSION} AS runtime\n"
-            "RUN pip install --require-hashes --no-deps -r a.txt \\\n"
+            "RUN pip install --require-hashes --no-deps --only-binary :all: -r a.txt \\\n"
             "    && pip install --require-hashes --no-build-isolation \\\n"
             "        --no-binary pkg -r b.txt \\\n"
             "    && pip install --no-deps --only-binary :all: x.whl -r sdks.txt\n"
@@ -42,6 +42,10 @@ class CheckDockerfileTest(unittest.TestCase):
             "pip install --no-deps requests",
             "pip install --only-binary :all: requests",
             "pip install --require-hashes --no-binary pkg -r a.txt",
+            "pip install --require-hashes --no-deps -r a.txt",
+            "pip install --require-hashes --only-binary :all: --no-binary pkg -r a.txt",
+            "/usr/local/bin/pip install x",
+            "pip3.12 install x",
             "true && python -m pip install x",
         ):
             with self.subTest(command=command):
@@ -53,6 +57,10 @@ class CheckDockerfileTest(unittest.TestCase):
             "# pip install --require-hashes\n"
             "RUN echo --require-hashes && pip install x\n"
         )
+        self.assertTrue(problems(text))
+
+    def test_trailing_shell_comment_flags_do_not_count(self):
+        text = "FROM scratch\nRUN pip install --no-deps x  # --only-binary :all:\n"
         self.assertTrue(problems(text))
 
     def test_pipe_to_shell_fails(self):

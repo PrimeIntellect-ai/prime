@@ -3,7 +3,8 @@
 - `curl ... | sh` executes whatever the server returns at build time with no
   version pin or checksum (red-team issue 92).
 - A `pip install` must either verify hashes (`--require-hashes`, plus
-  `--no-build-isolation` when it allows source builds) or install
+  `--only-binary :all:` or `--no-build-isolation`, because pip fetches an
+  sdist's build backend without hash checks) or install
   wheels only, without dependency resolution (`--no-deps --only-binary :all:`).
   The second form is for the CLI wheel and the first-party SDKs published from
   this repository (red-team issue 746).
@@ -15,14 +16,13 @@ Release images are published with packages: write, so anything fetched this
 way lands in every published image.
 """
 
-import itertools
 import re
 import shlex
 import sys
 from pathlib import Path
 
 PIPE_TO_SHELL = re.compile(r"(curl|wget)\b[^\n|]*\|\s*(ba|z|da|a)?sh\b")
-COMMAND_SEPARATOR = re.compile(r"&&|\|\||;|\|")
+PIP_BINARY = re.compile(r"pip[\d.]*")
 VARIABLE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
 SKIP_DIRS = {".git", ".venv", ".claude", ".worktrees", "node_modules", "__pycache__"}
 UNPINNED_PIP = "pip install without --require-hashes or --no-deps --only-binary :all:"
@@ -66,27 +66,49 @@ def instructions(text: str):
         yield start, " ".join(parts)
 
 
-def pip_install_is_pinned(command: str) -> bool:
+def shell_commands(run: str) -> list[list[str]]:
+    """Split a RUN command into token lists, dropping shell comments."""
+    lexer = shlex.shlex(run, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
     try:
-        tokens = shlex.split(command)
+        tokens = list(lexer)
     except ValueError:
-        return False
-    if "--require-hashes" in tokens:
-        # A source build must not fetch an unpinned build backend.
-        return "--no-binary" not in tokens or "--no-build-isolation" in tokens
+        return [run.split()]
+    commands, current = [], []
+    for token in tokens:
+        if token and set(token) <= set(";&|()"):
+            commands.append(current)
+            current = []
+        else:
+            current.append(token)
+    commands.append(current)
+    return commands
+
+
+def is_pip_install(tokens: list[str]) -> bool:
+    for i, token in enumerate(tokens[:-1]):
+        name = token.rsplit("/", 1)[-1]
+        if tokens[i + 1] == "install" and (
+            PIP_BINARY.fullmatch(name)
+            or (name == "pip" and i >= 1 and tokens[i - 1] == "-m")
+        ):
+            return True
+    return False
+
+
+def pip_install_is_pinned(tokens: list[str]) -> bool:
     only_binary_all = any(
         token == "--only-binary=:all:"
         or (token == "--only-binary" and tokens[i + 1 : i + 2] == [":all:"])
         for i, token in enumerate(tokens)
     )
+    if "--require-hashes" in tokens:
+        # pip builds sdists in an isolated env whose backend is not hash-checked,
+        # so a hashed install must refuse sdists or disable build isolation.
+        if "--no-build-isolation" in tokens:
+            return True
+        return only_binary_all and "--no-binary" not in tokens
     return "--no-deps" in tokens and only_binary_all and "--no-binary" not in tokens
-
-
-def is_pip_install(command: str) -> bool:
-    tokens = command.split()
-    return any(
-        a in ("pip", "pip3") and b == "install" for a, b in itertools.pairwise(tokens)
-    ) or bool(re.search(r"-m\s+pip\s+install\b", command))
 
 
 def expansions(image: str, args: dict[str, str], extra: dict[str, set[str]]):
@@ -117,8 +139,8 @@ def check(text: str, extra_args: dict[str, set[str]]) -> list[tuple[int, str]]:
             name, _, default = rest.strip().partition("=")
             args[name] = default.strip("\"'")
         elif keyword == "RUN":
-            for command in COMMAND_SEPARATOR.split(rest):
-                if is_pip_install(command) and not pip_install_is_pinned(command):
+            for tokens in shell_commands(rest):
+                if is_pip_install(tokens) and not pip_install_is_pinned(tokens):
                     problems.append((number, UNPINNED_PIP))
         elif keyword == "FROM":
             tokens = [t for t in rest.split() if not t.startswith("--platform")]

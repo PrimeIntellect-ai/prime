@@ -22,6 +22,7 @@ class CheckDockerfileTest(unittest.TestCase):
             "    && pip install --require-hashes --no-build-isolation \\\n"
             "        --no-binary pkg -r b.txt \\\n"
             "    && pip install --no-deps --only-binary :all: x.whl -r sdks.txt\n"
+            "RUN pip install --no-deps --only-binary=:all: x.whl\n"
         )
         self.assertEqual(problems(text), [])
 
@@ -46,6 +47,8 @@ class CheckDockerfileTest(unittest.TestCase):
             "pip install --require-hashes --only-binary :all: --no-binary pkg -r a.txt",
             "/usr/local/bin/pip install x",
             "pip3.12 install x",
+            "pip install --require-hashes --only-binary=:all: --no-binary=pkg -r a.txt",
+            "pip install --no-deps --only-binary=:all: --no-binary=pkg x",
             "true && python -m pip install x",
         ):
             with self.subTest(command=command):

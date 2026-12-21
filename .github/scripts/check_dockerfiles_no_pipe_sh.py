@@ -97,9 +97,10 @@ def is_pip_install(tokens: list[str]) -> bool:
 
 
 def pip_install_is_pinned(tokens: list[str]) -> bool:
+    # Treat --opt=value like --opt value.
+    tokens = [part for token in tokens for part in token.split("=", 1)]
     only_binary_all = any(
-        token == "--only-binary=:all:"
-        or (token == "--only-binary" and tokens[i + 1 : i + 2] == [":all:"])
+        token == "--only-binary" and tokens[i + 1 : i + 2] == [":all:"]
         for i, token in enumerate(tokens)
     )
     if "--require-hashes" in tokens:

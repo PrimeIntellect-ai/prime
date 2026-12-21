@@ -269,9 +269,16 @@ jobs:
           checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
 
       # The image installs third-party dependencies from this hash-locked export of uv.lock
-      # instead of resolving them from PyPI at build time.
+      # instead of resolving them from PyPI at build time, and installs exactly the
+      # first-party SDKs that the lock lists as workspace dependencies of the CLI.
       - name: Export hash-locked runtime requirements
-        run: uv export --frozen --no-dev --package prime --no-emit-workspace --no-header -o packages/prime/requirements.txt
+        run: |
+          uv export --frozen --no-dev --package prime --no-emit-workspace --no-header \
+            -o packages/prime/requirements.txt
+          uv export --frozen --no-dev --package prime --no-hashes --no-header \
+            | sed -nE 's#^-e \./packages/(prime-[a-z-]+)$#\1#p' > packages/prime/sdks.txt
+          cat packages/prime/sdks.txt
+          test -s packages/prime/sdks.txt
 
       - name: Log in to GitHub Container Registry
         env:

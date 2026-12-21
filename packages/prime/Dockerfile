@@ -31,18 +31,25 @@ RUN apt-get update \
 # script, so a compromised installer or delivery cannot run in this image.
 COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 /uv /uvx /usr/local/bin/
 
-# requirements.txt is exported from uv.lock by the release workflow
-# (uv export --frozen --no-emit-workspace), so every third-party dependency is
-# installed at its locked version and verified against the locked hashes.
-# The CLI wheel and the first-party SDKs from this repository install without
-# dependency resolution; pip check fails the build if the lock does not cover them.
-COPY requirements.txt /tmp/requirements.txt
+# The release workflow exports requirements.txt (third-party packages, with hashes)
+# and sdks.txt (first-party SDK names) from uv.lock at the released commit.
+# Third-party packages must be locked wheels, verified against the locked hashes.
+# gitignore-parser publishes only an sdist; it is built without build isolation
+# against the hash-locked setuptools in image-build-requirements.txt, so pip does
+# not fetch an unpinned build backend. The CLI wheel and the SDKs (published from
+# this repository) install as wheels without dependency resolution, and pip check
+# fails the build if the lock does not cover their dependencies.
+COPY image-build-requirements.txt requirements.txt sdks.txt /tmp/requirements/
 COPY dist/ /tmp/dist/
-RUN pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.txt \
-    && pip install --no-cache-dir --no-deps /tmp/dist/*.whl \
-        prime-sandboxes prime-evals prime-traces prime-tunnel \
+RUN pip install --no-cache-dir --require-hashes --no-deps --only-binary :all: \
+        -r /tmp/requirements/image-build-requirements.txt \
+    && pip install --no-cache-dir --require-hashes --no-deps --no-build-isolation \
+        --only-binary :all: --no-binary gitignore-parser \
+        -r /tmp/requirements/requirements.txt \
+    && pip install --no-cache-dir --no-deps --only-binary :all: \
+        /tmp/dist/*.whl -r /tmp/requirements/sdks.txt \
     && pip check \
-    && rm -rf /tmp/dist /tmp/requirements.txt
+    && rm -rf /tmp/dist /tmp/requirements
 
 RUN prime --version
 

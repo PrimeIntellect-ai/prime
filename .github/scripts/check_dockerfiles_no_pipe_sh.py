@@ -2,26 +2,31 @@
 
 - `curl ... | sh` executes whatever the server returns at build time with no
   version pin or checksum (red-team issue 92).
-- `pip install` without `--require-hashes` or `--no-deps` resolves
-  dependencies from the live index (red-team issue 746).
-- An external `FROM` image without an `@sha256:` digest can change under a
-  re-pushed tag (red-team issue 746).
+- A `pip install` must either verify hashes (`--require-hashes`, plus
+  `--no-build-isolation` when it allows source builds) or install
+  wheels only, without dependency resolution (`--no-deps --only-binary :all:`).
+  The second form is for the CLI wheel and the first-party SDKs published from
+  this repository (red-team issue 746).
+- An external `FROM` image must be pinned by `@sha256:` digest. A `FROM` that
+  uses a build argument must resolve to an earlier stage for the argument's
+  default and for every value the release workflow passes (red-team issue 746).
 
 Release images are published with packages: write, so anything fetched this
 way lands in every published image.
 """
 
+import itertools
 import re
+import shlex
 import sys
 from pathlib import Path
 
 PIPE_TO_SHELL = re.compile(r"(curl|wget)\b[^\n|]*\|\s*(ba|z|da|a)?sh\b")
-PIP_INSTALL = re.compile(r"\bpip3?\s+install\b")
-COMMAND_SEPARATOR = re.compile(r"&&|\|\||;")
-FROM_LINE = re.compile(
-    r"^FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", re.IGNORECASE
-)
+COMMAND_SEPARATOR = re.compile(r"&&|\|\||;|\|")
+VARIABLE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
 SKIP_DIRS = {".git", ".venv", ".claude", ".worktrees", "node_modules", "__pycache__"}
+UNPINNED_PIP = "pip install without --require-hashes or --no-deps --only-binary :all:"
+RELEASE_WORKFLOW = Path(".github/workflows/release-prime.yml")
 
 
 def dockerfiles(root: Path):
@@ -32,13 +37,25 @@ def dockerfiles(root: Path):
             yield path
 
 
+def release_build_args(root: Path) -> dict[str, set[str]]:
+    """Values the release workflow passes as build arguments (the Python matrix)."""
+    text = (root / RELEASE_WORKFLOW).read_text(encoding="utf-8")
+    match = re.search(r"python-version:\s*\[([^\]]*)\]", text)
+    versions = set(re.findall(r"[\d.]+", match.group(1))) if match else set()
+    return {"PYTHON_VERSION": versions}
+
+
 def instructions(text: str):
-    """Yield (line number, instruction) with backslash continuations joined."""
+    """Yield (line number, instruction) with comments dropped and continuations joined."""
     start, parts = None, []
     for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
         if start is None:
+            if not stripped:
+                continue
             start = number
-        stripped = line.rstrip()
         if stripped.endswith("\\"):
             parts.append(stripped[:-1])
             continue
@@ -49,36 +66,80 @@ def instructions(text: str):
         yield start, " ".join(parts)
 
 
-def is_stage(image: str, stages: set[str]) -> bool:
-    """True if image names an earlier stage, treating ${ARG} as a wildcard."""
-    pattern = re.compile(
-        ".+".join(map(re.escape, re.split(r"\$\{[^}]*\}|\$\w+", image)))
+def pip_install_is_pinned(command: str) -> bool:
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    if "--require-hashes" in tokens:
+        # A source build must not fetch an unpinned build backend.
+        return "--no-binary" not in tokens or "--no-build-isolation" in tokens
+    only_binary_all = any(
+        token == "--only-binary=:all:"
+        or (token == "--only-binary" and tokens[i + 1 : i + 2] == [":all:"])
+        for i, token in enumerate(tokens)
     )
-    return any(pattern.fullmatch(stage) for stage in stages)
+    return "--no-deps" in tokens and only_binary_all and "--no-binary" not in tokens
 
 
-def check(text: str) -> list[tuple[int, str]]:
+def is_pip_install(command: str) -> bool:
+    tokens = command.split()
+    return any(
+        a in ("pip", "pip3") and b == "install" for a, b in itertools.pairwise(tokens)
+    ) or bool(re.search(r"-m\s+pip\s+install\b", command))
+
+
+def expansions(image: str, args: dict[str, str], extra: dict[str, set[str]]):
+    names = {a or b for a, b in VARIABLE.findall(image)}
+    if not names:
+        return [image]
+    if len(names) > 1 or None in names:
+        return None
+    (name,) = names
+    if name not in args:
+        return None
+    values = ({args[name]} if args[name] else set()) | extra.get(name, set())
+    if not values:
+        return None
+    return [VARIABLE.sub(value, image) for value in sorted(values)]
+
+
+def check(text: str, extra_args: dict[str, set[str]]) -> list[tuple[int, str]]:
     problems = []
     stages = set()
+    args = {}
     for number, instruction in instructions(text):
+        keyword, _, rest = instruction.partition(" ")
+        keyword = keyword.upper()
         if PIPE_TO_SHELL.search(instruction):
             problems.append((number, "pipes a remote script into a shell"))
-        for command in COMMAND_SEPARATOR.split(instruction):
-            if PIP_INSTALL.search(command) and not (
-                "--require-hashes" in command or "--no-deps" in command
-            ):
-                problems.append(
-                    (number, "pip install without --require-hashes or --no-deps")
-                )
-        match = FROM_LINE.match(instruction.strip())
-        if match:
-            image, stage = match.groups()
-            if (
-                not is_stage(image, stages)
-                and image != "scratch"
-                and "@sha256:" not in image
-            ):
-                problems.append((number, f"FROM {image} is not pinned by digest"))
+        if keyword == "ARG":
+            name, _, default = rest.strip().partition("=")
+            args[name] = default.strip("\"'")
+        elif keyword == "RUN":
+            for command in COMMAND_SEPARATOR.split(rest):
+                if is_pip_install(command) and not pip_install_is_pinned(command):
+                    problems.append((number, UNPINNED_PIP))
+        elif keyword == "FROM":
+            tokens = [t for t in rest.split() if not t.startswith("--platform")]
+            image = tokens[0]
+            if len(tokens) >= 3 and tokens[1].upper() == "AS":
+                stage = tokens[2]
+            else:
+                stage = None
+            resolved = expansions(image, args, extra_args)
+            if resolved is None:
+                problems.append((number, f"FROM {image} cannot be resolved"))
+            else:
+                for candidate in resolved:
+                    if (
+                        candidate not in stages
+                        and candidate != "scratch"
+                        and "@sha256:" not in candidate
+                    ):
+                        problems.append(
+                            (number, f"FROM {candidate} is not pinned by digest")
+                        )
             if stage:
                 stages.add(stage)
     return problems
@@ -86,11 +147,12 @@ def check(text: str) -> list[tuple[int, str]]:
 
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
+    extra_args = release_build_args(root)
     failures = []
     checked = 0
     for path in dockerfiles(root):
         checked += 1
-        for number, problem in check(path.read_text(encoding="utf-8")):
+        for number, problem in check(path.read_text(encoding="utf-8"), extra_args):
             failures.append(f"{path}:{number}: {problem}")
     if failures:
         print("DOCKERFILE PINS: FAIL")

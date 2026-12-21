@@ -9,7 +9,7 @@ from prime_cli.api.limits import LimitsClient
 from prime_cli.commands import limits as limits_cmd
 from prime_cli.core import APIClient, APIError
 from prime_cli.main import app
-from prime_cli.utils.formatters import strip_ansi
+from prime_cli.utils.formatters import sanitize_terminal_text, strip_ansi
 from typer.testing import CliRunner
 
 BASE = "https://api.limits.test"
@@ -67,28 +67,44 @@ def _limits_payload(team_id: Optional[str] = None) -> Dict[str, Any]:
         "limits": [
             _limit("instances"),
             _limit(
-                "sandboxes",
-                label="Sandboxes",
+                "vm_sandboxes",
+                label="VM sandboxes",
                 category="sandboxes",
-                unit="sandboxes",
-                current_value=20,
-                default_value=20,
+                unit="VMs",
+                current_value=4096,
+                default_value=4096,
                 current_usage=None,
-                max_requestable_value=500,
+                max_requestable_value=100000,
                 pending_request=_request_payload(
-                    id="req_pending", limit_key="sandboxes", requested_value=100
+                    id="req_pending",
+                    limit_key="vm_sandboxes",
+                    label="VM sandboxes",
+                    unit="VMs",
+                    current_value=4096,
+                    requested_value=8192,
                 ),
             ),
             _limit(
-                "spend_limit",
-                label="Spend Limit",
+                "hourly_spend_usd",
+                label="Hourly spend",
                 category="billing",
-                unit="USD",
-                current_value=1000.0,
-                default_value=1000.0,
+                unit="USD/hour",
+                current_value=50,
+                default_value=50,
                 current_usage=12.5,
+                requestable=True,
+                max_requestable_value=100000,
+            ),
+            _limit(
+                "vm_sandbox_creation_burst",
+                label="VM sandbox creation burst",
+                category="sandboxes",
+                unit="VMs",
+                current_value=192,
+                default_value=192,
+                current_usage=None,
                 requestable=False,
-                max_requestable_value=None,
+                max_requestable_value=100000,
             ),
         ],
     }
@@ -181,7 +197,12 @@ class TestLimitsClient:
 
         result = LimitsClient(APIClient()).list_limits()
 
-        assert [lim.key for lim in result.limits] == ["instances", "sandboxes", "spend_limit"]
+        assert [lim.key for lim in result.limits] == [
+            "instances",
+            "vm_sandboxes",
+            "hourly_spend_usd",
+            "vm_sandbox_creation_burst",
+        ]
         assert result.limits[1].current_usage is None
         assert result.limits[1].pending_request is not None
         assert result.limits[1].pending_request.id == "req_pending"
@@ -251,19 +272,36 @@ class TestLimitsClient:
         }
 
     def test_get_and_cancel_url_encode_request_id(self, api: FakeAPI) -> None:
-        api.on("GET", "/limits/requests/a%2Fb%20c%3F", body=_request_payload(id="a/b c?"))
+        api.on(
+            "GET",
+            "/limits/requests/req_1%3Fx%3D1%23top",
+            body=_request_payload(id="req_1?x=1#top"),
+        )
         api.on(
             "POST",
-            "/limits/requests/a%2Fb%20c%3F/cancel",
-            body=_request_payload(id="a/b c?", status="canceled"),
+            "/limits/requests/req_1%3Fx%3D1%23top/cancel",
+            body=_request_payload(id="req_1?x=1#top", status="canceled"),
         )
         client = LimitsClient(APIClient())
 
-        assert client.get_request("a/b c?").id == "a/b c?"
-        assert client.cancel_request("a/b c?").status == "canceled"
-        api.only_call("GET", "/limits/requests/a%2Fb%20c%3F")
-        cancel = api.only_call("POST", "/limits/requests/a%2Fb%20c%3F/cancel")
+        assert client.get_request("req_1?x=1#top").id == "req_1?x=1#top"
+        assert client.cancel_request("req_1?x=1#top").status == "canceled"
+        api.only_call("GET", "/limits/requests/req_1%3Fx%3D1%23top")
+        cancel = api.only_call("POST", "/limits/requests/req_1%3Fx%3D1%23top/cancel")
         assert cancel.content in (b"", b"null")
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        ["", "   ", ".", "..", "../admin", "a/b", "a\\b", "req 1", "req\x1b[31m", "req\x00"],
+    )
+    def test_invalid_request_id_rejected_before_http(self, api: FakeAPI, bad_id: str) -> None:
+        client = LimitsClient(APIClient())
+
+        with pytest.raises(APIError, match="Invalid request ID"):
+            client.get_request(bad_id)
+        with pytest.raises(APIError, match="Invalid request ID"):
+            client.cancel_request(bad_id)
+        assert api.calls == []
 
     def test_extra_fields_are_kept(self, api: FakeAPI) -> None:
         api.on("GET", "/limits/requests/req_1", body=_request_payload(new_field="kept"))
@@ -325,8 +363,8 @@ class TestLimitsList:
         assert "10,000" in plain
         assert "Pending" in plain
         rows = {line.split("│")[1].strip(): line for line in plain.splitlines() if "│" in line}
-        assert rows["sandboxes"].split("│")[-2].strip() == "100"
-        assert rows["spend_limit"].split("│")[7].strip() == "-"
+        assert rows["vm_sandboxes"].split("│")[-2].strip() == "8,192"
+        assert rows["vm_sandbox_creation_burst"].split("│")[7].strip() == "-"
         assert "12.5" in plain
         assert "prime limits request" in plain
 
@@ -338,7 +376,7 @@ class TestLimitsList:
         assert result.exit_code == 0, result.output
         data = json.loads(result.output)
         assert data["wallet_id"] == "wal_1"
-        assert len(data["limits"]) == 3
+        assert len(data["limits"]) == 4
         assert data["limits"][1]["pending_request"]["id"] == "req_pending"
 
     def test_json_flag_with_filters(self, api: FakeAPI) -> None:
@@ -356,7 +394,17 @@ class TestLimitsList:
         result = _run(["limits", "list", "--requestable", "--json"])
 
         keys = [lim["key"] for lim in json.loads(result.output)["limits"]]
-        assert keys == ["instances", "sandboxes"]
+        assert keys == ["instances", "vm_sandboxes", "hourly_spend_usd"]
+
+    @pytest.mark.parametrize("bad_category", ["gpu", "", "   "])
+    def test_invalid_category_rejected(self, api: FakeAPI, bad_category: str) -> None:
+        result = _run(["limits", "list", "--category", bad_category])
+
+        assert result.exit_code == 1
+        plain = _plain(result)
+        assert "Invalid --category" in plain
+        assert "billing, compute, on_demand, sandboxes, storage, images, tunnels" in plain
+        assert api.calls == []
 
     def test_category_without_matches_lists_categories(self, api: FakeAPI) -> None:
         api.on("GET", "/limits", body=_limits_payload())
@@ -410,7 +458,8 @@ class TestLimitsList:
 
         assert f"prime limits request --team {TEAM_ID}" in _plain(result)
 
-    def test_forbidden_hint(self, api: FakeAPI) -> None:
+    def test_forbidden_hint(self, api: FakeAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PRIME_FRONTEND_URL", "https://staging.primeintellect.ai/")
         api.on("GET", "/limits", status=403, body={"detail": "Missing billing scope"})
 
         result = _run(["limits", "list"])
@@ -419,6 +468,46 @@ class TestLimitsList:
         plain = _plain(result)
         assert "Missing billing scope" in plain
         assert "billing:read" in plain
+        assert "https://staging.primeintellect.ai/dashboard/tokens" in plain
+
+    def test_unauthorized_missing_scope_hint(
+        self, api: FakeAPI, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PRIME_FRONTEND_URL", "https://dev.primeintellect.ai")
+        api.on(
+            "GET",
+            "/limits",
+            status=401,
+            body={"detail": "Token permission missing: scope 'billing', permission 'read'"},
+        )
+
+        result = _run(["limits", "list"])
+
+        assert result.exit_code == 1
+        plain = _plain(result)
+        assert "Token permission missing" in plain
+        assert "billing:read" in plain
+        assert "https://dev.primeintellect.ai/dashboard/tokens" in plain
+
+    def test_unauthorized_invalid_key_does_not_show_scope_hint(self, api: FakeAPI) -> None:
+        api.on("GET", "/limits", status=401, body={"detail": "Invalid API key"})
+
+        result = _run(["limits", "list"])
+
+        assert result.exit_code == 1
+        plain = _plain(result)
+        assert "Invalid API key" in plain
+        assert "billing:read" not in plain
+
+    def test_422_on_list_does_not_show_create_hint(self, api: FakeAPI) -> None:
+        api.on("GET", "/limits", status=422, body={"detail": "Bad query"})
+
+        result = _run(["limits", "list"])
+
+        assert result.exit_code == 1
+        plain = _plain(result)
+        assert "Bad query" in plain
+        assert "The reason must be" not in plain
 
     def test_json_errors_go_to_stderr(self, api: FakeAPI) -> None:
         api.on("GET", "/limits", status=404, body={"detail": "Wallet not found"})
@@ -487,13 +576,28 @@ class TestLimitsRequestFlags:
         assert json.loads(result.stdout)["team_id"] == TEAM_ID
         assert _json_body(api.only_call("POST", "/limits/requests"))["team_id"] == TEAM_ID
 
-    def test_decimal_value(self, api: FakeAPI) -> None:
-        api.on("POST", "/limits/requests", status=201, body=_request_payload(requested_value=2.5))
+    @pytest.mark.parametrize("value", ["2.5", "2.0", "1e3", "1e25", "True", "False"])
+    def test_non_integer_value_rejected(self, api: FakeAPI, value: str) -> None:
+        result = _run(["limits", "request", "-l", "hourly_spend_usd", "-v", value, "-r", REASON])
 
-        result = _run(["limits", "request", "-l", "spend", "-v", "2.5", "-r", REASON])
+        assert result.exit_code == 1
+        assert "--value must be a positive whole number" in _plain(result)
+        assert api.calls == []
+
+    def test_grouped_integer_value_accepted(self, api: FakeAPI) -> None:
+        api.on(
+            "POST",
+            "/limits/requests",
+            status=201,
+            body=_request_payload(limit_key="hourly_spend_usd", requested_value=1000),
+        )
+
+        result = _run(["limits", "request", "-l", "hourly_spend_usd", "-v", "1,000", "-r", REASON])
 
         assert result.exit_code == 0, result.output
-        assert _json_body(api.only_call("POST", "/limits/requests"))["requested_value"] == 2.5
+        body = _json_body(api.only_call("POST", "/limits/requests"))
+        assert body["requested_value"] == 1000
+        assert isinstance(body["requested_value"], int)
 
     def test_missing_flags_non_interactive(self, api: FakeAPI) -> None:
         result = _run(["limits", "request", "--limit", "instances"])
@@ -520,12 +624,12 @@ class TestLimitsRequestFlags:
         assert result.exit_code == 1
         assert f"prime limits list --requestable --team {TEAM_ID}" in _plain(result)
 
-    @pytest.mark.parametrize("value", ["0", "-3", "abc", "nan", "inf"])
+    @pytest.mark.parametrize("value", ["0", "-3", "abc", "nan", "inf", "2.5"])
     def test_invalid_value(self, api: FakeAPI, value: str) -> None:
         result = _run(["limits", "request", "-l", "instances", "-v", value, "-r", REASON])
 
         assert result.exit_code == 1
-        assert "--value must be a positive number" in _plain(result)
+        assert "--value must be a positive whole number" in _plain(result)
         assert api.calls == []
 
     @pytest.mark.parametrize("reason", ["too short", "   short   ", "x" * 2001])
@@ -576,6 +680,25 @@ class TestLimitsRequestFlags:
         assert "billing:write" in plain
         assert "team admins" in plain
 
+    def test_unauthorized_missing_write_scope_hint(
+        self, api: FakeAPI, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PRIME_FRONTEND_URL", "https://dev.primeintellect.ai")
+        api.on(
+            "POST",
+            "/limits/requests",
+            status=401,
+            body={"detail": "Token permission missing: scope 'billing', permission 'write'"},
+        )
+
+        result = _run(["limits", "request", "-l", "instances", "-v", "24", "-r", REASON])
+
+        assert result.exit_code == 1
+        plain = _plain(result)
+        assert "Token permission missing" in plain
+        assert "billing:write" in plain
+        assert "https://dev.primeintellect.ai/dashboard/tokens" in plain
+
     def test_bad_request_hint(self, api: FakeAPI) -> None:
         api.on(
             "POST",
@@ -613,6 +736,7 @@ class TestLimitsRequestFlags:
         plain = _plain(result)
         assert "reason: String should have at least 10 characters" in plain
         assert "The reason must be 10-2000 characters" in plain
+        assert "positive whole number" in plain
 
     def test_rate_limited_hint(self, api: FakeAPI) -> None:
         api.on("POST", "/limits/requests", status=429, body={"detail": "Rate limit exceeded"})
@@ -636,8 +760,9 @@ class TestLimitsRequestInteractive:
         plain = _plain(result)
         # Only requestable limits without a pending request are offered.
         assert "1. instances" in plain
-        assert "2. " not in plain
-        assert "Already pending, so not listed: sandboxes" in plain
+        assert "2. hourly_spend_usd" in plain
+        assert "3. " not in plain
+        assert "Already pending, so not listed: vm_sandboxes" in plain
         assert "current 4 instances, max 10,000 instances" in plain
         assert "must be greater than the current limit (4 instances)" in plain
         assert "The reason must be 10-2000 characters (got 5)" in plain
@@ -685,10 +810,62 @@ class TestLimitsRequestInteractive:
         assert "Cancelled." in _plain(result)
         assert api.calls_to("POST", "/limits/requests") == []
 
+    def test_fractional_value_reprompts_interactively(
+        self, api: FakeAPI, interactive: None
+    ) -> None:
+        api.on("GET", "/limits", body=_limits_payload())
+        api.on(
+            "POST",
+            "/limits/requests",
+            status=201,
+            body=_request_payload(limit_key="hourly_spend_usd", requested_value=200),
+        )
+
+        result = _run(
+            ["limits", "request", "-l", "hourly_spend_usd", "-r", REASON, "-y"],
+            input="2.5\n200\n",
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Enter a positive whole number." in _plain(result)
+        body = _json_body(api.only_call("POST", "/limits/requests"))
+        assert body["requested_value"] == 200
+        assert isinstance(body["requested_value"], int)
+
+    def test_all_flags_with_yes_in_tty_skips_list_limits(
+        self, api: FakeAPI, interactive: None
+    ) -> None:
+        api.on("POST", "/limits/requests", status=201, body=_request_payload())
+
+        result = _run(["limits", "request", "-l", "instances", "-v", "24", "-r", REASON, "-y"])
+
+        assert result.exit_code == 0, result.output
+        assert api.calls_to("GET", "/limits") == []
+        assert _json_body(api.only_call("POST", "/limits/requests")) == {
+            "limit_key": "instances",
+            "requested_value": 24,
+            "reason": REASON,
+            "team_id": None,
+        }
+
+    def test_limit_value_yes_missing_reason_in_tty_prompts_without_list_limits(
+        self, api: FakeAPI, interactive: None
+    ) -> None:
+        api.on("POST", "/limits/requests", status=201, body=_request_payload())
+
+        result = _run(
+            ["limits", "request", "-l", "instances", "-v", "24", "-y"],
+            input=f"{REASON}\n",
+        )
+
+        assert result.exit_code == 0, result.output
+        assert api.calls_to("GET", "/limits") == []
+        assert _json_body(api.only_call("POST", "/limits/requests"))["reason"] == REASON
+
     def test_flag_value_checked_against_limit(self, api: FakeAPI, interactive: None) -> None:
         api.on("GET", "/limits", body=_limits_payload())
 
-        result = _run(["limits", "request", "-l", "instances", "-v", "3", "-r", REASON, "-y"])
+        result = _run(["limits", "request", "-l", "instances", "-v", "3", "-r", REASON])
 
         assert result.exit_code == 1
         assert "must be greater than the current limit" in _plain(result)
@@ -698,8 +875,8 @@ class TestLimitsRequestInteractive:
         ("key", "message"),
         [
             ("nope", "Unknown limit 'nope'"),
-            ("spend_limit", "can't be increased by request"),
-            ("sandboxes", "prime limits requests cancel req_pending"),
+            ("vm_sandbox_creation_burst", "can't be increased by request"),
+            ("vm_sandboxes", "prime limits requests cancel req_pending"),
         ],
     )
     def test_flag_limit_checked(
@@ -707,7 +884,7 @@ class TestLimitsRequestInteractive:
     ) -> None:
         api.on("GET", "/limits", body=_limits_payload())
 
-        result = _run(["limits", "request", "-l", key, "-v", "24", "-r", REASON, "-y"])
+        result = _run(["limits", "request", "-l", key, "-v", "24", "-r", REASON])
 
         assert result.exit_code == 1
         assert message in _plain(result)
@@ -715,7 +892,7 @@ class TestLimitsRequestInteractive:
 
     def test_nothing_requestable(self, api: FakeAPI, interactive: None) -> None:
         payload = _limits_payload()
-        payload["limits"] = [payload["limits"][1], payload["limits"][2]]
+        payload["limits"] = [payload["limits"][1], payload["limits"][3]]
         api.on("GET", "/limits", body=payload)
 
         result = _run(["limits", "request"])
@@ -874,7 +1051,7 @@ class TestRequestsGet:
         assert "Requested: 24 instances" in plain
         assert "Approved: 16 instances" in plain
         assert f"Reason: {REASON}" in plain
-        assert "Reviewer: Approved 16 for now" in plain
+        assert "Reviewer note: Approved 16 for now" in plain
         assert "Reviewed: 2026-12-02T10:00:00Z" in plain
         assert "Created: 2026-12-01T10:00:00Z" in plain
 
@@ -887,12 +1064,26 @@ class TestRequestsGet:
         assert json.loads(result.output) == _request_payload()
 
     def test_url_encodes_id(self, api: FakeAPI) -> None:
-        api.on("GET", "/limits/requests/..%2Fadmin", body=_request_payload(id="../admin"))
+        api.on("GET", "/limits/requests/req_1%3Fx%3D1", body=_request_payload(id="req_1?x=1"))
 
-        result = _run(["limits", "requests", "get", "../admin", "--json"])
+        result = _run(["limits", "requests", "get", "req_1?x=1", "--json"])
 
         assert result.exit_code == 0, result.output
-        api.only_call("GET", "/limits/requests/..%2Fadmin")
+        api.only_call("GET", "/limits/requests/req_1%3Fx%3D1")
+
+    @pytest.mark.parametrize("bad_id", [".", "..", "", "   ", "../admin"])
+    def test_rejects_dot_segment_and_blank_ids(self, api: FakeAPI, bad_id: str) -> None:
+        result = _run(["limits", "requests", "get", bad_id])
+
+        assert result.exit_code == 1
+        assert "Invalid request ID" in _plain(result)
+        assert api.calls == []
+
+        json_result = CliRunner().invoke(app, ["limits", "requests", "get", bad_id, "--json"])
+        assert json_result.exit_code == 1
+        assert json_result.stdout == ""
+        assert "Invalid request ID" in json_result.stderr
+        assert api.calls == []
 
     def test_not_found_hint(self, api: FakeAPI) -> None:
         api.on("GET", "/limits/requests/nope", status=404, body={"detail": "Request not found"})
@@ -927,20 +1118,46 @@ class TestRequestsCancel:
     def test_url_encodes_id(self, api: FakeAPI) -> None:
         api.on(
             "POST",
-            "/limits/requests/a%2Fb/cancel",
-            body=_request_payload(id="a/b", status="canceled"),
+            "/limits/requests/req_1%3Fx%3D1/cancel",
+            body=_request_payload(id="req_1?x=1", status="canceled"),
         )
 
-        result = _run(["limits", "requests", "cancel", "a/b", "-y"])
+        result = _run(["limits", "requests", "cancel", "req_1?x=1", "-y"])
 
         assert result.exit_code == 0, result.output
-        api.only_call("POST", "/limits/requests/a%2Fb/cancel")
+        api.only_call("POST", "/limits/requests/req_1%3Fx%3D1/cancel")
+
+    @pytest.mark.parametrize("bad_id", [".", "..", "", "   ", "a/b"])
+    def test_rejects_dot_segment_and_blank_ids(self, api: FakeAPI, bad_id: str) -> None:
+        result = _run(["limits", "requests", "cancel", bad_id, "-y"])
+
+        assert result.exit_code == 1
+        assert "Invalid request ID" in _plain(result)
+        assert api.calls == []
+
+        json_result = CliRunner().invoke(
+            app, ["limits", "requests", "cancel", bad_id, "-y", "--json"]
+        )
+        assert json_result.exit_code == 1
+        assert json_result.stdout == ""
+        assert "Invalid request ID" in json_result.stderr
+        assert api.calls == []
 
     def test_non_interactive_requires_yes(self, api: FakeAPI) -> None:
         result = _run(["limits", "requests", "cancel", "req_1"])
 
         assert result.exit_code == 1
         assert "Pass --yes to cancel." in _plain(result)
+        assert api.calls == []
+
+    def test_json_mode_never_prompts_even_in_tty(self, api: FakeAPI, interactive: None) -> None:
+        result = CliRunner().invoke(app, ["limits", "requests", "cancel", "req_1", "--json"])
+
+        assert result.exit_code == 1
+        assert result.stdout == ""
+        stderr = " ".join(result.stderr.split())
+        assert "JSON output never prompts" in stderr
+        assert "--yes" in stderr
         assert api.calls == []
 
     def test_confirm(self, api: FakeAPI, interactive: None) -> None:
@@ -1001,3 +1218,107 @@ class TestRequestsCancel:
         plain = _plain(result)
         assert "billing:write" in plain
         assert "team admins" in plain
+
+    def test_unauthorized_missing_write_scope_hint(
+        self, api: FakeAPI, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PRIME_FRONTEND_URL", "https://dev.primeintellect.ai")
+        api.on(
+            "POST",
+            "/limits/requests/req_1/cancel",
+            status=401,
+            body={"detail": "Token permission missing: scope 'billing', permission 'write'"},
+        )
+
+        result = _run(["limits", "requests", "cancel", "req_1", "-y"])
+
+        assert result.exit_code == 1
+        plain = _plain(result)
+        assert "billing:write" in plain
+        assert "https://dev.primeintellect.ai/dashboard/tokens" in plain
+
+
+class TestTerminalSanitizationAndMetadata:
+    def test_sanitize_terminal_text_strips_ansi_and_controls(self) -> None:
+        payload = (
+            "Need GPUs\x1b[10A\x1b[2Kspoof\x1b[10B"
+            "\x1b]52;c;cHduZWQ=\x1b\\"
+            "\x1b]8;;https://evil.test\x07link\x1b]8;;\x07"
+            "\x1bc\x9b31mred\x9b0m\x00\x07\x08\r\n\tline2"
+        )
+        single = sanitize_terminal_text(payload)
+        assert "\x1b" not in single
+        assert "\x9b" not in single
+        assert "\x00" not in single
+        assert "\r" not in single
+        assert "\n" not in single
+        assert "\t" not in single
+        assert "cHduZWQ=" not in single
+        assert "evil.test" not in single
+        assert "Need GPUs" in single and "line2" in single
+
+        multi = sanitize_terminal_text(payload, allow_newlines=True)
+        assert "\x1b" not in multi
+        assert "\r" not in multi
+        assert "\n\tline2" in multi
+
+    def test_get_strips_ansi_and_control_chars_from_server_fields(self, api: FakeAPI) -> None:
+        api.on(
+            "GET",
+            "/limits/requests/req_1",
+            body=_request_payload(
+                id="req_1\x1b[31m",
+                label="Instances\x1b]52;c;cHduZWQ=\x1b\\",
+                unit="instances\x1bc",
+                reason="Need GPUs\x1b[10A\x1b[2KRequested: 1\x1b[10B\x1b]52;c;cHduZWQ=\x1b\\",
+                reviewer_note="Note\x1b[31m ok\x1b]8;;https://evil.test\x1b\\",
+            ),
+        )
+
+        result = _run(["limits", "requests", "get", "req_1"])
+
+        assert result.exit_code == 0, result.output
+        assert "\x1b[10A" not in result.output
+        assert "\x1b]52;" not in result.output
+        assert "cHduZWQ=" not in result.output
+        assert "\x1bc" not in result.output
+        assert "evil.test" not in result.output
+        assert "Reviewer note:" in _plain(result)
+
+    def test_cancel_confirm_prompt_strips_ansi(self, api: FakeAPI, interactive: None) -> None:
+        api.on(
+            "GET",
+            "/limits/requests/req_1",
+            body=_request_payload(
+                label="Instances\x1b[31m\x1b]52;c;cHduZWQ=\x1b\\",
+                unit="instances\x1bc",
+            ),
+        )
+
+        result = _run(["limits", "requests", "cancel", "req_1"], input="n\n")
+
+        assert result.exit_code == 0, result.output
+        assert "\x1b]52;" not in result.output
+        assert "cHduZWQ=" not in result.output
+        assert "\x1bc" not in result.output
+        assert "Cancel the request to raise Instances from 4 instances to 24 instances?" in _plain(
+            result
+        )
+
+    def test_fail_strips_ansi_from_server_error(self, api: FakeAPI) -> None:
+        api.on(
+            "GET",
+            "/limits",
+            status=400,
+            body={"detail": "Bad\x1b[2J\x1b]52;c;cHduZWQ=\x1b\\ request"},
+        )
+
+        result = _run(["limits", "list"])
+
+        assert result.exit_code == 1
+        assert "\x1b[2J" not in result.output
+        assert "cHduZWQ=" not in result.output
+        assert "Bad request" in _plain(result)
+
+    def test_request_fields_marks_requested_by_user_id_optional(self) -> None:
+        assert "requested_by_user_id?" in limits_cmd._REQUEST_FIELDS

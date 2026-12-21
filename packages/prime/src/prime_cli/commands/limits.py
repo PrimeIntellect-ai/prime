@@ -1,6 +1,5 @@
 """`prime limits` — view account limits and file limit increase requests."""
 
-import math
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -28,6 +27,7 @@ from ..utils import (
     json_output_help,
     output_data_as_json,
     prompt_validated,
+    sanitize_terminal_text,
     select_item_interactive,
     validate_output_format,
 )
@@ -42,11 +42,9 @@ app.add_typer(requests_app, name="requests")
 
 console = get_console()
 
-TOKENS_URL = "https://app.primeintellect.ai/dashboard/tokens"
-
 _REQUEST_FIELDS = (
     "id, wallet_id, team_id?, limit_key, label, unit, current_value, requested_value, "
-    "approved_value?, reason, status, reviewer_note?, reviewed_at?, requested_by_user_id, "
+    "approved_value?, reason, status, reviewer_note?, reviewed_at?, requested_by_user_id?, "
     "created_at, updated_at"
 )
 LIMITS_JSON_HELP = json_output_help(
@@ -96,11 +94,28 @@ def _err_console(output: str) -> Console:
     return get_console(stderr=True) if output == "json" else console
 
 
+def _safe(text: str, *, allow_newlines: bool = False) -> str:
+    return escape(sanitize_terminal_text(text, allow_newlines=allow_newlines))
+
+
+def _tokens_url() -> str:
+    return f"{Config().frontend_url.rstrip('/')}/dashboard/tokens"
+
+
+def _is_missing_scope_401(error: APIError) -> bool:
+    if not is_http_status(error, 401):
+        return False
+    # APIClient appends generic "(key source: ...). ... token permissions." to every 401;
+    # check the server message prefix so plain invalid-key 401s don't get a scope hint.
+    lead = str(error).split(" (key source:", 1)[0].lower()
+    return "token permission missing" in lead or "permission" in lead or "scope" in lead
+
+
 def _fail(err: Console, message: str, hint: Optional[str] = None) -> typer.Exit:
     """Print the error; the caller raises the returned exit."""
-    err.print(f"[red]Error:[/red] {escape(message)}")
+    err.print(f"[red]Error:[/red] {_safe(message, allow_newlines=True)}")
     if hint:
-        err.print(f"[dim]{escape(hint)}[/dim]")
+        err.print(f"[dim]{_safe(hint, allow_newlines=True)}[/dim]")
     return typer.Exit(1)
 
 
@@ -123,10 +138,16 @@ def _api_fail(
     """
     writes = action in ("create", "cancel")
     hint: Optional[str] = None
-    if is_http_status(error, 403):
+    if _is_missing_scope_401(error):
         scope = "billing:write" if writes else "billing:read"
         hint = (
-            f"This needs an API key with the {scope} scope; create one at {TOKENS_URL}. "
+            f"This needs an API key with the {scope} scope; create one at {_tokens_url()} "
+            "or run `prime login`."
+        )
+    elif is_http_status(error, 403):
+        scope = "billing:write" if writes else "billing:read"
+        hint = (
+            f"This needs an API key with the {scope} scope; create one at {_tokens_url()}. "
             "A team wallet also needs you to be a member of the team"
             + (", and only team admins can create or cancel requests." if writes else ".")
         )
@@ -145,10 +166,10 @@ def _api_fail(
             )
         else:
             hint = "Only pending requests can be canceled."
-    elif is_http_status(error, 422):
+    elif is_http_status(error, 422) and action == "create":
         hint = (
             f"The reason must be {REASON_MIN_LENGTH}-{REASON_MAX_LENGTH} characters and the "
-            "requested value a positive number."
+            "requested value a positive whole number."
         )
     elif is_http_status(error, 429):
         hint = "Too many requests; wait a moment and try again."
@@ -201,29 +222,25 @@ def _fmt_num(value: Optional[Number]) -> str:
 
 def _with_unit(value: Optional[Number], unit: Optional[str]) -> str:
     text = _fmt_num(value)
-    return f"{text} {unit}" if unit and value is not None else text
+    clean_unit = sanitize_terminal_text(unit) if unit else ""
+    return f"{text} {clean_unit}" if clean_unit and value is not None else text
 
 
-def _parse_value(raw: str) -> Optional[Number]:
-    """A positive number from user input (int when integral), or None."""
+def _parse_value(raw: str) -> Optional[int]:
+    """A positive whole number from user input, or None."""
     text = raw.strip().replace(",", "").replace("_", "")
+    if not text or not text.isascii():
+        return None
     try:
-        value: Number = int(text)
+        value = int(text)
     except ValueError:
-        try:
-            value = float(text)
-        except ValueError:
-            return None
-        if not math.isfinite(value):
-            return None
-        if value.is_integer():
-            value = int(value)
+        return None
     return value if value > 0 else None
 
 
-def _value_error(value: Optional[Number], limit: Optional[Limit]) -> Optional[str]:
+def _value_error(value: Optional[int], limit: Optional[Limit]) -> Optional[str]:
     if value is None:
-        return "Enter a positive number."
+        return "Enter a positive whole number."
     if limit is None:
         return None
     unit = limit.unit
@@ -258,16 +275,16 @@ def _when(timestamp: Optional[str]) -> str:
     try:
         return format_time_ago(timestamp)
     except ValueError:
-        return escape(timestamp)
+        return _safe(timestamp)
 
 
 def _status_text(status: str) -> str:
     color = STATUS_COLORS.get(status, "white")
-    return f"[{color}]{escape(status)}[/{color}]"
+    return f"[{color}]{_safe(status)}[/{color}]"
 
 
 def _limit_name(limit_label: Optional[str], key: str) -> str:
-    return escape(limit_label or key)
+    return _safe(limit_label or key)
 
 
 # ---------------------------------------------------------------------------
@@ -294,14 +311,14 @@ def _limits_table(limits: List[Limit], title: str) -> Table:
         )
         max_requestable = _fmt_num(limit.max_requestable_value) if limit.requestable else "-"
         table.add_row(
-            escape(limit.key),
-            escape(limit.label or ""),
-            escape(limit.category or ""),
+            _safe(limit.key),
+            _safe(limit.label or ""),
+            _safe(limit.category or ""),
             _fmt_num(limit.current_usage),
             _fmt_num(limit.current_value),
             _fmt_num(limit.default_value),
             max_requestable,
-            escape(limit.unit or ""),
+            _safe(limit.unit or ""),
             pending,
         )
     return table
@@ -334,6 +351,15 @@ def list_limits(
     """
     output = _resolve_output(output, json_output)
     err = _err_console(output)
+    wanted_category: Optional[str] = None
+    if category is not None:
+        wanted_category = _normalize_category(category)
+        if wanted_category not in LIMIT_CATEGORIES:
+            raise _fail(
+                err,
+                f"Invalid --category {category!r}.",
+                f"Use one of: {', '.join(LIMIT_CATEGORIES)}.",
+            )
     team_id = _resolve_team(team, err)
 
     try:
@@ -342,9 +368,10 @@ def list_limits(
         raise _api_fail(err, e, team_arg=_team_arg(team))
 
     limits = response.limits
-    if category:
-        wanted = _normalize_category(category)
-        limits = [lim for lim in limits if _normalize_category(lim.category or "") == wanted]
+    if wanted_category:
+        limits = [
+            lim for lim in limits if _normalize_category(lim.category or "") == wanted_category
+        ]
     if requestable:
         limits = [lim for lim in limits if lim.requestable]
 
@@ -356,19 +383,19 @@ def list_limits(
 
     wallet = _wallet_label(team_id, team)
     if not limits:
-        if response.limits and (category or requestable):
-            console.print(f"[yellow]No limits match the filters ({escape(wallet)}).[/yellow]")
+        if response.limits and (wanted_category or requestable):
+            console.print(f"[yellow]No limits match the filters ({_safe(wallet)}).[/yellow]")
             categories = sorted({lim.category for lim in response.limits if lim.category})
-            if category and categories:
-                console.print(f"[dim]Categories: {escape(', '.join(categories))}[/dim]")
+            if wanted_category and categories:
+                console.print(f"[dim]Categories: {_safe(', '.join(categories))}[/dim]")
         else:
-            console.print(f"[yellow]No limits found ({escape(wallet)}).[/yellow]")
+            console.print(f"[yellow]No limits found ({_safe(wallet)}).[/yellow]")
         return
 
-    console.print(_limits_table(limits, f"Limits ({escape(wallet)})"))
+    console.print(_limits_table(limits, f"Limits ({_safe(wallet)})"))
     if any(lim.requestable and lim.pending_request is None for lim in limits):
         console.print(
-            f"[dim]Request an increase with `prime limits request{escape(_team_arg(team))}`.[/dim]"
+            f"[dim]Request an increase with `prime limits request{_safe(_team_arg(team))}`.[/dim]"
         )
 
 
@@ -383,8 +410,8 @@ def _limit_choice_label(item: Dict[str, Any]) -> str:
     parts = [f"current {_with_unit(limit.current_value, unit)}"]
     if limit.max_requestable_value is not None:
         parts.append(f"max {_with_unit(limit.max_requestable_value, unit)}")
-    return f"[cyan]{escape(limit.key)}[/cyan] — {_limit_name(limit.label, limit.key)} " + (
-        f"[dim]({escape(', '.join(parts))})[/dim]"
+    return f"[cyan]{_safe(limit.key)}[/cyan] — {_limit_name(limit.label, limit.key)} " + (
+        f"[dim]({_safe(', '.join(parts))})[/dim]"
     )
 
 
@@ -395,20 +422,20 @@ def _select_limit(limits: List[Limit], wallet: str, team_arg: str = "") -> Limit
     if not choices:
         if pending:
             console.print(
-                f"[yellow]Every requestable limit ({escape(wallet)}) already has a pending "
+                f"[yellow]Every requestable limit ({_safe(wallet)}) already has a pending "
                 "request.[/yellow]"
             )
             console.print(
                 "[dim]See them with "
-                f"`prime limits requests list --status pending{escape(team_arg)}`.[/dim]"
+                f"`prime limits requests list --status pending{_safe(team_arg)}`.[/dim]"
             )
         else:
-            console.print(f"[yellow]No requestable limits ({escape(wallet)}).[/yellow]")
+            console.print(f"[yellow]No requestable limits ({_safe(wallet)}).[/yellow]")
         raise typer.Exit()
 
     if pending:
         keys = ", ".join(lim.key for lim in pending)
-        console.print(f"[dim]Already pending, so not listed: {escape(keys)}[/dim]")
+        console.print(f"[dim]Already pending, so not listed: {_safe(keys)}[/dim]")
     selected = select_item_interactive(
         [{"limit": lim} for lim in choices],
         action="increase",
@@ -445,18 +472,18 @@ def _find_limit(limits: List[Limit], key: str, err: Console, team_arg: str = "")
     return limit
 
 
-def _print_request_summary(limit: Limit, value: Number, reason: str, wallet: str) -> None:
+def _print_request_summary(limit: Limit, value: int, reason: str, wallet: str) -> None:
     unit = limit.unit
     console.print("\n[bold]Limit increase request[/bold]")
     console.print(
-        f"  Limit:     {_limit_name(limit.label, limit.key)} [dim]({escape(limit.key)})[/dim]"
+        f"  Limit:     {_limit_name(limit.label, limit.key)} [dim]({_safe(limit.key)})[/dim]"
     )
-    console.print(f"  Wallet:    {escape(wallet)}")
-    console.print(f"  Current:   {escape(_with_unit(limit.current_value, unit))}")
-    console.print(f"  Requested: [bold]{escape(_with_unit(value, unit))}[/bold]")
+    console.print(f"  Wallet:    {_safe(wallet)}")
+    console.print(f"  Current:   {_safe(_with_unit(limit.current_value, unit))}")
+    console.print(f"  Requested: [bold]{_safe(_with_unit(value, unit))}[/bold]")
     if limit.max_requestable_value is not None:
-        console.print(f"  Max:       {escape(_with_unit(limit.max_requestable_value, unit))}")
-    console.print(f"  Reason:    {escape(reason.strip())}")
+        console.print(f"  Max:       {_safe(_with_unit(limit.max_requestable_value, unit))}")
+    console.print(f"  Reason:    {_safe(reason.strip(), allow_newlines=True)}")
     console.print()
 
 
@@ -466,7 +493,7 @@ def request_increase(
         None, "--limit", "-l", help="Key of the limit to increase (see `prime limits list`)"
     ),
     value: Optional[str] = typer.Option(
-        None, "--value", "-v", help="Requested new value for the limit"
+        None, "--value", "-v", help="Requested new value for the limit (positive whole number)"
     ),
     reason: Optional[str] = typer.Option(
         None,
@@ -512,11 +539,11 @@ def request_increase(
             f"{how} `prime limits list --requestable{team_arg}` shows the limits you can request.",
         )
 
-    requested: Optional[Number] = None
+    requested: Optional[int] = None
     if value is not None and value.strip():
         requested = _parse_value(value)
         if requested is None:
-            raise _fail(err, f"--value must be a positive number, not {value!r}.")
+            raise _fail(err, f"--value must be a positive whole number, not {value!r}.")
     if reason is not None and reason.strip():
         reason_error = _reason_error(reason)
         if reason_error:
@@ -525,8 +552,9 @@ def request_increase(
     reason = reason.strip() if reason and reason.strip() else None
 
     client = _client()
+    needs_limits = interactive and (key is None or requested is None or not yes)
 
-    if interactive:
+    if needs_limits:
         wallet = _wallet_label(team_id, team)
         try:
             limits = client.list_limits(team_id).limits
@@ -573,6 +601,16 @@ def request_increase(
                     raise _cancelled()
         except (KeyboardInterrupt, typer.Abort):
             raise _cancelled()
+    elif interactive and reason is None:
+        try:
+            reason = prompt_validated(
+                f"Reason ({REASON_MIN_LENGTH}-{REASON_MAX_LENGTH} characters)",
+                _reason_error,
+            )
+            if reason is None:
+                raise _cancelled()
+        except (KeyboardInterrupt, typer.Abort):
+            raise _cancelled()
 
     assert key is not None and requested is not None and reason is not None
     try:
@@ -585,13 +623,13 @@ def request_increase(
         return
 
     console.print(
-        f"[green]✓ Requested {escape(created.label or created.limit_key)} increase: "
-        f"{escape(_with_unit(created.current_value, created.unit))} → "
-        f"{escape(_with_unit(created.requested_value, created.unit))}[/green]"
+        f"[green]✓ Requested {_safe(created.label or created.limit_key)} increase: "
+        f"{_safe(_with_unit(created.current_value, created.unit))} → "
+        f"{_safe(_with_unit(created.requested_value, created.unit))}[/green]"
     )
     console.print(f"  Status: {_status_text(created.status)}")
-    console.print(f"  [dim]ID: {escape(created.id)}[/dim]")
-    console.print(f"[dim]Track it with `prime limits requests get {escape(created.id)}`.[/dim]")
+    console.print(f"  [dim]ID: {_safe(created.id)}[/dim]")
+    console.print(f"[dim]Track it with `prime limits requests get {_safe(created.id)}`.[/dim]")
 
 
 # ---------------------------------------------------------------------------
@@ -600,8 +638,9 @@ def request_increase(
 
 
 def _requested_change(req: LimitIncreaseRequest) -> str:
+    clean_unit = sanitize_terminal_text(req.unit) if req.unit else ""
     return f"{_fmt_num(req.current_value)} → {_fmt_num(req.requested_value)}" + (
-        f" {escape(req.unit)}" if req.unit else ""
+        f" {escape(clean_unit)}" if clean_unit else ""
     )
 
 
@@ -670,10 +709,10 @@ def list_requests(
                 f"[yellow]No requests at offset {offset} ({page.total_count} total).[/yellow]"
             )
         else:
-            console.print(f"[yellow]No limit increase requests found ({escape(wallet)}).[/yellow]")
+            console.print(f"[yellow]No limit increase requests found ({_safe(wallet)}).[/yellow]")
         return
 
-    table = Table(title=f"Limit Increase Requests ({escape(wallet)})", show_lines=False)
+    table = Table(title=f"Limit Increase Requests ({_safe(wallet)})", show_lines=False)
     table.add_column("ID", style="dim", no_wrap=True)
     table.add_column("Limit", style="cyan")
     table.add_column("Current → Requested", justify="right")
@@ -682,8 +721,8 @@ def list_requests(
     table.add_column("Created", style="dim")
     for req in page.data:
         table.add_row(
-            escape(req.id),
-            escape(req.limit_key),
+            _safe(req.id),
+            _safe(req.limit_key),
             _requested_change(req),
             _fmt_num(req.approved_value),
             _status_text(req.status),
@@ -700,25 +739,25 @@ def list_requests(
 def _print_request_detail(req: LimitIncreaseRequest) -> None:
     unit = req.unit
     console.print("\n[bold]Limit Increase Request[/bold]")
-    console.print(f"  ID:          {escape(req.id)}")
+    console.print(f"  ID:            {_safe(req.id)}")
     console.print(
-        f"  Limit:       {_limit_name(req.label, req.limit_key)} "
-        f"[dim]({escape(req.limit_key)})[/dim]"
+        f"  Limit:         {_limit_name(req.label, req.limit_key)} "
+        f"[dim]({_safe(req.limit_key)})[/dim]"
     )
-    console.print(f"  Status:      {_status_text(req.status)}")
-    console.print(f"  Current:     {escape(_with_unit(req.current_value, unit))}")
-    console.print(f"  Requested:   {escape(_with_unit(req.requested_value, unit))}")
+    console.print(f"  Status:        {_status_text(req.status)}")
+    console.print(f"  Current:       {_safe(_with_unit(req.current_value, unit))}")
+    console.print(f"  Requested:     {_safe(_with_unit(req.requested_value, unit))}")
     if req.approved_value is not None:
-        console.print(f"  Approved:    {escape(_with_unit(req.approved_value, unit))}")
+        console.print(f"  Approved:      {_safe(_with_unit(req.approved_value, unit))}")
     wallet = f"team {req.team_id}" if req.team_id else "personal"
-    console.print(f"  Wallet:      {escape(wallet)}")
-    console.print(f"  Reason:      {escape(req.reason)}")
+    console.print(f"  Wallet:        {_safe(wallet)}")
+    console.print(f"  Reason:        {_safe(req.reason, allow_newlines=True)}")
     if req.reviewer_note:
-        console.print(f"  Reviewer:    {escape(req.reviewer_note)}")
-    console.print(f"  Created:     {escape(req.created_at or '-')}")
-    console.print(f"  Updated:     {escape(req.updated_at or '-')}")
+        console.print(f"  Reviewer note: {_safe(req.reviewer_note, allow_newlines=True)}")
+    console.print(f"  Created:       {_safe(req.created_at or '-')}")
+    console.print(f"  Updated:       {_safe(req.updated_at or '-')}")
     if req.reviewed_at:
-        console.print(f"  Reviewed:    {escape(req.reviewed_at)}")
+        console.print(f"  Reviewed:      {_safe(req.reviewed_at)}")
     console.print()
 
 
@@ -765,8 +804,13 @@ def cancel_request(
     client = _client()
 
     if not yes:
-        if not _is_interactive():
-            raise _fail(err, "Refusing to cancel without confirmation.", "Pass --yes to cancel.")
+        if not _is_interactive() or output == "json":
+            hint = (
+                "JSON output never prompts: pass --yes to cancel."
+                if output == "json"
+                else "Pass --yes to cancel."
+            )
+            raise _fail(err, "Refusing to cancel without confirmation.", hint)
         try:
             req = client.get_request(request_id)
         except APIError as e:
@@ -776,13 +820,13 @@ def cancel_request(
                 err,
                 f"Request {request_id} is {req.status}; only pending requests can be canceled.",
             )
-        prompt = (
+        prompt = sanitize_terminal_text(
             f"Cancel the request to raise {req.label or req.limit_key} "
             f"from {_with_unit(req.current_value, req.unit)} "
             f"to {_with_unit(req.requested_value, req.unit)}?"
         )
         try:
-            confirmed = typer.confirm(prompt, default=False, err=output == "json")
+            confirmed = typer.confirm(prompt, default=False)
         except (KeyboardInterrupt, typer.Abort):
             confirmed = False
         if not confirmed:
@@ -797,6 +841,6 @@ def cancel_request(
         output_data_as_json(canceled.model_dump(mode="json"), console)
         return
     console.print(
-        f"[green]✓ Canceled request {escape(canceled.id)} "
-        f"({escape(canceled.label or canceled.limit_key)}: {_requested_change(canceled)})[/green]"
+        f"[green]✓ Canceled request {_safe(canceled.id)} "
+        f"({_safe(canceled.label or canceled.limit_key)}: {_requested_change(canceled)})[/green]"
     )

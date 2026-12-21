@@ -73,6 +73,14 @@ class LimitIncreaseRequestList(BaseModel):
 
 
 def _request_path(request_id: str) -> str:
+    if (
+        not request_id
+        or request_id in {".", ".."}
+        or "/" in request_id
+        or "\\" in request_id
+        or any(ch.isspace() or ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in request_id)
+    ):
+        raise APIError(f"Invalid request ID: {request_id!r}.")
     return f"/limits/requests/{quote(request_id, safe='')}"
 
 
@@ -90,7 +98,7 @@ class LimitsClient:
     def create_request(
         self,
         limit_key: str,
-        requested_value: Number,
+        requested_value: int,
         reason: str,
         team_id: Optional[str] = None,
     ) -> LimitIncreaseRequest:

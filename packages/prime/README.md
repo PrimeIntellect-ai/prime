@@ -375,6 +375,30 @@ prime switch <team-id>  # fallback for teams without a slug
 prime pods list
 ```
 
+### Account Limits
+
+View your wallet's limits and request increases:
+
+```bash
+# Current limits, usage and the most you can request
+prime limits list
+prime limits list --category compute --requestable --output json
+
+# Request an increase (prompts for anything omitted when run in a terminal)
+prime limits request
+prime limits request -l instances -v 24 -r "Scaling our eval fleet" -y
+
+# Track and cancel requests
+prime limits requests list --status pending
+prime limits requests get <request_id>
+prime limits requests cancel <request_id>
+```
+
+The commands use the selected account context (personal or team wallet);
+pass `--team <team_id>` to target another team. Reading limits needs an API
+key with the `billing:read` scope, and requesting or canceling needs
+`billing:write`; on a team wallet only team admins can request or cancel.
+
 ## Configuration
 
 ### API Key

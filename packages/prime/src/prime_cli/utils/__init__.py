@@ -16,6 +16,7 @@ from .formatters import (
     format_resources,
     obfuscate_env_vars,
     obfuscate_secrets,
+    sanitize_terminal_text,
     strip_ansi,
 )
 from .json_help import json_help, json_output_help
@@ -48,6 +49,7 @@ __all__ = [
     "obfuscate_secrets",
     "format_ip_display",
     "format_resources",
+    "sanitize_terminal_text",
     "strip_ansi",
     "json_help",
     "json_output_help",

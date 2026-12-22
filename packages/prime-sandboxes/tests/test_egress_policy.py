@@ -17,7 +17,7 @@ from prime_sandboxes.models import (
     Secret,
     validate_egress_lists,
 )
-from prime_sandboxes.sandbox import AsyncSandboxClient, SandboxClient
+from prime_sandboxes.sandbox import AsyncSandboxClient, SandboxClient, _create_payload
 
 
 def _policy_response():
@@ -115,6 +115,22 @@ class TestCreateSandboxRequestNetworkLists:
     )
     def test_port_suffixes_accepted(self, entry):
         CreateSandboxRequest(name="t", docker_image="img", network_denylist=[entry])
+
+
+@pytest.mark.parametrize(
+    ("fields", "lists"),
+    [
+        ({"docker_image": "img"}, {"network_denylist": []}),
+        ({"docker_image": "img", "network_allowlist": []}, {"network_allowlist": []}),
+        ({"docker_image": "img", "network_denylist": ["a.com"]}, {"network_denylist": ["a.com"]}),
+        ({"checkpoint_id": "ckpt"}, {}),
+        ({"checkpoint_id": "ckpt", "restore_memory": True}, {}),
+    ],
+)
+def test_create_payload_sends_allow_all_only_for_fresh_creates_without_a_list(fields, lists):
+    payload = _create_payload(CreateSandboxRequest(name="t", **fields), None)
+    sent = {k: v for k, v in payload.items() if k in ("network_allowlist", "network_denylist")}
+    assert sent == lists
 
 
 @pytest.mark.parametrize("mode", ["allow", "deny"])

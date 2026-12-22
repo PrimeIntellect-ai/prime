@@ -3038,6 +3038,15 @@ def _create_payload(
     # VM is the only runtime; send it explicitly so the created runtime
     # never depends on server-side defaults changing underneath the SDK.
     payload["vm"] = True
+    # For the same reason, a fresh create without a list asks for allow-all
+    # explicitly. Checkpoint restores keep the policy the server stores for
+    # the source sandbox.
+    if (
+        request.checkpoint_id is None
+        and request.network_allowlist is None
+        and request.network_denylist is None
+    ):
+        payload["network_denylist"] = []
     # Auto-populate team_id from config if not specified
     if request.team_id is None and default_team_id is not None:
         payload["team_id"] = default_team_id

@@ -3039,8 +3039,8 @@ def _create_payload(
     # never depends on server-side defaults changing underneath the SDK.
     payload["vm"] = True
     # For the same reason, a fresh create without a list asks for allow-all
-    # explicitly. Checkpoint restores keep the policy the server stores for
-    # the source sandbox.
+    # explicitly. Checkpoint restores send no list, so the server decides the
+    # restored sandbox's policy.
     if (
         request.checkpoint_id is None
         and request.network_allowlist is None

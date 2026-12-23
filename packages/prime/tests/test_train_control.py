@@ -163,6 +163,10 @@ def test_parse_key_value_pair_rejects_malformed_inputs() -> None:
         parse_key_value_pair("=4")
     with pytest.raises(ConfigUpdateParseError, match="Invalid JSON"):
         parse_key_value_pair("train.source[0].sampling.extra_body={bad}")
+    with pytest.raises(ConfigUpdateParseError, match="Non-finite float"):
+        parse_key_value_pair('train.source[0].sampling.extra_body={"x": NaN}')
+    with pytest.raises(ConfigUpdateParseError, match="Non-finite float"):
+        parse_key_value_pair("train.source[0].sampling.extra_body=[Infinity]")
 
 
 def test_flatten_patch_dict_handles_nested_and_leaf_dicts() -> None:
@@ -253,6 +257,77 @@ def test_collect_config_updates_requires_at_least_one_source(tmp_path: Path) -> 
         collect_config_updates(None, None)
     with pytest.raises(ConfigUpdateParseError, match="not found"):
         collect_config_updates(None, tmp_path / "missing.toml")
+
+
+def test_collect_config_updates_reconciles_overlapping_parent_and_child_paths(
+    tmp_path: Path,
+) -> None:
+    patch_file = tmp_path / "patch.toml"
+    patch_file.write_text(
+        """
+[[train.source]]
+[train.source.sampling.extra_body]
+enable_thinking = false
+top_k = 20
+[train.source.algo.length_penalty]
+type = "overlong"
+buffer = 512
+""",
+        encoding="utf-8",
+    )
+
+    # CLI child updates file's parent dict in-place; CLI parent replaces file's parent dict.
+    merged = collect_config_updates(
+        [
+            "train.source[0].sampling.extra_body.enable_thinking=true",
+            "train.source[0].algo.length_penalty=null",
+        ],
+        patch_file,
+    )
+    assert merged == {
+        "train.source[0].sampling.extra_body": {"enable_thinking": True, "top_k": 20},
+        "train.source[0].algo.length_penalty": None,
+    }
+
+    # CLI parent clears descendant dotted keys from a flat patch file.
+    flat_file = tmp_path / "flat.json"
+    flat_file.write_text(
+        json.dumps(
+            {
+                "train.source[0].sampling.extra_body.enable_thinking": False,
+                "train.source[0].algo.length_penalty": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    overridden = collect_config_updates(
+        [
+            'train.source[0].sampling.extra_body={"top_p": 0.9}',
+            "train.source[0].algo.length_penalty.buffer=128",
+        ],
+        flat_file,
+    )
+    assert overridden == {
+        "train.source[0].sampling.extra_body": {"top_p": 0.9},
+        "train.source[0].algo.length_penalty.buffer": 128,
+    }
+
+
+def test_load_patch_file_rejects_non_json_values(tmp_path: Path) -> None:
+    toml_dt = tmp_path / "dt.toml"
+    toml_dt.write_text("max_staleness = 2026-12-23T00:00:00Z\n", encoding="utf-8")
+    with pytest.raises(ConfigUpdateParseError, match="not valid JSON"):
+        collect_config_updates(None, toml_dt)
+
+    toml_nan = tmp_path / "nan.toml"
+    toml_nan.write_text("ratio = nan\n", encoding="utf-8")
+    with pytest.raises(ConfigUpdateParseError, match="Non-finite float"):
+        collect_config_updates(None, toml_nan)
+
+    json_inf = tmp_path / "inf.json"
+    json_inf.write_text('{"ratio": Infinity}', encoding="utf-8")
+    with pytest.raises(ConfigUpdateParseError, match="Non-finite float"):
+        collect_config_updates(None, json_inf)
 
 
 # ---------------------------------------------------------------------------
@@ -424,7 +499,55 @@ def test_train_config_set_wait_handles_410_restart(monkeypatch: pytest.MonkeyPat
 
     assert result.exit_code == 1
     assert "Control action lost after pod restart." in result.output
+    assert "Queued action ID: act-999" in result.output
     assert f"prime train config {RUN_ID}" in result.output
+
+
+def test_poll_control_action_bounds_request_timeout_by_remaining_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from prime_cli.api.training import ControlAction
+
+    now = {"t": 0.0}
+    seen_timeouts: list[httpx.Timeout] = []
+
+    monkeypatch.setattr(train_config.time, "monotonic", lambda: now["t"])
+
+    def _sleep(seconds: float) -> None:
+        now["t"] += seconds
+
+    monkeypatch.setattr(train_config.time, "sleep", _sleep)
+
+    class _FakeClient:
+        def get_control_action(
+            self,
+            run_id: str,
+            action_id: str,
+            *,
+            component: str = "orchestrator",
+            timeout: float | httpx.Timeout | None = None,
+        ) -> ControlAction:
+            assert isinstance(timeout, httpx.Timeout)
+            seen_timeouts.append(timeout)
+            # Simulate a slow GET that eats 0.6s of the 1.0s budget.
+            now["t"] += 0.6
+            return ControlAction.model_validate(_sample_action(state="pending", base_revision=None))
+
+    action = ControlAction.model_validate(_sample_action(state="pending"))
+    _, applied = train_config.poll_control_action(
+        _FakeClient(),  # type: ignore[arg-type]
+        RUN_ID,
+        action,
+        timeout=1.0,
+        poll_interval=2.0,
+    )
+
+    assert applied is False
+    # First poll runs immediately bounded by 1.0s; after 0.6s it sleeps the
+    # remaining 0.4s to hit the deadline and does NOT launch another GET.
+    assert len(seen_timeouts) == 1
+    assert seen_timeouts[0].read == pytest.approx(1.0)
+    assert seen_timeouts[0].connect == pytest.approx(1.0)
 
 
 def test_train_config_set_wait_timeout_exits_nonzero_with_action_id(

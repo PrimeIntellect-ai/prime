@@ -113,7 +113,7 @@ def _extract_cli_error_info(response: httpx.Response) -> tuple[str, Optional[str
                     detail_val.get("message")
                     or detail_val.get("detail")
                     or detail_val.get("error")
-                    or ""
+                    or detail_val
                 )
                 return str(msg).strip(), request_id
             request_id = parsed.get("request_id") or parsed.get("requestId") or request_id

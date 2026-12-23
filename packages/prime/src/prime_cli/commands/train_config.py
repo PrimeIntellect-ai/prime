@@ -15,6 +15,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import httpx
 import typer
 from rich.console import Console
 from rich.markup import escape as rich_escape
@@ -75,6 +76,30 @@ class ConfigUpdateParseError(ValueError):
     """Invalid KEY=VALUE override or patch file supplied by the caller."""
 
 
+def _validate_json_value(value: Any, *, context: str) -> Any:
+    """Ensure a parsed value is strictly JSON-serializable (no NaN/Inf/datetime)."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ConfigUpdateParseError(
+                f"Non-finite float {value!r} is not valid JSON in {context}."
+            )
+        return value
+    if isinstance(value, list):
+        return [_validate_json_value(item, context=context) for item in value]
+    if isinstance(value, dict):
+        validated: Dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ConfigUpdateParseError(f"Object keys must be strings in {context}.")
+            validated[k] = _validate_json_value(v, context=context)
+        return validated
+    raise ConfigUpdateParseError(
+        f"Value of type {type(value).__name__} is not valid JSON in {context}."
+    )
+
+
 def parse_scalar_value(raw: str) -> Any:
     """Coerce a CLI value token into the typed JSON value expected by the API.
 
@@ -96,9 +121,10 @@ def parse_scalar_value(raw: str) -> Any:
         return False
     if stripped.startswith(("{", "[", '"')):
         try:
-            return json.loads(stripped)
+            parsed = json.loads(stripped)
         except json.JSONDecodeError as exc:
             raise ConfigUpdateParseError(f"Invalid JSON value {raw!r}: {exc.msg}") from exc
+        return _validate_json_value(parsed, context=f"value {raw!r}")
     if _INT_RE.match(stripped):
         return int(stripped)
     if stripped:
@@ -206,7 +232,38 @@ def load_patch_file(path: Path) -> Dict[str, Any]:
 
     if not isinstance(parsed, dict):
         raise ConfigUpdateParseError(f"Patch file {path} must contain a JSON object or TOML table.")
-    return flatten_patch_dict(parsed)
+    validated = _validate_json_value(parsed, context=f"patch file {path}")
+    return flatten_patch_dict(validated)
+
+
+def _set_nested_dict_value(target: Dict[str, Any], parts: List[str], value: Any) -> Dict[str, Any]:
+    copied: Dict[str, Any] = dict(target)
+    head = parts[0]
+    if len(parts) == 1:
+        copied[head] = value
+        return copied
+    existing = copied.get(head)
+    child: Dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    copied[head] = _set_nested_dict_value(child, parts[1:], value)
+    return copied
+
+
+def _apply_override(updates: Dict[str, Any], key: str, value: Any) -> None:
+    """Insert ``key=value`` while reconciling any overlapping ancestor/descendant keys."""
+    prefix = f"{key}."
+    for existing in [k for k in updates if k.startswith(prefix)]:
+        del updates[existing]
+
+    for existing in list(updates):
+        if key.startswith(f"{existing}."):
+            rel_parts = key[len(existing) + 1 :].split(".")
+            if isinstance(updates[existing], dict):
+                updates[existing] = _set_nested_dict_value(updates[existing], rel_parts, value)
+                return
+            del updates[existing]
+            break
+
+    updates[key] = value
 
 
 def collect_config_updates(
@@ -216,10 +273,11 @@ def collect_config_updates(
     """Merge updates from ``--file`` (base) and positional ``KEY=VALUE`` pairs (overrides)."""
     updates: Dict[str, Any] = {}
     if file_path is not None:
-        updates.update(load_patch_file(file_path))
+        for key, value in load_patch_file(file_path).items():
+            _apply_override(updates, key, value)
     for pair in pairs or []:
         key, value = parse_key_value_pair(pair)
-        updates[key] = value
+        _apply_override(updates, key, value)
     if not updates:
         raise ConfigUpdateParseError("Provide at least one KEY=VALUE update or --file <path>.")
     return updates
@@ -438,16 +496,24 @@ def poll_control_action(
         return current, True
 
     deadline = time.monotonic() + max(0.0, timeout)
+    first_poll = True
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return current, False
-        time.sleep(min(poll_interval, remaining))
+        if not first_poll or remaining > poll_interval:
+            time.sleep(min(poll_interval, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return current, False
+        first_poll = False
+        request_timeout = httpx.Timeout(remaining, connect=min(10.0, remaining))
         try:
             polled = client.get_control_action(
                 run_id,
                 current.id,
                 component=current.component or "orchestrator",
+                timeout=request_timeout,
             )
         except APITimeoutError:
             if time.monotonic() >= deadline:
@@ -597,6 +663,10 @@ def set_live_config(
             timed_out = not applied
         except APIError as exc:
             _print_control_error(exc, run_id, err_console)
+            err_console.print(
+                f"[dim]Queued action ID: {rich_escape(action.id)} "
+                f"(last known state: {rich_escape(action.state)}).[/dim]"
+            )
             raise typer.Exit(1)
 
     if output == "json":

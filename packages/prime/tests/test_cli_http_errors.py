@@ -47,3 +47,8 @@ def test_cli_http_errors_extract_structured_fastapi_detail_dicts() -> None:
         "frozen": ["model.name"],
         "errors": [{"loc": ["batch_size"], "msg": "must be divisible by group_size"}],
     }
+
+    opaque = _error(400, json={"detail": {"code": "CUSTOM_CODE", "hint": "retry"}})
+    assert opaque.status_code == 400
+    assert "CUSTOM_CODE" in str(opaque)
+    assert opaque.detail == {"code": "CUSTOM_CODE", "hint": "retry"}

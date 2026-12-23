@@ -409,12 +409,14 @@ class HostedTrainingClient:
         action_id: str,
         *,
         component: str = "orchestrator",
+        timeout: Optional[float | httpx.Timeout] = None,
     ) -> ControlAction:
         """GET /v1/training/runs/{run_id}/actions/{action_id}: poll the state
         of a component control action on a RUNNING run."""
         response = self.client.get(
             f"/training/runs/{run_id}/actions/{action_id}",
             params={"component": component},
+            timeout=timeout,
         )
         try:
             return ControlAction.model_validate(response)

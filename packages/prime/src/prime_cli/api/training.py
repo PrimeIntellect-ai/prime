@@ -288,6 +288,40 @@ class VolumeTransfer(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class ConfigChange(BaseModel):
+    """One field change reported by a live config control action."""
+
+    path: str
+    old: Any = None
+    new: Any = None
+
+
+class LiveConfig(BaseModel):
+    """Response from GET /v1/training/runs/{run_id}/config."""
+
+    run_id: str = Field(..., alias="runId")
+    revision: int
+    step: Optional[int] = None
+    config: Dict[str, Any] = Field(default_factory=dict)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class ControlAction(BaseModel):
+    """Response from PATCH /v1/training/runs/{run_id}/config or
+    GET /v1/training/runs/{run_id}/actions/{action_id}."""
+
+    id: str
+    component: str
+    type: str
+    state: str
+    step: Optional[int] = None
+    changes: List[ConfigChange] = Field(default_factory=list)
+    base_revision: Optional[int] = Field(None, alias="baseRevision")
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class HostedTrainingClient:
     """Client for the hosted full-FT training endpoint."""
 
@@ -340,6 +374,52 @@ class HostedTrainingClient:
             f"/training/runs/{run_id}/resume", json=payload, timeout=CREATE_RUN_TIMEOUT
         )
         return HostedTrainingRunResponse.model_validate(response)
+
+    def get_live_config(self, run_id: str) -> LiveConfig:
+        """GET /v1/training/runs/{run_id}/config: read the live-editable
+        orchestrator config snapshot for a RUNNING RL run."""
+        response = self.client.get(f"/training/runs/{run_id}/config")
+        try:
+            return LiveConfig.model_validate(response)
+        except PydanticValidationError as exc:
+            raise APIError(f"Failed to parse live config response: {exc}") from exc
+
+    def patch_live_config(
+        self,
+        run_id: str,
+        updates: Dict[str, Any],
+        *,
+        expected_revision: Optional[int] = None,
+    ) -> ControlAction:
+        """PATCH /v1/training/runs/{run_id}/config: queue live orchestrator
+        config updates using dotted-path keys (returns 202 with the queued
+        action)."""
+        payload: Dict[str, Any] = {"updates": updates}
+        if expected_revision is not None:
+            payload["expectedRevision"] = expected_revision
+        response = self.client.patch(f"/training/runs/{run_id}/config", json=payload)
+        try:
+            return ControlAction.model_validate(response)
+        except PydanticValidationError as exc:
+            raise APIError(f"Failed to parse control action response: {exc}") from exc
+
+    def get_control_action(
+        self,
+        run_id: str,
+        action_id: str,
+        *,
+        component: str = "orchestrator",
+    ) -> ControlAction:
+        """GET /v1/training/runs/{run_id}/actions/{action_id}: poll the state
+        of a component control action on a RUNNING run."""
+        response = self.client.get(
+            f"/training/runs/{run_id}/actions/{action_id}",
+            params={"component": component},
+        )
+        try:
+            return ControlAction.model_validate(response)
+        except PydanticValidationError as exc:
+            raise APIError(f"Failed to parse control action response: {exc}") from exc
 
     def create_volume(
         self,

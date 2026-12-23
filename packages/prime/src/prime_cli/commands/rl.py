@@ -58,6 +58,7 @@ from ..utils.prompt import confirm_or_skip
 from .checkpoint_download import CHECKPOINT_DOWNLOAD_JSON_HELP, download_checkpoint_command
 from .feedback import submit_feedback
 from .inference_deploy import DEPLOYMENT_JSON_HELP, deploy_checkpoint_command
+from .train_config import app as train_config_app
 from .usage import RUN_USAGE_JSON_HELP, run_usage_command
 
 console = get_console()
@@ -3309,3 +3310,7 @@ app.command("usage", rich_help_panel="Monitoring", epilog=RUN_USAGE_JSON_HELP)(r
 app.command("deploy", rich_help_panel="Commands", epilog=DEPLOYMENT_JSON_HELP)(
     deploy_checkpoint_command
 )
+
+# `prime train config` — read and update live orchestrator config for running
+# dedicated RL runs (`prime train config <run_id>` defaults to `get`).
+app.add_typer(train_config_app, name="config", rich_help_panel="Commands")

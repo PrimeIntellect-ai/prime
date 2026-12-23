@@ -17,9 +17,15 @@ def default_user_agent() -> str:
 class APIError(Exception):
     """Base API exception"""
 
-    def __init__(self, message: str = "", status_code: Optional[int] = None):
+    def __init__(
+        self,
+        message: str = "",
+        status_code: Optional[int] = None,
+        detail: Any = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.detail = detail
 
 
 class UnauthorizedError(APIError):
@@ -94,9 +100,36 @@ def _extract_cli_error_info(response: httpx.Response) -> tuple[str, Optional[str
             msg = parsed.get("message") or parsed.get("detail") or err
             return str(msg).strip(), request_id
         if "detail" in parsed and not isinstance(parsed["detail"], list):
+            detail_val = parsed["detail"]
+            if isinstance(detail_val, dict):
+                request_id = (
+                    detail_val.get("request_id")
+                    or detail_val.get("requestId")
+                    or parsed.get("request_id")
+                    or parsed.get("requestId")
+                    or request_id
+                )
+                msg = (
+                    detail_val.get("message")
+                    or detail_val.get("detail")
+                    or detail_val.get("error")
+                    or ""
+                )
+                return str(msg).strip(), request_id
             request_id = parsed.get("request_id") or parsed.get("requestId") or request_id
-            return str(parsed["detail"]).strip(), request_id
+            return str(detail_val).strip(), request_id
     return raw_text.strip(), request_id
+
+
+def _extract_cli_error_detail(response: httpx.Response) -> Optional[Dict[str, Any]]:
+    """Return a structured `detail` dict from a FastAPI error body, if present."""
+    try:
+        parsed = response.json()
+    except ValueError:
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("detail"), dict):
+        return parsed["detail"]
+    return None
 
 
 def _build_cli_http_error(
@@ -106,6 +139,7 @@ def _build_cli_http_error(
 ) -> APIError:
     status_code = e.response.status_code
     server_msg, request_id = _extract_cli_error_info(e.response)
+    detail_dict = _extract_cli_error_detail(e.response)
     # Cap like the SDK: a proxy page should not be printed in full.
     server_msg = server_msg[:500]
     req_suffix = f" (request_id: {request_id})" if request_id else ""
@@ -120,7 +154,9 @@ def _build_cli_http_error(
         lead = server_msg or "API key unauthorized."
         req_part = f", request_id: {request_id}" if request_id else ""
         return UnauthorizedError(
-            f"{lead} (key source: {api_key_source}{req_part}). {hint}", status_code
+            f"{lead} (key source: {api_key_source}{req_part}). {hint}",
+            status_code,
+            detail=detail_dict,
         )
     if status_code == 402:
         lead = (
@@ -128,7 +164,7 @@ def _build_cli_http_error(
             or "Payment required. Please check your billing status at "
             "https://app.primeintellect.ai/dashboard/billing"
         )
-        return PaymentRequiredError(f"{lead}{req_suffix}", status_code)
+        return PaymentRequiredError(f"{lead}{req_suffix}", status_code, detail=detail_dict)
     if status_code == 422:
         try:
             error_response = e.response.json()
@@ -138,14 +174,14 @@ def _build_cli_http_error(
                 err_obj = error_response.get("error")
                 details = err_obj.get("details") if isinstance(err_obj, dict) else None
                 if isinstance(details, dict) and isinstance(details.get("errors"), list):
-                    return APIError(f"{server_msg}{req_suffix}", status_code)
+                    return APIError(f"{server_msg}{req_suffix}", status_code, detail=detail_dict)
         except (ValueError, KeyError):
             pass
 
     error_cls = _STATUS_ERRORS.get(status_code, ServerError if status_code >= 500 else APIError)
     # str(httpx.HTTPStatusError) names the request URL; never print it.
     detail = server_msg or e.response.reason_phrase or "request failed"
-    return error_cls(f"{detail}{req_suffix}", status_code)
+    return error_cls(f"{detail}{req_suffix}", status_code, detail=detail_dict)
 
 
 class APITimeoutError(APIError):

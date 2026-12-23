@@ -1589,7 +1589,11 @@ def run_eval_cmd(
             effective_targets.append(
                 {
                     "env_id": target_config["env_id"],
-                    "env_dir_path": target_config.get("env_dir_path") or env_dir_path,
+                    "env_dir_path": (
+                        parsed_args.env_dir_path
+                        if "env_dir_path" in cli_overrides
+                        else target_config.get("env_dir_path")
+                    ),
                     "model": (
                         parsed_args.model if "model" in cli_overrides else target_config["model"]
                     ),

@@ -19,3 +19,36 @@ def test_cli_http_errors_never_crash_leak_urls_or_print_whole_bodies() -> None:
     assert URL not in str(_error(502, text=""))
     # Non-JSON bodies are capped.
     assert len(str(_error(500, text="x" * 5000))) < 1000
+
+
+def test_cli_http_errors_extract_structured_fastapi_detail_dicts() -> None:
+    conflict = _error(
+        409,
+        json={"detail": {"message": "Revision mismatch", "currentRevision": 7}},
+    )
+    assert conflict.status_code == 409
+    assert str(conflict) == "Revision mismatch"
+    assert conflict.detail == {"message": "Revision mismatch", "currentRevision": 7}
+
+    invalid = _error(
+        422,
+        json={
+            "detail": {
+                "message": "The config update is invalid.",
+                "frozen": ["model.name"],
+                "errors": [{"loc": ["batch_size"], "msg": "must be divisible by group_size"}],
+            }
+        },
+    )
+    assert invalid.status_code == 422
+    assert str(invalid) == "The config update is invalid."
+    assert invalid.detail == {
+        "message": "The config update is invalid.",
+        "frozen": ["model.name"],
+        "errors": [{"loc": ["batch_size"], "msg": "must be divisible by group_size"}],
+    }
+
+    opaque = _error(400, json={"detail": {"code": "CUSTOM_CODE", "hint": "retry"}})
+    assert opaque.status_code == 400
+    assert "CUSTOM_CODE" in str(opaque)
+    assert opaque.detail == {"code": "CUSTOM_CODE", "hint": "retry"}

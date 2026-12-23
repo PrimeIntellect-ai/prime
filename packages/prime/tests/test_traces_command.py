@@ -4,7 +4,6 @@ of silently falling back to the SDK's static config."""
 
 import json
 
-import httpx
 import pytest
 from prime_cli.commands import traces as traces_cmd
 from prime_cli.core import Config
@@ -22,8 +21,6 @@ from prime_traces import (
     RunStepList,
     RunSummary,
     TraceListPage,
-    TracesAPIClient,
-    TracesClient,
     TraceSummary,
     UploadReceipt,
 )
@@ -75,6 +72,7 @@ def test_search_json_preserves_continuation_coverage_and_scope(monkeypatch):
         ["search", "hello"],
         ["search", " ", "--run-id", "run"],
         ["search", "he", "--run-id", "run"],
+        ["search", "hello", "--run-id", "team/run"],
         ["search", "hello", "--run-id", "run", "--field", "sql"],
     ],
 )
@@ -2062,49 +2060,11 @@ def test_get_runs_rejects_raw_and_episodes(fake_client, extra):
     assert "get_run" not in fake_client.calls
 
 
-SLASH_RUN_ID = "inference/PrimeIntellect/INTELLECT-4-free"
-ENCODED_SLASH_RUN_ID = "inference%2FPrimeIntellect%2FINTELLECT-4-free"
+def test_get_runs_rejects_a_run_id_with_a_slash(fake_client):
+    result = runner.invoke(main_app, ["traces", "get", "team/run", "--runs"])
 
-
-@pytest.fixture()
-def wire_paths(monkeypatch):
-    """A real SDK client over a mock transport, recording the raw request paths."""
-    monkeypatch.setenv("PRIME_DISABLE_VERSION_CHECK", "1")
-    monkeypatch.setattr(traces_cmd, "_user_names", lambda: None)
-    paths: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        paths.append(request.url.raw_path.decode())
-        if request.url.path.endswith("/search"):
-            return httpx.Response(200, json={"items": [], "next_cursor": None, "coverage": None})
-        if request.url.path.endswith("/steps"):
-            return httpx.Response(200, json=_run_steps((0, None)).model_dump(mode="json"))
-        return httpx.Response(200, json=_run(run_id=SLASH_RUN_ID).model_dump(mode="json"))
-
-    api = TracesAPIClient(
-        api_key="k",
-        base_url="http://testserver",
-        team_id="",
-        transport=httpx.MockTransport(handler),
-    )
-    monkeypatch.setattr(traces_cmd, "_traces_client", lambda: TracesClient(api_client=api))
-    return paths
-
-
-def test_get_runs_accepts_a_run_id_with_a_slash(wire_paths):
-    result = runner.invoke(main_app, ["traces", "get", SLASH_RUN_ID, "--runs", "-o", "json"])
-
-    assert result.exit_code == 0, result.output
-    assert wire_paths[0] == f"/api/v1/runs/{ENCODED_SLASH_RUN_ID}"
-
-
-def test_search_accepts_a_run_id_with_a_slash(wire_paths):
-    result = runner.invoke(
-        main_app, ["traces", "search", "hello", "--run-id", SLASH_RUN_ID, "-o", "json"]
-    )
-
-    assert result.exit_code == 0, result.output
-    assert wire_paths[0].split("?")[0] == f"/api/v1/runs/{ENCODED_SLASH_RUN_ID}/search"
+    assert result.exit_code == 2
+    assert "get_run" not in fake_client.calls
 
 
 @pytest.mark.parametrize("limit", ["0", "101"])

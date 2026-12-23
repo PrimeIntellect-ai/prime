@@ -74,9 +74,6 @@ RUN_STEPS = {
 RESERVED_RUN_ID = "run?with#reserved%chars and space"
 ENCODED_RUN_PATH = b"/api/v1/runs/run%3Fwith%23reserved%25chars%20and%20space"
 
-SLASH_RUN_ID = "inference/PrimeIntellect/INTELLECT-4-free"
-ENCODED_SLASH_RUN_PATH = b"/api/v1/runs/inference%2FPrimeIntellect%2FINTELLECT-4-free"
-
 RESERVED_TRACE_ID = "trace?with#reserved%chars and space"
 ENCODED_TRACE_PATH = b"/api/v1/traces/trace%3Fwith%23reserved%25chars%20and%20space"
 RESERVED_EPISODE_ID = "episode?with#reserved%chars and space"

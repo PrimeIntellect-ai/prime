@@ -173,18 +173,9 @@ def _trace_endpoint(trace_id: str) -> str:
     return f"/traces/{_encoded_id_segment(trace_id, parameter_name='trace_id')}"
 
 
-def _run_id_segment(run_id: str) -> str:
-    """Encode a run ID, which may contain ``/``, as one percent-encoded path segment."""
-    if not run_id.strip():
-        raise ValueError("run_id cannot be empty")
-    if any(part in {".", ".."} for part in run_id.split("/")):
-        raise ValueError("run_id cannot contain '.' or '..' path segments")
-    return quote(run_id, safe="")
-
-
 def _run_endpoint(run_id: str) -> str:
     """Build a run endpoint with the ID encoded as one path segment."""
-    return f"/runs/{_run_id_segment(run_id)}"
+    return f"/runs/{_encoded_id_segment(run_id, parameter_name='run_id')}"
 
 
 def _run_search_endpoint(run_id: str) -> str:

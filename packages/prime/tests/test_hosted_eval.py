@@ -1138,11 +1138,28 @@ env_id = "gsm8k"
     assert f"`{expected_field}`" in result.output
 
 
-def test_eval_run_hosted_toml_preserves_cli_env_dir_path(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("toml_env_dir", "cli_args", "expected_env_dir_path"),
+    [
+        ("", ["--env-dir-path", "/tmp/cli-envs"], "/tmp/cli-envs"),
+        (
+            'env_dir_path = "/tmp/toml-envs"',
+            ["--env-dir-path", "/tmp/cli-envs"],
+            "/tmp/cli-envs",
+        ),
+        ('env_dir_path = "/tmp/toml-envs"', [], "/tmp/toml-envs"),
+    ],
+    ids=["cli-only", "cli-overrides-toml", "toml-only"],
+)
+def test_eval_run_hosted_toml_env_dir_path_precedence(
+    monkeypatch, tmp_path, toml_env_dir, cli_args, expected_env_dir_path
+):
     captured = {}
     config_path = tmp_path / "eval.toml"
     config_path.write_text(
-        """
+        f"""
+{toml_env_dir}
+
 [[eval]]
 env_id = "gsm8k"
 """.strip()
@@ -1165,21 +1182,14 @@ env_id = "gsm8k"
 
     result = runner.invoke(
         app,
-        [
-            "eval",
-            "run",
-            str(config_path),
-            "--hosted",
-            "--env-dir-path",
-            "/tmp/custom-envs",
-        ],
+        ["eval", "run", str(config_path), "--hosted", *cli_args],
         env={"PRIME_DISABLE_VERSION_CHECK": "1"},
     )
 
     assert result.exit_code == 0, result.output
     assert captured == {
         "environment": "gsm8k",
-        "env_dir_path": "/tmp/custom-envs",
+        "env_dir_path": expected_env_dir_path,
         "env_path": None,
     }
 

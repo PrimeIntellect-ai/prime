@@ -654,7 +654,9 @@ def list_traces(
             " boundaries shift as new rows arrive (use --cursor for a fixed boundary)"
         ),
     ),
-    limit: int = typer.Option(20, "--limit", help="Max results per page (up to 100)"),
+    limit: int = typer.Option(
+        20, "--limit", min=1, max=100, help="Max results per page (up to 100)"
+    ),
     cursor: Optional[str] = typer.Option(
         None,
         "--cursor",

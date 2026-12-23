@@ -2067,6 +2067,14 @@ def test_get_runs_rejects_a_run_id_with_a_slash(fake_client):
     assert "get_run" not in fake_client.calls
 
 
+@pytest.mark.parametrize("limit", ["0", "101"])
+def test_list_rejects_a_limit_outside_1_to_100(fake_client, limit):
+    result = runner.invoke(main_app, ["traces", "list", "--limit", limit])
+
+    assert result.exit_code == 2
+    assert "list" not in fake_client.calls
+
+
 def test_get_runs_not_found_names_the_account_it_searched(fake_client, monkeypatch):
     class _TeamConfig:
         team_id = "team_1"

@@ -36,6 +36,7 @@ console = get_console()
 
 DEFAULT_WAIT_TIMEOUT_S = 120.0
 POLL_INTERVAL_S = 2.0
+MAX_POLL_REQUEST_TIMEOUT_S = 30.0
 
 _INT_RE = re.compile(r"^-?[0-9]+$")
 # Paths whose dict values are passed whole to the server rather than flattened
@@ -250,8 +251,11 @@ def _set_nested_dict_value(target: Dict[str, Any], parts: List[str], value: Any)
 
 def _apply_override(updates: Dict[str, Any], key: str, value: Any) -> None:
     """Insert ``key=value`` while reconciling any overlapping ancestor/descendant keys."""
-    prefix = f"{key}."
-    for existing in [k for k in updates if k.startswith(prefix)]:
+    dot_prefix = f"{key}."
+    bracket_prefix = f"{key}["
+    for existing in [
+        k for k in updates if k.startswith(dot_prefix) or k.startswith(bracket_prefix)
+    ]:
         del updates[existing]
 
     for existing in list(updates):
@@ -260,6 +264,9 @@ def _apply_override(updates: Dict[str, Any], key: str, value: Any) -> None:
             if isinstance(updates[existing], dict):
                 updates[existing] = _set_nested_dict_value(updates[existing], rel_parts, value)
                 return
+            del updates[existing]
+            break
+        if key.startswith(f"{existing}["):
             del updates[existing]
             break
 
@@ -507,7 +514,8 @@ def poll_control_action(
             if remaining <= 0:
                 return current, False
         first_poll = False
-        request_timeout = httpx.Timeout(remaining, connect=min(10.0, remaining))
+        req_timeout = min(remaining, MAX_POLL_REQUEST_TIMEOUT_S)
+        request_timeout = httpx.Timeout(req_timeout, connect=min(10.0, req_timeout))
         try:
             polled = client.get_control_action(
                 run_id,
@@ -625,6 +633,10 @@ def set_live_config(
     validate_output_format(output, console)
     err_console = get_console(stderr=True) if output == "json" else console
 
+    if not math.isfinite(timeout):
+        err_console.print("[red]Error:[/red] --timeout must be a finite number of seconds.")
+        raise typer.Exit(1)
+
     try:
         patch_updates = collect_config_updates(updates, file)
     except ConfigUpdateParseError as exc:
@@ -663,10 +675,7 @@ def set_live_config(
             timed_out = not applied
         except APIError as exc:
             _print_control_error(exc, run_id, err_console)
-            err_console.print(
-                f"[dim]Queued action ID: {rich_escape(action.id)} "
-                f"(last known state: {rich_escape(action.state)}).[/dim]"
-            )
+            err_console.print(f"[dim]Queued action ID: {rich_escape(action.id)}.[/dim]")
             raise typer.Exit(1)
 
     if output == "json":

@@ -312,6 +312,14 @@ buffer = 512
         "train.source[0].algo.length_penalty.buffer": 128,
     }
 
+    # Bracketed descendants reconcile against ancestor keys in both directions.
+    bracket_file = tmp_path / "bracket.json"
+    bracket_file.write_text(json.dumps({"train.source[0].ratio": 0.5}), encoding="utf-8")
+    assert collect_config_updates(["train.source=[]"], bracket_file) == {"train.source": []}
+    assert collect_config_updates(["train.source=[]", "train.source[0].ratio=0.8"], None) == {
+        "train.source[0].ratio": 0.8
+    }
+
 
 def test_load_patch_file_rejects_non_json_values(tmp_path: Path) -> None:
     toml_dt = tmp_path / "dt.toml"
@@ -548,6 +556,65 @@ def test_poll_control_action_bounds_request_timeout_by_remaining_budget(
     assert len(seen_timeouts) == 1
     assert seen_timeouts[0].read == pytest.approx(1.0)
     assert seen_timeouts[0].connect == pytest.approx(1.0)
+
+    # Larger wait budgets still cap each individual GET at 30s (connect 10s) so
+    # transient stalled requests can time out and be retried.
+    now["t"] = 0.0
+    seen_timeouts.clear()
+
+    class _LongWaitClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_control_action(
+            self,
+            run_id: str,
+            action_id: str,
+            *,
+            component: str = "orchestrator",
+            timeout: float | httpx.Timeout | None = None,
+        ) -> ControlAction:
+            assert isinstance(timeout, httpx.Timeout)
+            seen_timeouts.append(timeout)
+            self.calls += 1
+            if self.calls == 1:
+                now["t"] += 30.0
+                raise train_config.APITimeoutError("transient poll timeout")
+            return ControlAction.model_validate(
+                _sample_action(state="applied", step=16, base_revision=None)
+            )
+
+    _, applied_long = train_config.poll_control_action(
+        _LongWaitClient(),  # type: ignore[arg-type]
+        RUN_ID,
+        action,
+        timeout=120.0,
+        poll_interval=2.0,
+    )
+    assert applied_long is True
+    assert len(seen_timeouts) == 2
+    assert seen_timeouts[0].read == pytest.approx(30.0)
+    assert seen_timeouts[0].connect == pytest.approx(10.0)
+
+
+@pytest.mark.parametrize("bad_timeout", ["inf", "nan"])
+def test_train_config_set_rejects_non_finite_timeout(
+    monkeypatch: pytest.MonkeyPatch, bad_timeout: str
+) -> None:
+    recorded = _install_mock_api(
+        monkeypatch,
+        lambda req: httpx.Response(500, json={"detail": "should not be called"}),
+    )
+
+    result = runner.invoke(
+        app,
+        ["train", "config", "set", RUN_ID, "max_staleness=4", "--wait", "--timeout", bad_timeout],
+        env=TEST_ENV,
+    )
+
+    assert result.exit_code == 1
+    assert recorded == []
+    assert "--timeout must be a finite number of seconds." in result.output
 
 
 def test_train_config_set_wait_timeout_exits_nonzero_with_action_id(

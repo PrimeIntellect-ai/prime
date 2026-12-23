@@ -87,9 +87,21 @@ def test_search_preserves_not_found_error(make_client, code):
     assert exc.value.code == code
 
 
-def test_search_refuses_a_run_id_that_cannot_be_one_path_segment(make_client):
+def test_search_encodes_a_slash_in_run_id(make_client):
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.raw_path.split(b"?")[0])
+        return httpx.Response(200, json={"items": [], "next_cursor": None, "coverage": None})
+
+    make_client(handler).search("hello", run_id="inference/PrimeIntellect/INTELLECT-4-free")
+    assert paths == [b"/api/v1/runs/inference%2FPrimeIntellect%2FINTELLECT-4-free/search"]
+
+
+@pytest.mark.parametrize("run_id", ["", "  ", "..", "a/../b"])
+def test_search_refuses_an_unaddressable_run_id(make_client, run_id):
     def handler(request):
         pytest.fail("an unaddressable run must not make a network request")
 
     with pytest.raises(ValueError, match="run_id"):
-        make_client(handler).search("hello", run_id="team/run")
+        make_client(handler).search("hello", run_id=run_id)

@@ -4,6 +4,7 @@ from _samples import (
     EMPTY_AGGREGATE,
     ENCODED_EPISODE_PATH,
     ENCODED_RUN_PATH,
+    ENCODED_SLASH_RUN_PATH,
     ENCODED_TRACE_PATH,
     EPISODE,
     RESERVED_EPISODE_ID,
@@ -11,6 +12,7 @@ from _samples import (
     RESERVED_TRACE_ID,
     RUN,
     RUN_STEPS,
+    SLASH_RUN_ID,
     SUMMARY,
 )
 
@@ -850,13 +852,30 @@ class TestRuns:
         client.list_run_steps(RESERVED_RUN_ID)
         assert paths == [ENCODED_RUN_PATH, ENCODED_RUN_PATH + b"/steps"]
 
+    def test_run_reads_encode_a_slash_in_run_id(self, make_client):
+        paths = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            paths.append(request.url.raw_path)
+            if request.url.raw_path.endswith(b"/steps"):
+                return httpx.Response(200, json=RUN_STEPS)
+            return httpx.Response(200, json={**RUN, "run_id": SLASH_RUN_ID})
+
+        client = make_client(handler)
+        assert client.get_run(SLASH_RUN_ID).run_id == SLASH_RUN_ID
+        client.list_run_steps(SLASH_RUN_ID)
+        assert paths == [ENCODED_SLASH_RUN_PATH, ENCODED_SLASH_RUN_PATH + b"/steps"]
+
+    @pytest.mark.parametrize("run_id", ["", "  ", "..", ".", "a/../b", "../x"])
     @pytest.mark.parametrize("method", ["get_run", "list_run_steps"])
-    def test_run_reads_reject_run_id_with_slash_before_request(self, make_client, method):
+    def test_run_reads_reject_unaddressable_run_id_before_request(
+        self, make_client, method, run_id
+    ):
         def handler(request: httpx.Request) -> httpx.Response:
             pytest.fail(f"unexpected request: {request.url}")
 
-        with pytest.raises(ValueError, match="run_id cannot contain '/'"):
-            getattr(make_client(handler), method)("team/run")
+        with pytest.raises(ValueError, match="run_id"):
+            getattr(make_client(handler), method)(run_id)
 
 
 NODE = {

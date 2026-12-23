@@ -100,6 +100,7 @@ class PrimeConsole(Console):
                 continue
 
             text = ""
+            literal = isinstance(obj, Text)
             if obj is not None:
                 if isinstance(obj, Syntax):
                     text = obj.code
@@ -114,7 +115,7 @@ class PrimeConsole(Console):
                 else:
                     text = str(obj)
 
-            if markup is not False:
+            if markup is not False and not literal:
                 try:
                     text = Text.from_markup(text).plain
                 except Exception:

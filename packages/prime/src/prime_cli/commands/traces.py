@@ -289,9 +289,6 @@ def search_traces(
         raise typer.BadParameter(
             "Choose content, reasoning_content, or tool_calls", param_hint="--field"
         )
-    if "/" in run_id:
-        # The run ID is one URL path segment; the SDK refuses what it cannot address.
-        raise typer.BadParameter("Run IDs containing '/' cannot be searched", param_hint="--run-id")
     if not query.strip() or not 3 <= len(query) <= 256:
         raise typer.BadParameter("Provide 3–256 characters of nonblank text", param_hint="query")
     try:
@@ -654,7 +651,9 @@ def list_traces(
             " boundaries shift as new rows arrive (use --cursor for a fixed boundary)"
         ),
     ),
-    limit: int = typer.Option(20, "--limit", help="Max results per page (up to 100)"),
+    limit: int = typer.Option(
+        20, "--limit", min=1, max=100, help="Max results per page (up to 100)"
+    ),
     cursor: Optional[str] = typer.Option(
         None,
         "--cursor",
@@ -1010,9 +1009,6 @@ def _get_episode(episode_id: str, *, raw: bool, dest: Optional[Path], output: st
 
 def _get_run(run_id: str, *, output: str) -> None:
     """`get --runs`: one run's totals, and its steps when it recorded any."""
-    if "/" in run_id:
-        # The run ID is one URL path segment; the SDK refuses what it cannot address.
-        raise typer.BadParameter("Run IDs containing '/' cannot be read", param_hint="RUN_ID")
     try:
         client = _traces_client()
         run = client.get_run(run_id)

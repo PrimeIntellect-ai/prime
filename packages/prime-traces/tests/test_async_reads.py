@@ -10,9 +10,11 @@ import threading
 import httpx
 import pytest
 from _samples import (
+    ENCODED_SLASH_RUN_PATH,
     EPISODE,
     RUN,
     RUN_STEPS,
+    SLASH_RUN_ID,
     SUMMARY,
     UNAVAILABLE,
 )
@@ -537,6 +539,21 @@ class TestRuns:
         steps = await client.list_run_steps("run_9f3k2m")
         assert run.step_count == steps.step_count == 2
         assert steps.items[1].avg_reward == 0.14
+
+    @pytest.mark.asyncio
+    async def test_run_reads_encode_a_slash_in_run_id(self, make_async_client):
+        paths = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            paths.append(request.url.raw_path)
+            if request.url.raw_path.endswith(b"/steps"):
+                return httpx.Response(200, json=RUN_STEPS)
+            return httpx.Response(200, json=RUN)
+
+        client = make_async_client(handler)
+        await client.get_run(SLASH_RUN_ID)
+        await client.list_run_steps(SLASH_RUN_ID)
+        assert paths == [ENCODED_SLASH_RUN_PATH, ENCODED_SLASH_RUN_PATH + b"/steps"]
 
     @pytest.mark.asyncio
     async def test_get_run_not_found_is_typed(self, make_async_client):

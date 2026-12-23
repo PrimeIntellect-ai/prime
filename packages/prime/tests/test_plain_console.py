@@ -3,6 +3,7 @@ import sys
 import pytest
 from prime_cli.utils.plain import PrimeConsole
 from rich.table import Table
+from rich.text import Text
 
 
 @pytest.fixture(autouse=True)
@@ -30,6 +31,14 @@ def test_plain_table_strips_markup_and_keeps_each_row_on_one_line(
         ["CLUSTER", "STATUS", "URL"],
         ["[1]", "cluster-a", "online", url],
     ]
+
+
+def test_plain_text_object_is_not_reparsed_as_markup(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    PrimeConsole().print(Text("run[red]literal[/red]"))
+
+    assert capsys.readouterr().out == "run[red]literal[/red]\n"
 
 
 def test_plain_table_rows_have_no_trailing_spaces(capsys: pytest.CaptureFixture[str]) -> None:

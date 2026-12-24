@@ -515,6 +515,11 @@ def build_api_error_from_response(
     return APIError(base_msg, display_message=display, **common_kwargs)
 
 
+def _resolve_request_timeout(timeout: Optional[float]) -> Any:
+    """Use the httpx client's default timeout when the caller omits one."""
+    return httpx.USE_CLIENT_DEFAULT if timeout is None else timeout
+
+
 class APIClient:
     def __init__(
         self,
@@ -560,7 +565,9 @@ class APIClient:
         timeout: Optional[float] = None,
     ) -> httpx.Response:
         """Make idempotent HTTP request with retry on transient failures."""
-        response = self.client.request(method, url, params=params, json=json, timeout=timeout)
+        response = self.client.request(
+            method, url, params=params, json=json, timeout=_resolve_request_timeout(timeout)
+        )
         response.raise_for_status()
         return response
 
@@ -579,7 +586,9 @@ class APIClient:
         timeout: Optional[float] = None,
     ) -> httpx.Response:
         """Make non-idempotent request with only pre-processing safe retries."""
-        response = self.client.request(method, url, params=params, json=json, timeout=timeout)
+        response = self.client.request(
+            method, url, params=params, json=json, timeout=_resolve_request_timeout(timeout)
+        )
         if response.status_code == 429:
             response.raise_for_status()
         return response
@@ -599,7 +608,9 @@ class APIClient:
         timeout: Optional[float] = None,
     ) -> httpx.Response:
         """Make idempotent POST with retries for ambiguous transient failures."""
-        response = self.client.request(method, url, params=params, json=json, timeout=timeout)
+        response = self.client.request(
+            method, url, params=params, json=json, timeout=_resolve_request_timeout(timeout)
+        )
         response.raise_for_status()
         return response
 
@@ -744,7 +755,9 @@ class AsyncAPIClient:
         timeout: Optional[float],
     ) -> httpx.Response:
         async with self._request_slots:
-            return await self.client.request(method, url, params=params, json=json, timeout=timeout)
+            return await self.client.request(
+                method, url, params=params, json=json, timeout=_resolve_request_timeout(timeout)
+            )
 
     def _check_auth_required(self) -> None:
         if self.require_auth and not self.api_key:

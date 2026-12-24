@@ -133,3 +133,64 @@ def test_is_episode_distinguishes_episodes_from_traces_in_either_form():
     assert not is_episode(make_trace())
     assert is_episode({"id": "e", "traces": []})
     assert not is_episode({"id": "t"})
+
+
+def test_trace_to_sample_dumps_final_branch_once_and_keeps_copies_independent():
+    from _fakes import Branch, Dumpable
+
+    dump_calls = 0
+
+    class CountingDumpable(Dumpable):
+        def model_dump(self, mode="python", exclude_none=False):
+            nonlocal dump_calls
+            dump_calls += 1
+            return super().model_dump(mode=mode, exclude_none=exclude_none)
+
+    trace = make_trace(branches=1)
+    trace.branches.append(Branch(messages=[CountingDumpable(role="assistant", content="final")]))
+
+    sample = trace_to_sample(trace)
+
+    assert dump_calls == 1
+    assert sample["completion"] == [{"role": "assistant", "content": "final"}]
+    sample["completion"][0]["content"] = "mutated"
+    assert sample["trajectory"][-1]["messages"][0]["content"] == "final"
+
+
+def test_episodes_to_parquet_bytes_nullifies_non_finite_and_honors_payload_limit(
+    monkeypatch, caplog
+):
+    import io
+    import json
+
+    pq = pytest.importorskip("pyarrow.parquet")
+    from prime_runs.projection import ENVELOPE_BYTES, episodes_to_parquet_bytes, json_bytes
+
+    t1 = make_trace(trace_id="t1", idx=3, reward=float("nan"), metrics={"kl": float("inf")})
+    t1.info = {"advantage": 0.25, "bad": float("-inf")}
+    t2 = make_trace(trace_id="t2", idx=3, reward=0.5)
+    ep = make_episode("ep-1", [t1, t2])
+    empty_traj = make_episode("ep-empty", [make_trace(trace_id="t0", idx=4, branches=0)])
+    exact_limit = ENVELOPE_BYTES + json_bytes(build_samples([ep])[0])
+
+    monkeypatch.setattr("prime_runs.projection.MAX_SAMPLES_PAYLOAD_BYTES", exact_limit)
+    payload = episodes_to_parquet_bytes([empty_traj, ep], "run-1", 5)
+    assert payload is not None
+    rows = pq.read_table(io.BytesIO(payload)).to_pylist()
+    assert len(rows) == 1
+    assert rows[0]["sample_id"] == 1
+    assert rows[0]["reward"] is None
+    assert rows[0]["advantage"] == 0.25
+    assert json.loads(rows[0]["metrics"]) == {"kl": None}
+    info = json.loads(rows[0]["info"])
+    assert info["bad"] is None
+    assert info["native_wrapper"]["traces"][0]["reward"] is None
+
+    monkeypatch.setattr("prime_runs.projection.MAX_SAMPLES_PAYLOAD_BYTES", exact_limit - 1)
+    with caplog.at_level("WARNING"):
+        fallback = episodes_to_parquet_bytes([ep], "run-1", 5)
+    assert fallback is not None
+    fallback_rows = pq.read_table(io.BytesIO(fallback)).to_pylist()
+    assert len(fallback_rows) == 2
+    assert "native_wrapper" not in json.loads(fallback_rows[0]["info"])
+    assert any("exceeds the platform sample limit" in r.getMessage() for r in caplog.records)

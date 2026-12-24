@@ -316,10 +316,9 @@ def episodes_to_parquet_bytes(
         if not trajectory:
             continue
         trajectory = [{**branch, "advantage": advantage} for branch in trajectory]
+        example_id = _nullify_scalar(sample["example_id"])
         try:
-            problem_id = (
-                int(sample["example_id"]) if sample["example_id"] is not None else sample_id
-            )
+            problem_id = int(example_id) if example_id is not None else sample_id
         except (TypeError, ValueError):
             problem_id = sample_id
         rows.append(
@@ -342,8 +341,8 @@ def episodes_to_parquet_bytes(
                 "advantage": advantage,
                 "metrics": _json_column(sample["metrics"]),
                 "timing": _json_column(sample["timing"]),
-                "num_input_tokens": trajectory[-1]["num_input_tokens"],
-                "num_output_tokens": trajectory[-1]["num_output_tokens"],
+                "num_input_tokens": _nullify_scalar(trajectory[-1]["num_input_tokens"]),
+                "num_output_tokens": _nullify_scalar(trajectory[-1]["num_output_tokens"]),
                 "created_at": now,
             }
         )

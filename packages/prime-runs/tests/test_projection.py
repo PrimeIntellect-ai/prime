@@ -194,3 +194,54 @@ def test_episodes_to_parquet_bytes_nullifies_non_finite_and_honors_payload_limit
     assert len(fallback_rows) == 2
     assert "native_wrapper" not in json.loads(fallback_rows[0]["info"])
     assert any("exceeds the platform sample limit" in r.getMessage() for r in caplog.records)
+
+
+def test_episodes_to_parquet_bytes_nullifies_non_finite_scalars_on_both_paths(monkeypatch):
+    import io
+    import json
+
+    pq = pytest.importorskip("pyarrow.parquet")
+    from _fakes import Branch
+
+    from prime_runs.projection import ENVELOPE_BYTES, episodes_to_parquet_bytes, json_bytes
+
+    t1 = make_trace(trace_id="t1", idx=float("inf"), reward=float("-inf"))
+    t1.branches[0] = Branch(
+        messages=t1.branches[0].messages,
+        num_input_tokens=float("nan"),
+        num_output_tokens=float("inf"),
+    )
+    t2 = make_trace(trace_id="t2", idx=float("-inf"), reward=float("nan"))
+    t2.branches[0] = Branch(
+        messages=t2.branches[0].messages,
+        num_input_tokens=float("inf"),
+        num_output_tokens=float("nan"),
+    )
+    ep = make_episode("ep-nonfinite-scalars", [t1, t2])
+    exact_limit = ENVELOPE_BYTES + json_bytes(build_samples([ep])[0])
+
+    monkeypatch.setattr("prime_runs.projection.MAX_SAMPLES_PAYLOAD_BYTES", exact_limit)
+    payload = episodes_to_parquet_bytes([ep], "run-1", 5, sample_id_offset=10)
+    assert payload is not None
+    rows = pq.read_table(io.BytesIO(payload)).to_pylist()
+    assert len(rows) == 1
+    assert rows[0]["sample_id"] == 10
+    assert rows[0]["problem_id"] == 10
+    assert rows[0]["reward"] is None
+    assert rows[0]["num_input_tokens"] is None
+    assert rows[0]["num_output_tokens"] is None
+    traj = json.loads(rows[0]["trajectory"])
+    assert traj[-1]["num_input_tokens"] is None
+    assert traj[-1]["num_output_tokens"] is None
+
+    monkeypatch.setattr("prime_runs.projection.MAX_SAMPLES_PAYLOAD_BYTES", exact_limit - 1)
+    fallback = episodes_to_parquet_bytes([ep], "run-1", 5, sample_id_offset=10)
+    assert fallback is not None
+    fallback_rows = pq.read_table(io.BytesIO(fallback)).to_pylist()
+    assert len(fallback_rows) == 2
+    for offset, row in enumerate(fallback_rows):
+        assert row["sample_id"] == 10 + offset
+        assert row["problem_id"] == 10 + offset
+        assert row["reward"] is None
+        assert row["num_input_tokens"] is None
+        assert row["num_output_tokens"] is None

@@ -154,3 +154,77 @@ def test_a_sink_wide_failure_counts_only_current_and_unattempted_records(
     assert sink.enabled is False
     assert worker.failed_records == {"eval_samples": 2}
     worker.close()
+
+
+def test_eval_sink_fast_path_matches_reference_payload_and_encodes_once(
+    make_platform_client, eval_routes, monkeypatch
+):
+    from types import MappingProxyType
+
+    from prime_runs._http import encode_json
+    from prime_runs.projection import batch_samples, build_samples
+
+    t_judge = make_trace(trace_id="judge", agent="judge", trainable=False, reward=0.0)
+    t_solver = make_trace(
+        trace_id="solver", idx=2, reward=float("nan"), metrics={"kl": float("inf")}
+    )
+    t_solver.info = {"bad": float("-inf")}
+    ep = make_episode("ep-1", [t_judge, t_solver])
+    records = [
+        ep,
+        make_episode("ep-empty", []),
+        MappingProxyType({"sample_id": "v0-proxy", "reward": float("nan")}),
+        {"sample_id": "v0-dict", "reward": 0.5},
+        make_trace(),
+    ]
+
+    encode_calls = 0
+
+    def counting_encode(value):
+        nonlocal encode_calls
+        encode_calls += 1
+        return encode_json(value)
+
+    monkeypatch.setattr("prime_runs.projection.encode_json", counting_encode)
+    sink, handler = make_sink(make_platform_client, eval_routes)
+    sink.write(records)
+
+    assert encode_calls == 1
+    assert sink.samples_written == 3
+    assert sink.skipped == 1
+
+    raw_bodies = [req.content for req in handler.requests if req.url.path.endswith("/samples")]
+    ref_samples = [
+        *build_samples([ep]),
+        {"sample_id": "v0-proxy", "reward": float("nan")},
+        {"sample_id": "v0-dict", "reward": 0.5},
+    ]
+    expected_bodies = [encode_json({"samples": batch}) for batch in batch_samples(ref_samples)]
+    assert raw_bodies == expected_bodies
+
+
+def test_eval_sink_splits_batches_and_rejects_oversized_sample_on_fast_path(
+    make_platform_client, eval_routes, monkeypatch
+):
+    from prime_runs._http import encode_json
+    from prime_runs.projection import ENVELOPE_BYTES, batch_samples, build_samples
+
+    ep1 = make_episode("ep-1", [make_trace(trace_id="t1", idx=1)])
+    ep2 = make_episode("ep-2", [make_trace(trace_id="t2", idx=1)])
+    v0 = {"sample_id": "v0-1", "reward": 1.0}
+    ref_samples = [*build_samples([ep1, ep2]), v0]
+    single_size = max(len(encode_json(row)) for row in ref_samples)
+
+    monkeypatch.setattr(
+        "prime_runs.projection.MAX_SAMPLES_PAYLOAD_BYTES", ENVELOPE_BYTES + single_size
+    )
+    sink, handler = make_sink(make_platform_client, eval_routes)
+    sink.write([ep1, ep2, v0])
+
+    raw_bodies = [req.content for req in handler.requests if req.url.path.endswith("/samples")]
+    expected_bodies = [encode_json({"samples": batch}) for batch in batch_samples(ref_samples)]
+    assert len(raw_bodies) > 1
+    assert raw_bodies == expected_bodies
+
+    with pytest.raises(ValueError, match="too large"):
+        sink.write([{"sample_id": "too-big", "blob": "x" * (single_size + 10)}])

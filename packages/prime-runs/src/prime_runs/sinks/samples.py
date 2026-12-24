@@ -8,10 +8,20 @@ import logging
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .._http import UPLOAD_TIMEOUT, PlatformClient, encode_json
-from ..projection import batch_samples, build_samples
+from ..projection import (
+    _batch_encoded_samples,
+    _encode_episode_samples,
+    batch_samples,
+    build_samples,
+    summary_trace_index,
+)
 from .base import Sink, Unit, is_episode, send_each
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_BATCH_SAMPLES = batch_samples
+_DEFAULT_BUILD_SAMPLES = build_samples
+_DEFAULT_ENCODE_JSON = encode_json
 
 
 class EvalSamplesSink(Sink):
@@ -39,16 +49,28 @@ class EvalSamplesSink(Sink):
             return
         if self._run_id is None:
             raise RuntimeError("EvalSamplesSink.write called before start()")
-        samples, owners = self._to_samples(records)
+        if (
+            batch_samples is _DEFAULT_BATCH_SAMPLES
+            and build_samples is _DEFAULT_BUILD_SAMPLES
+            and encode_json is _DEFAULT_ENCODE_JSON
+        ):
+            encoded, owners = self._to_samples(records, encode=True)
+            batches = [
+                (batch_size, self._sender_bytes(batch_size, payload))
+                for batch_size, payload in _batch_encoded_samples(encoded)
+            ]
+        else:
+            samples, owners = self._to_samples(records)
+            batches = [(len(batch), self._sender(batch)) for batch in batch_samples(samples)]
         units: List[Unit] = []
         offset = 0
         seen: Set[int] = set()
-        for batch in batch_samples(samples):
+        for batch_size, sender in batches:
             # A record whose rows straddle two batches is counted once, with the first.
-            batch_owners = set(owners[offset : offset + len(batch)]) - seen
+            batch_owners = set(owners[offset : offset + batch_size]) - seen
             seen |= batch_owners
-            offset += len(batch)
-            units.append((len(batch_owners), self._sender(batch)))
+            offset += batch_size
+            units.append((len(batch_owners), sender))
         send_each(units)
 
     def _sender(self, batch: List[Dict[str, Any]]) -> Callable[[], None]:
@@ -63,21 +85,48 @@ class EvalSamplesSink(Sink):
 
         return send
 
-    def _to_samples(self, records: Sequence[Any]) -> Tuple[List[Dict[str, Any]], List[int]]:
+    def _sender_bytes(self, count: int, content: bytes) -> Callable[[], None]:
+        def send() -> None:
+            self._client.post(
+                f"/evaluations/{self._run_id}/samples",
+                content=content,
+                timeout=UPLOAD_TIMEOUT,
+                idempotent=False,
+            )
+            self.samples_written += count
+
+        return send
+
+    def _to_samples(
+        self, records: Sequence[Any], *, encode: bool = False
+    ) -> Tuple[List[Any], List[int]]:
         """Project episode objects; pass v0 sample dicts through; skip the rest,
         warned once. ``owners`` maps each sample back to its input record so
         loss accounting survives HTTP batching."""
-        samples: List[Dict[str, Any]] = []
+        items: List[Any] = []
         owners: List[int] = []
         skipped = 0
         first_skipped_type: Optional[str] = None
         for record_index, record in enumerate(records):
             if isinstance(record, Mapping) and "sample_id" in record:
-                samples.append(dict(record))
+                if encode:
+                    items.append(encode_json(record if type(record) is dict else dict(record)))
+                else:
+                    items.append(dict(record))
                 owners.append(record_index)
             elif not isinstance(record, Mapping) and is_episode(record):
-                projected = build_samples([record], self._rollout_numbers)
-                samples.extend(projected)
+                if encode:
+                    if not record.traces:
+                        continue
+                    summary_index = summary_trace_index(record)
+                    idx = record.traces[summary_index].task.data.idx
+                    self._rollout_numbers[idx] = number = self._rollout_numbers.get(idx, 0) + 1
+                    projected: List[Any] = _encode_episode_samples(
+                        record, number, summary_index=summary_index
+                    )
+                else:
+                    projected = build_samples([record], self._rollout_numbers)
+                items.extend(projected)
                 owners.extend([record_index] * len(projected))
             else:
                 skipped += 1
@@ -93,7 +142,7 @@ class EvalSamplesSink(Sink):
                     first_skipped_type,
                 )
             self.skipped += skipped
-        return samples, owners
+        return items, owners
 
     def flush(self) -> None:
         """Writes are synchronous."""

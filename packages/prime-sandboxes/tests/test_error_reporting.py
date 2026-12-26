@@ -643,11 +643,22 @@ def test_command_timeout_preserves_partial_output_and_notes_kill(
     assert err.stdout == "line1\nline2\n"
     assert err.stderr == "waiting on lock\n"
     text = str(err)
-    assert "killed at the deadline" in text
+    # The stream failed well before the 5s timeout, so it is not reported as one.
+    assert "before its 5s timeout" in text
+    assert "killed at the deadline" not in text
     # Output is kept on attributes but never put into the message (logs/Sentry).
     assert "line2" not in text
     assert "waiting on lock" not in text
     assert ".stdout/.stderr" in text
+
+
+def test_command_timeout_message_reports_early_deadline() -> None:
+    assert "timed out after 300s" in str(CommandTimeoutError("sbx-1", "cmd", 300))
+    full = CommandTimeoutError("sbx-1", "cmd", 300, elapsed=299.9996)
+    assert "timed out after 300s" in str(full)
+    early = CommandTimeoutError("sbx-1", "cmd", 300, elapsed=42.3)
+    assert "timed out after 42s, before its 300s timeout" in str(early)
+    assert early.elapsed == 42.3
 
 
 def test_exec_output_truncated_and_kill_cause_surfaced(monkeypatch: pytest.MonkeyPatch) -> None:

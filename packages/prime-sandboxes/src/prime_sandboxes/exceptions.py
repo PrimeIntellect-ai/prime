@@ -146,19 +146,28 @@ class CommandTimeoutError(SandboxError):
         *,
         stdout: str = "",
         stderr: str = "",
+        elapsed: Optional[float] = None,
     ):
         self.sandbox_id = sandbox_id
         self.command = command
         self.timeout = timeout
         self.stdout = stdout
         self.stderr = stderr
+        self.elapsed = elapsed
 
         # The command and its output stay on attributes only: messages end up
         # in logs and error trackers, and either can contain secrets.
-        msg = (
-            f"Command timed out after {timeout}s in sandbox {sandbox_id} "
-            "(process was killed at the deadline)"
-        )
+        if elapsed is not None and round(elapsed) < timeout:
+            # A deadline upstream of the client (gateway, server) cut the stream short.
+            msg = (
+                f"Command timed out after {elapsed:.0f}s, before its {timeout}s "
+                f"timeout, in sandbox {sandbox_id} (process may still be running)"
+            )
+        else:
+            msg = (
+                f"Command timed out after {timeout}s in sandbox {sandbox_id} "
+                "(process was killed at the deadline)"
+            )
         if stdout or stderr:
             msg += "; partial output is available on .stdout/.stderr"
         super().__init__(msg)

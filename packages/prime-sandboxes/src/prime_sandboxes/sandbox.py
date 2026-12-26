@@ -544,7 +544,8 @@ class _ExecSession:
             session_uuid=self.uuid,
             after_sequence=0,
         )
-        self.deadline = time.monotonic() + timeout
+        self.started_at = time.monotonic()
+        self.deadline = self.started_at + timeout
         self.cursor = ReplayCursor(sandbox_id)
         self.stdout = bytearray()
         self.stderr = bytearray()
@@ -4463,6 +4464,7 @@ class SandboxClient:
                     continue
 
                 if e.code == Code.DEADLINE_EXCEEDED:
+                    elapsed = time.monotonic() - session.started_at
                     ctx = self._get_sandbox_error_context(sandbox_id)
                     if ctx["status"] is not None and ctx["status"] != "RUNNING":
                         _raise_not_running_error(sandbox_id, ctx, command=command, cause=e)
@@ -4472,6 +4474,7 @@ class SandboxClient:
                         effective_timeout,
                         stdout=session.stdout.decode("utf-8", errors="replace"),
                         stderr=session.stderr.decode("utf-8", errors="replace"),
+                        elapsed=elapsed,
                     )
                     _attach_lookup_note(timeout_err, ctx)
                     raise timeout_err from e
@@ -7427,6 +7430,7 @@ class AsyncSandboxClient:
                     continue
 
                 if e.code == Code.DEADLINE_EXCEEDED:
+                    elapsed = time.monotonic() - session.started_at
                     ctx = await self._get_sandbox_error_context(sandbox_id)
                     if ctx["status"] is not None and ctx["status"] != "RUNNING":
                         _raise_not_running_error(sandbox_id, ctx, command=command, cause=e)
@@ -7436,6 +7440,7 @@ class AsyncSandboxClient:
                         effective_timeout,
                         stdout=session.stdout.decode("utf-8", errors="replace"),
                         stderr=session.stderr.decode("utf-8", errors="replace"),
+                        elapsed=elapsed,
                     )
                     _attach_lookup_note(timeout_err, ctx)
                     raise timeout_err from e

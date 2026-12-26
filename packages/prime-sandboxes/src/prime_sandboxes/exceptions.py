@@ -158,7 +158,6 @@ class CommandTimeoutError(SandboxError):
         # The command and its output stay on attributes only: messages end up
         # in logs and error trackers, and either can contain secrets.
         if elapsed is not None and round(elapsed) < timeout:
-            # A deadline upstream of the client (gateway, server) cut the stream short.
             msg = (
                 f"Command timed out after {elapsed:.0f}s, before its {timeout}s "
                 f"timeout, in sandbox {sandbox_id} (process may still be running)"

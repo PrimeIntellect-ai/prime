@@ -1973,7 +1973,9 @@ def _is_retryable_reachability_error(exc: BaseException) -> bool:
         if isinstance(error, CommandTimeoutError):
             return True
         if isinstance(error, ConnectError):
-            return error.code in {Code.ABORTED, Code.DEADLINE_EXCEEDED, Code.UNAVAILABLE}
+            return error.code in {Code.ABORTED, Code.DEADLINE_EXCEEDED, Code.UNAVAILABLE} or (
+                is_transient_control_fault(error)
+            )
         if isinstance(error, httpx.HTTPStatusError):
             status = error.response.status_code
             return status in {408, 409} or status in RETRYABLE_5XX_STATUSES

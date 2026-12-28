@@ -465,10 +465,11 @@ def test_refusal_message_omits_url_credentials_and_path():
             ],
             _FakeClient(),
         )
-    message = str(excinfo.value)
-    assert "http://hub.primeintellect.ai:8080" in message
-    assert "other-secret" not in message
-    assert "sig=abc" not in message
+    assert str(excinfo.value) == (
+        "Refusing to install: http://hub.primeintellect.ai:8080 is on a host that receives "
+        "your API key, but not over an allowed origin (HTTPS on the hub's port). "
+        "Fix or remove that URL."
+    )
 
 
 def test_disallowed_origin_on_other_host_is_still_allowed_without_credentials():

@@ -444,6 +444,10 @@ def test_install_refuses_same_host_dependency_on_disallowed_origin(
         "--extra-index-url=http://hub.primeintellect.ai/simple/",
         "--find-links=https://hub.primeintellect.ai:8443/files/",
         "http://hub.primeintellect.ai:8080/demo-0.1.0-py3-none-any.whl",
+        "-ihttp://hub.primeintellect.ai/simple/",
+        "-fhttp://hub.primeintellect.ai:8080/files/",
+        "-ihttps://hub.primeintellect.ai/simple/",
+        "--index-url=https://mirror.example.test/simple/ http://hub.primeintellect.ai/x",
     ],
 )
 def test_install_refuses_disallowed_hub_origin_in_any_argument_form(isolated_home, arg):
@@ -451,6 +455,27 @@ def test_install_refuses_disallowed_hub_origin_in_any_argument_form(isolated_hom
         env._hub_credential_hosts(
             ["pip", "install", "demo", "--extra-index-url", HUB_INDEX, arg], _FakeClient()
         )
+
+
+@pytest.mark.parametrize("tool", ["uv", "pip"])
+@pytest.mark.parametrize(
+    "dependency", ["-ihttp://hub.primeintellect.ai/simple/", "-fhttp://hub.primeintellect.ai:8080/"]
+)
+def test_install_refuses_attached_short_option_from_url_dependencies(
+    isolated_home, monkeypatch, tool, dependency
+):
+    monkeypatch.setattr(env, "resolve_workspace_python", lambda: "/venv/bin/python")
+    spawned = []
+    monkeypatch.setattr(env.subprocess, "Popen", lambda *a, **k: spawned.append(k))
+    cmd = env._build_install_command(
+        "demo", "latest", HUB_INDEX, None, tool=tool, url_dependencies=[dependency]
+    )
+    assert cmd is not None
+
+    with pytest.raises(env.InstallCredentialError):
+        env.execute_install_command(cmd, "alice/demo", "latest", tool, client=_FakeClient())
+
+    assert spawned == []
 
 
 def test_refusal_message_omits_url_credentials_and_path():

@@ -1685,20 +1685,15 @@ class InstallCredentialError(Exception):
     """An install URL would receive hub credentials outside the allowed origins."""
 
 
-_URL_IN_ARG = re.compile(r"(?:[A-Za-z][A-Za-z0-9.-]*\+)?[A-Za-z][A-Za-z0-9+.-]*://[^\s;]+")
+_URL_IN_ARG = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s;]+")
 
 
-def _url_from_install_arg(arg: str) -> Optional[str]:
-    """The URL in an install argument: a bare URL, ``--option=URL``, or a PEP 508
-    ``name @ url`` requirement, including VCS forms such as ``git+https://``."""
-    if arg.startswith("-"):
-        if "=" not in arg:
-            return None
-        arg = arg.split("=", 1)[1]
-    elif "@" in arg and "://" not in arg.split("@", 1)[0]:
-        arg = arg.split("@", 1)[1]
-    match = _URL_IN_ARG.search(arg.strip())
-    return match.group(0) if match else None
+def _urls_in_install_arg(arg: str) -> List[str]:
+    """Every URL-like substring of an install argument, whatever its form: bare,
+    ``--option=URL``, attached short options (``-iURL``), PEP 508 ``name @ url``,
+    or VCS (``git+https://``). Anything glued in front of the scheme becomes part
+    of it, so such URLs never count as an allowed origin."""
+    return _URL_IN_ARG.findall(arg)
 
 
 def _url_origin_label(url: str) -> str:
@@ -1720,7 +1715,7 @@ def _hub_credential_hosts(cmd: List[str], client: APIClient) -> List[str]:
         InstallCredentialError: If ``cmd`` mixes allowed and disallowed origins
             on a credentialed host.
     """
-    urls = [url for url in map(_url_from_install_arg, cmd) if url]
+    urls = [url for arg in cmd for url in _urls_in_install_arg(arg)]
     hosts: List[str] = []
     for url in urls:
         host = urlparse(url).hostname

@@ -18,6 +18,7 @@ verify the apiserver certificate under `tlsServerName`, not the proxy's name.
 
 import ipaddress
 import os
+import re
 import socket
 import tempfile
 import threading
@@ -79,6 +80,34 @@ def _kubeconfig_path(cluster: str) -> Path:
 
 def _context_name(cluster: str, pool: str) -> str:
     return f"{cluster}-{pool}"
+
+
+SUBMITTER_LABEL = "primeintellect.ai/submitted-by"
+
+
+def valid_submitter(value: Any) -> bool:
+    return isinstance(value, str) and bool(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?", value)
+    )
+
+
+def kubectl_command(cluster: str, pool: str, namespace: str, server: str) -> list[str]:
+    """Pin the target to the current grant. Never fall back to the default context."""
+    if not re.fullmatch(r"[\w.-]+", cluster) or not server or not namespace:
+        raise ValueError("Incomplete cluster grant")
+    path = _kubeconfig_path(cluster)
+    context = _context_name(cluster, pool)
+    config = yaml.safe_load(path.read_text())
+    # A new pool with the same name may point to a different proxy.
+    if not any(
+        entry["name"] == context and entry["cluster"]["server"] == server
+        for entry in config["clusters"]
+    ) or not any(
+        entry["name"] == context and entry["context"]["cluster"] == context
+        for entry in config["contexts"]
+    ):
+        raise ValueError("Stale Kubernetes login")
+    return ["kubectl", f"--kubeconfig={path}", f"--context={context}", f"--namespace={namespace}"]
 
 
 def _build_kubeconfig(
@@ -519,4 +548,4 @@ def _write_private(path: Path, content: str) -> None:
 
 
 # Reservation management registers its commands on `app`.
-from . import factory_k8s_pools  # noqa: E402,F401
+from . import factory_k8s_pools, factory_k8s_submit  # noqa: E402,F401

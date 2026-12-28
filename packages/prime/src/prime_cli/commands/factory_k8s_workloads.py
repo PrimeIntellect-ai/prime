@@ -24,6 +24,12 @@ class K8sJob:
     phases: set[str] = field(default_factory=set)
     nodes: set[str] = field(default_factory=set)
     gpu: bool = False
+    submitters: set[str] = field(default_factory=set)
+
+    @property
+    def submitter(self) -> str | None:
+        # A label is a display hint. Never guess between conflicting replicas.
+        return next(iter(self.submitters)) if len(self.submitters) == 1 else None
 
 
 @dataclass
@@ -34,6 +40,7 @@ class K8sPool:
     unknown: int = 0
     # None means no visibility, [] means a successful, empty pod listing.
     jobs: list[K8sJob] | None = None
+    namespace_user: str | None = None
 
     @property
     def total(self) -> int:
@@ -85,6 +92,9 @@ def group_pods(pods: list[dict[str, Any]]) -> list[K8sJob]:
                 name, uid = labels[key], labels[uid_key]
                 break
         job = groups.setdefault(uid, K8sJob(name, uid))
+        submitter = labels.get(factory_k8s.SUBMITTER_LABEL)
+        if factory_k8s.valid_submitter(submitter):
+            job.submitters.add(submitter)
         created = datetime.fromisoformat(meta["creationTimestamp"])
         if created.tzinfo is None:
             raise ValueError("Missing pod creation time zone")
@@ -104,28 +114,10 @@ def group_pods(pods: list[dict[str, Any]]) -> list[K8sJob]:
 
 def _load_jobs(cluster: str, namespace: str, server: str, pool: K8sPool) -> None:
     # Never fall back to kubectl's current cluster or all namespaces.
-    path = factory_k8s._kubeconfig_path(cluster)
-    context = factory_k8s._context_name(cluster, pool.name)
     try:
-        # Names can be reused after a reservation is released. A previous
-        # login must still point to the proxy from this team's current grant.
-        config = yaml.safe_load(path.read_text())
-        if not any(
-            entry["name"] == context and entry["cluster"]["server"] == server
-            for entry in config["clusters"]
-        ):
-            return
-        if not any(
-            entry["name"] == context and entry["context"]["cluster"] == context
-            for entry in config["contexts"]
-        ):
-            return
         result = subprocess.run(
             [
-                "kubectl",
-                f"--kubeconfig={path}",
-                f"--context={context}",
-                f"--namespace={namespace}",
+                *factory_k8s.kubectl_command(cluster, pool.name, namespace, server),
                 "--request-timeout=4s",
                 "get",
                 "pods",
@@ -152,7 +144,41 @@ def _load_jobs(cluster: str, namespace: str, server: str, pool: K8sPool) -> None
         return
 
 
-def load_jobs(client: FactoryK8sClient, team_id: str, pools: dict[str, dict[str, K8sPool]]) -> None:
+def _namespace_user(
+    rows: list[dict[str, Any]], cluster_id: str, pool_name: str, namespace: str
+) -> str | None:
+    """Grant names are scoped by cluster, pool and namespace, never by pool creator."""
+    if namespace == "default":
+        return None
+    matches = [
+        grant
+        for row in rows
+        if isinstance(row, dict)
+        and (row.get("pool") or {}).get("primeClusterId") == cluster_id
+        and row["pool"].get("name") == pool_name
+        and not row["pool"].get("devPrimeFactoryOperator")
+        for grant in row.get("grants") or []
+        if isinstance(grant, dict)
+        and grant.get("namespace") == namespace
+        and grant.get("status") == "ACTIVE"
+        and not grant.get("revokedAt")
+    ]
+    if len(matches) != 1:
+        return None
+    grant = matches[0]
+    name = grant.get("userName")
+    if not isinstance(name, str) or "@" in name or not name.isprintable():
+        return None
+    name = name.strip()
+    return name if name and name != grant.get("userId") else None
+
+
+def load_jobs(
+    client: FactoryK8sClient,
+    team_id: str,
+    pools: dict[str, dict[str, K8sPool]],
+    cluster_ids: dict[str, str],
+) -> None:
     """Read only the current team's grants on clusters selected for this view."""
     if not pools or not factory_k8s.KUBECONFIG_DIR.is_dir():
         return
@@ -160,6 +186,7 @@ def load_jobs(client: FactoryK8sClient, team_id: str, pools: dict[str, dict[str,
         access = client.login_access()
     except (APIError, AttributeError):
         return
+    personal = []
     with ThreadPoolExecutor(max_workers=4) as executor:
         for entry in access:
             if not isinstance(entry, dict):
@@ -182,3 +209,13 @@ def load_jobs(client: FactoryK8sClient, team_id: str, pools: dict[str, dict[str,
                 server = grant.get("server")
                 if pool and namespace and server and grant.get("proxyReady"):
                     executor.submit(_load_jobs, cluster, namespace, server, pool)
+                    if namespace != "default" and label in cluster_ids:
+                        personal.append((pool, cluster_ids[label], namespace))
+    if any(pool.jobs for pool, _, _ in personal):
+        try:
+            rows = client.list_reservations(team_id)
+            for pool, cluster_id, namespace in personal:
+                pool.namespace_user = _namespace_user(rows, cluster_id, pool.name, namespace)
+        except (APIError, AttributeError, TypeError):
+            # Memberships may be hidden even when the caller can list pods.
+            return

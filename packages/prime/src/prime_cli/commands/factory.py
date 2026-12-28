@@ -1011,9 +1011,10 @@ def _k8s_block(pool: K8sPool, show_reason: bool) -> _PoolBlock:
     for job in pool.jobs or []:
         state = "+".join(sorted(job.phases))
         style = "green" if state == "running" else "yellow"
+        user = pool.namespace_user or job.submitter
         row = [
             _name_cell(f"    {_short_job_name(job.name)}"),
-            "[dim]-[/dim]",
+            Text(user) if user else "[dim]-[/dim]",
             Text(state, style=style),
             str(len(job.nodes)) if job.gpu else "[dim]cpu[/dim]",
             _squeue_time(job.created) if job.created else "[dim]-[/dim]",
@@ -1236,7 +1237,7 @@ def factory_workloads(
         None,
         "--limit",
         help=(
-            "Maximum rows to fetch (1-200; 50 by default for terminal queries, "
+            "Maximum Factory API rows (1-200; 50 by default for terminal queries, "
             "200 when --cluster narrows them)"
         ),
     ),
@@ -1418,7 +1419,7 @@ def factory_workloads(
         show_duration = state in TERMINAL_QUERY_STATES
         kubernetes: dict[str, dict[str, K8sPool]] = {}
         shown = {row.cluster_display_name for row in available} | set(idle_clusters)
-        if unfiltered and limit is None and not slurm_cluster and not no_k8s:
+        if unfiltered and not slurm_cluster and not no_k8s:
             for group, source in zip(nodes.clusters, nodes.sources):
                 name = group.display_name
                 # Only use unambiguous inventories paired by _usage_by_cluster.
@@ -1427,7 +1428,8 @@ def factory_workloads(
                     pools = reservation_pools(group.nodes, fresh=fresh)
                     if pools:
                         kubernetes[name] = pools
-            load_jobs(FactoryK8sClient(client.client), team_id, kubernetes)
+            cluster_ids = {c.display_name: c.id for c in status.clusters if c.id}
+            load_jobs(FactoryK8sClient(client.client), team_id, kubernetes, cluster_ids)
         sections = _render_workloads(
             status, available, gpus_per_node, usage, kubernetes, idle_clusters, show_duration
         )

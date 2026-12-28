@@ -1816,8 +1816,17 @@ def test_k8s_jobs_share_the_workload_table(monkeypatch: pytest.MonkeyPatch, tmp_
         _pod("helper", "tree-b", gpu=False),
         _pod("finished", "tree-c", phase="Succeeded"),
     ]
-    _install(
+    api = _install(
         monkeypatch, _workloads_payload([_workload("slurm:1", "slurm")]), nodes_payload=inventory
+    )
+    api._payloads["/factory/status"]["clusters"][0]["id"] = "forest-id"
+    grants = [{"status": "ACTIVE", "namespace": "garden", "userName": "River"}]
+    monkeypatch.setattr(
+        factory_k8s_workloads.FactoryK8sClient,
+        "list_reservations",
+        lambda self, team: [
+            {"pool": {"primeClusterId": "forest-id", "name": "orchard"}, "grants": grants}
+        ],
     )
     monkeypatch.setattr(factory_k8s, "KUBECONFIG_DIR", tmp_path)
     config = tmp_path / "forest.yaml"
@@ -1864,13 +1873,24 @@ def test_k8s_jobs_share_the_workload_table(monkeypatch: pytest.MonkeyPatch, tmp_
     assert "1 in slurm · 3 in k8s · 0 busy · 1 unavailable" in rows[0]
     assert rows.count("NAME USER STATE NODES AGE ID") == 1
     assert "k8s (orchard) · 1 allocated · 1 idle · 1 unknown" in rows
-    assert "cedar-run - running 1 4:00 k8s:1234567890ab" in rows
+    assert "cedar-run River running 1 4:00 k8s:1234567890ab" in rows
     assert "unassigned · 0 free · 0 in slurm · 0 busy · 1 unavailable" in rows
     result = runner.invoke(app, ["factory", "workloads", "--cluster", "1"], env=TEST_ENV)
     assert result.exit_code == 0, result.output
     output = strip_ansi(result.output)
     assert output.index("slurm-job") < output.index("cedar-run") < output.index("unassigned")
     assert output.count("┏") == 1
+
+    assert any(
+        r[:2] == ["cedar-run", "River"] for r in _plain_rows("--cluster", "1", "--limit", "1")
+    )
+    grant["namespace"] = "default"
+    assert any(r[:2] == ["cedar-run", "-"] for r in _plain_rows("--cluster", "1"))
+    for pod in pods:
+        pod["metadata"]["labels"][factory_k8s.SUBMITTER_LABEL] = "juniper"
+    assert any(r[:2] == ["cedar-run", "juniper"] for r in _plain_rows("--cluster", "1"))
+    pods[0]["metadata"]["labels"][factory_k8s.SUBMITTER_LABEL] = "maple"
+    assert any(r[:2] == ["cedar-run", "-"] for r in _plain_rows("--cluster", "1"))
 
     def missing_kubectl(*args: Any, **kwargs: Any) -> None:
         raise FileNotFoundError("sensitive plugin details")
@@ -1883,9 +1903,10 @@ def test_k8s_jobs_share_the_workload_table(monkeypatch: pytest.MonkeyPatch, tmp_
         assert "slurm-job" in str(fallback)
 
     # Reusing the cluster and pool names must not query an old proxy.
+    calls.clear()
     grant["server"] = "https://replacement.example"
     assert any("jobs unavailable" in " ".join(r) for r in _plain_rows("--cluster", "1"))
-    assert len(calls) == 2
+    assert not calls
 
 
 def test_k8s_idle_only_and_missing_access(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1910,3 +1931,24 @@ def test_k8s_respects_filtered_views_and_json(monkeypatch: pytest.MonkeyPatch) -
     result = runner.invoke(app, ["factory", "workloads", "--json"], env=TEST_ENV)
     assert result.exit_code == 0
     assert json.loads(result.output) == payload
+
+
+def test_personal_user_requires_a_unique_matching_active_grant() -> None:
+    from prime_cli.commands.factory_k8s_workloads import _namespace_user
+
+    pool = {"primeClusterId": "north", "name": "orchard"}
+    member = {"namespace": "garden", "status": "ACTIVE", "userName": "River"}
+
+    def lookup(*grants, **overrides):
+        row = {"pool": dict(pool, **overrides), "grants": grants}
+        return _namespace_user([row], "north", "orchard", "garden")
+
+    assert lookup(member, dict(member, revokedAt="yesterday")) == "River"
+    assert lookup(member, dict(member, userName="Autumn")) is None
+    assert lookup(member, primeClusterId="south") is None
+    assert lookup(member, devPrimeFactoryOperator=True) is None
+    assert lookup(member, name="valley") is None
+    assert lookup(dict(member, namespace="lake")) is None
+    assert lookup(dict(member, status="REVOKED")) is None
+    assert lookup(dict(member, userName="private@example.com")) is None
+    assert lookup(dict(member, userName=None, userEmail="private@example.com")) is None

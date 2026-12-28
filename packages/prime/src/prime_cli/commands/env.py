@@ -1681,26 +1681,58 @@ def process_wheel_url(wheel_url: Optional[str]) -> Optional[str]:
     return wheel_url
 
 
+class InstallCredentialError(Exception):
+    """An install URL would receive hub credentials outside the allowed origins."""
+
+
+_URL_IN_ARG = re.compile(r"(?:[A-Za-z][A-Za-z0-9.-]*\+)?[A-Za-z][A-Za-z0-9+.-]*://[^\s;]+")
+
+
 def _url_from_install_arg(arg: str) -> Optional[str]:
-    """The URL in an install argument: a bare URL or a PEP 508 ``name @ url`` requirement."""
-    if is_valid_url(arg):
-        return arg
-    if "@" in arg and not arg.startswith("-"):
-        candidate = arg.split("@", 1)[1].split(";", 1)[0].strip()
-        if is_valid_url(candidate):
-            return candidate
-    return None
+    """The URL in an install argument: a bare URL, ``--option=URL``, or a PEP 508
+    ``name @ url`` requirement, including VCS forms such as ``git+https://``."""
+    if arg.startswith("-"):
+        if "=" not in arg:
+            return None
+        arg = arg.split("=", 1)[1]
+    elif "@" in arg and "://" not in arg.split("@", 1)[0]:
+        arg = arg.split("@", 1)[1]
+    match = _URL_IN_ARG.search(arg.strip())
+    return match.group(0) if match else None
+
+
+def _url_origin_label(url: str) -> str:
+    """``scheme://host[:port]`` without userinfo, path or query, safe to print."""
+    parsed = urlparse(url)
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{parsed.hostname or ''}{port}"
 
 
 def _hub_credential_hosts(cmd: List[str], client: APIClient) -> List[str]:
-    """Hosts in ``cmd`` (index, wheel and URL-dependency URLs) allowed to receive the API key."""
-    hosts = []
-    for arg in cmd:
-        url = _url_from_install_arg(arg)
-        if url and _origin_allows_api_key(url, client):
-            host = urlparse(url).hostname
-            if host and host not in hosts:
-                hosts.append(host)
+    """Hosts in ``cmd`` (index, wheel and URL-dependency URLs) allowed to receive the API key.
+
+    `uv` and `pip` look netrc credentials up by hostname alone, so once a host is
+    credentialed every URL on it gets the key, whatever its scheme or port. Any
+    URL on such a host whose origin is not allowed (e.g. ``http://`` or another
+    port) is refused instead of letting the installer send the key there.
+
+    Raises:
+        InstallCredentialError: If ``cmd`` mixes allowed and disallowed origins
+            on a credentialed host.
+    """
+    urls = [url for url in map(_url_from_install_arg, cmd) if url]
+    hosts: List[str] = []
+    for url in urls:
+        host = urlparse(url).hostname
+        if host and host not in hosts and _origin_allows_api_key(url, client):
+            hosts.append(host)
+    for url in urls:
+        if urlparse(url).hostname in hosts and not _origin_allows_api_key(url, client):
+            raise InstallCredentialError(
+                f"Refusing to install: {_url_origin_label(url)} is on a host that receives "
+                "your API key, but not over an allowed origin (HTTPS on the hub's port). "
+                "Fix or remove that URL."
+            )
     return hosts
 
 

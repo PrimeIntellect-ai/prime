@@ -400,6 +400,115 @@ def test_install_never_grants_key_to_untrusted_index(isolated_home, monkeypatch)
     assert seen["env"] is None
 
 
+@pytest.mark.parametrize("tool", ["uv", "pip"])
+@pytest.mark.parametrize(
+    "dependency_url",
+    [
+        "http://hub.primeintellect.ai/helper-1.0-py3-none-any.whl",
+        "http://hub.primeintellect.ai:8080/helper-1.0-py3-none-any.whl",
+        "https://hub.primeintellect.ai:8443/helper-1.0-py3-none-any.whl",
+        "HTTP://Hub.PrimeIntellect.AI:8080/helper-1.0-py3-none-any.whl",
+        "git+http://hub.primeintellect.ai/helper.git",
+    ],
+)
+def test_install_refuses_same_host_dependency_on_disallowed_origin(
+    isolated_home, monkeypatch, capsys, tool, dependency_url
+):
+    # Codex P1: netrc is keyed by hostname, so an allowed HTTPS hub index would
+    # also hand the key to a plaintext or other-port URL on the same host.
+    monkeypatch.setattr(env, "resolve_workspace_python", lambda: "/venv/bin/python")
+    spawned = []
+    monkeypatch.setattr(env.subprocess, "Popen", lambda *a, **k: spawned.append(k))
+    netrc_dirs = set(Path(env.tempfile.gettempdir()).glob("prime-netrc-*"))
+    cmd = env._build_install_command(
+        "demo",
+        "latest",
+        HUB_INDEX,
+        None,
+        tool=tool,
+        url_dependencies=[f"helper @ {dependency_url}"],
+    )
+    assert cmd is not None
+
+    with pytest.raises(env.InstallCredentialError, match="Refusing to install"):
+        env.execute_install_command(cmd, "alice/demo", "latest", tool, client=_FakeClient())
+
+    assert spawned == []
+    assert set(Path(env.tempfile.gettempdir()).glob("prime-netrc-*")) == netrc_dirs
+    assert API_KEY not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "arg",
+    [
+        "--extra-index-url=http://hub.primeintellect.ai/simple/",
+        "--find-links=https://hub.primeintellect.ai:8443/files/",
+        "http://hub.primeintellect.ai:8080/demo-0.1.0-py3-none-any.whl",
+    ],
+)
+def test_install_refuses_disallowed_hub_origin_in_any_argument_form(isolated_home, arg):
+    with pytest.raises(env.InstallCredentialError):
+        env._hub_credential_hosts(
+            ["pip", "install", "demo", "--extra-index-url", HUB_INDEX, arg], _FakeClient()
+        )
+
+
+def test_refusal_message_omits_url_credentials_and_path():
+    with pytest.raises(env.InstallCredentialError) as excinfo:
+        env._hub_credential_hosts(
+            [
+                "pip",
+                "install",
+                "--extra-index-url",
+                HUB_INDEX,
+                "helper @ http://user:other-secret@hub.primeintellect.ai:8080/x.whl?sig=abc",
+            ],
+            _FakeClient(),
+        )
+    message = str(excinfo.value)
+    assert "http://hub.primeintellect.ai:8080" in message
+    assert "other-secret" not in message
+    assert "sig=abc" not in message
+
+
+def test_disallowed_origin_on_other_host_is_still_allowed_without_credentials():
+    hosts = env._hub_credential_hosts(
+        [
+            "pip",
+            "install",
+            "--extra-index-url",
+            HUB_INDEX,
+            "helper @ http://mirror.example.test:8080/helper-1.0-py3-none-any.whl",
+        ],
+        _FakeClient(),
+    )
+    assert hosts == ["hub.primeintellect.ai"]
+
+
+def test_install_command_reports_refusal(monkeypatch):
+    client = _FakeClient()
+    client.get = lambda path: {  # type: ignore[attr-defined]
+        "data": {
+            "simple_index_url": HUB_INDEX,
+            "visibility": "PUBLIC",
+            "url_dependencies": ["helper @ http://hub.primeintellect.ai:8080/helper.whl"],
+        }
+    }
+    monkeypatch.setattr(env, "APIClient", lambda **kwargs: client)
+    monkeypatch.setattr(env.shutil, "which", lambda tool: f"/bin/{tool}")
+    monkeypatch.setattr(env, "resolve_workspace_python", lambda: "/venv/bin/python")
+    spawned = []
+    monkeypatch.setattr(env.subprocess, "Popen", lambda *a, **k: spawned.append(k))
+
+    result = CliRunner().invoke(env.app, ["install", "alice/demo"])
+
+    output = " ".join(result.output.split())
+    assert "Refusing to install" in output
+    assert "Failed to install 1 environment" in output
+    assert spawned == []
+    assert API_KEY not in result.output
+
+
 def test_install_keeps_existing_netrc_entries(isolated_home, monkeypatch):
     existing = isolated_home / "custom-netrc"
     existing.write_text(

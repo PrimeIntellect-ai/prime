@@ -1,5 +1,6 @@
-"""Real uv resolution against local wheels: no network or installation required."""
+"""Real uv and pip resolution against local wheels: no network required."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -71,3 +72,27 @@ def test_scoped_index_preserves_selection_and_dependency_sources(
     )
     assert result.returncode != 0
     assert "harbor==0.21.0" in result.stderr
+
+
+@pytest.mark.parametrize("version", ["latest", "0.1.0"])
+def test_pip_never_takes_the_environment_from_the_default_index(tmp_path, version):
+    default = tmp_path / "default"
+    hub_wheel = _wheel(tmp_path / "scoped", "deep_swe", "0.1.0", "harbor==0.21.0")
+    _wheel(default, "harbor", "0.21.0")
+    # Same name on the default index, both newer and under the very same version.
+    _wheel(default, "deep_swe", "0.1.0")
+    _wheel(default, "deep_swe", "99.0.0")
+    command = _build_install_command(
+        "deep-swe", version, (tmp_path / "scoped").as_uri(), hub_wheel, tool="pip"
+    )
+    assert command is not None
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True, timeout=60)
+    command = [str(venv / "bin" / "python"), "-m", *command, "--isolated"]
+    command += ["--no-cache-dir", "--index-url", default.as_uri()]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    (site,) = venv.glob("lib/python*/site-packages")
+    assert (site / "harbor-0.21.0.dist-info").exists()
+    installed = json.loads((site / "deep_swe-0.1.0.dist-info/direct_url.json").read_text())
+    assert installed["url"] == hub_wheel

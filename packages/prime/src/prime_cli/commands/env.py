@@ -37,6 +37,7 @@ from ..utils.environment_runtime import (
 from ..utils.formatters import format_file_size
 from ..utils.hub import HubAPIError, HubClient, ReleaseRequest, publish_release, sha256_of
 from ..utils.hub_components import detect_components
+from ..utils.hub_netrc import hub_credentials_env
 from ..utils.package_archive import (  # noqa: F401 (re-exported for callers and tests)
     _add_file_to_archive,
     _collect_archive_files,
@@ -422,8 +423,8 @@ def list_cmd(
 ) -> None:
     """List environments from the hub.
 
-    By default, shows all public environments. If authenticated, also includes
-    private environments you have access to. Use --starred or --mine to filter.
+    Shows all public environments plus the private environments you have
+    access to. Requires 'prime login'. Use --starred or --mine to filter.
 
     \b
     Examples:
@@ -450,9 +451,7 @@ def list_cmd(
         raise typer.Exit(1)
 
     try:
-        # Require auth if filtering by starred or mine
-        require_auth = starred or mine
-        client = APIClient(require_auth=require_auth)
+        client = APIClient()
 
         offset = (page - 1) * num
         params: Dict[str, Any] = {
@@ -581,7 +580,7 @@ def status_cmd(
     owner_name, env_name = _parse_environment_slug(env_id)
 
     try:
-        client = APIClient(require_auth=False)
+        client = APIClient()
 
         result = client.get(
             f"/environmentshub/{owner_name}/{env_name}/status",
@@ -995,7 +994,7 @@ def pull(
 ) -> None:
     """Pull environment for local inspection"""
     try:
-        client = APIClient(require_auth=False)
+        client = APIClient()
 
         # Parse version from env_id if present (e.g., owner/name@version)
         if "@" in env_id:
@@ -1227,13 +1226,15 @@ def _api_key_origins(client: APIClient) -> frozenset:
 
     Package download URLs come from environment metadata and can point at
     any host, so the key is only attached when the URL's origin matches the
-    configured API or frontend host.
+    configured API, frontend or Environments Hub host.
     """
     origins = set()
     bases = [getattr(client, "base_url", None) or ""]
-    frontend = getattr(getattr(client, "config", None), "frontend_url", None)
-    if frontend:
-        bases.append(frontend)
+    config = getattr(client, "config", None)
+    for attr in ("frontend_url", "hub_url"):
+        url = getattr(config, attr, None)
+        if isinstance(url, str) and url:
+            bases.append(url)
     for base in bases:
         if not base:
             continue
@@ -1415,7 +1416,7 @@ def info(
 ) -> None:
     """Show environment details and installation commands"""
     try:
-        client = APIClient(require_auth=False)
+        client = APIClient()
 
         # Validate and parse environment ID
         try:
@@ -1498,6 +1499,11 @@ def info(
                 console.print(f"  [green]$[/green] uv pip install {wheel_url}")
                 console.print(f"  [green]$[/green] uv add {normalized_name}@{wheel_url}")
                 console.print(f"  [green]$[/green] pip install {wheel_url}")
+            console.print(
+                "  [dim]Direct uv/pip installs authenticate with username __token__ and "
+                "your API key as password (e.g. via ~/.netrc); "
+                "prime env install handles this for you.[/dim]"
+            )
 
             console.print()
             console.print("[bold yellow]Usage[/bold yellow]")
@@ -1560,7 +1566,7 @@ def inspect_cmd(
             raise typer.Exit(1)
 
         owner, name = env_id.split("/")
-        client = APIClient(require_auth=False)
+        client = APIClient()
         params: Dict[str, Any] = {"max_bytes": max_bytes}
         if source_path:
             params["path"] = source_path
@@ -1675,14 +1681,48 @@ def process_wheel_url(wheel_url: Optional[str]) -> Optional[str]:
     return wheel_url
 
 
-def execute_install_command(cmd: List[str], env_id: str, version: str, tool: str) -> None:
+def _url_from_install_arg(arg: str) -> Optional[str]:
+    """The URL in an install argument: a bare URL or a PEP 508 ``name @ url`` requirement."""
+    if is_valid_url(arg):
+        return arg
+    if "@" in arg and not arg.startswith("-"):
+        candidate = arg.split("@", 1)[1].split(";", 1)[0].strip()
+        if is_valid_url(candidate):
+            return candidate
+    return None
+
+
+def _hub_credential_hosts(cmd: List[str], client: APIClient) -> List[str]:
+    """Hosts in ``cmd`` (index, wheel and URL-dependency URLs) allowed to receive the API key."""
+    hosts = []
+    for arg in cmd:
+        url = _url_from_install_arg(arg)
+        if url and _origin_allows_api_key(url, client):
+            host = urlparse(url).hostname
+            if host and host not in hosts:
+                hosts.append(host)
+    return hosts
+
+
+def execute_install_command(
+    cmd: List[str],
+    env_id: str,
+    version: str,
+    tool: str,
+    client: Optional[APIClient] = None,
+) -> None:
     """Execute the installation command with proper output handling.
+
+    Hub index and wheel URLs on an allowed origin authenticate with the API key
+    through a temporary netrc (see ``hub_credentials_env``); the key never
+    appears in ``cmd`` or in the printed command.
 
     Args:
         cmd: Command to execute
         env_id: Environment ID for display
         version: Version for display
         tool: Tool name for display
+        client: API client whose key authenticates hub downloads
 
     Raises:
         Exception: If installation fails (caller should catch)
@@ -1691,21 +1731,24 @@ def execute_install_command(cmd: List[str], env_id: str, version: str, tool: str
 
     console.print(f"[dim]Command: {' '.join(cmd)}[/dim]")
 
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        universal_newlines=True,
-    )
+    hosts = _hub_credential_hosts(cmd, client) if client is not None else []
+    with hub_credentials_env(hosts, client.api_key if client is not None else None) as env:
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            universal_newlines=True,
+            env=env,
+        )
 
-    while True:
-        output = process.stdout.readline() if process.stdout else ""
-        if output == "" and process.poll() is not None:
-            break
-        if output:
-            console.print(output.rstrip())
+        while True:
+            output = process.stdout.readline() if process.stdout else ""
+            if output == "" and process.poll() is not None:
+                break
+            if output:
+                console.print(output.rstrip())
 
     return_code = process.poll()
     if return_code != 0:
@@ -1753,7 +1796,7 @@ def install(
         prime env install env1 env2 env3           # install multiple
     """
     try:
-        client = APIClient(require_auth=False)
+        client = APIClient()
 
         # Validate package manager
         if with_tool not in ["uv", "pip"]:
@@ -1914,7 +1957,7 @@ def install(
         )
         for cmd_parts, env_id, target_version, name in installable_envs:
             try:
-                execute_install_command(cmd_parts, env_id, target_version, with_tool)
+                execute_install_command(cmd_parts, env_id, target_version, with_tool, client=client)
                 installed_envs.append((env_id, target_version))
 
                 # Display usage instructions
@@ -2081,7 +2124,7 @@ def list_versions(
 ) -> None:
     """List all versions of an environment"""
     try:
-        client = APIClient(require_auth=False)
+        client = APIClient()
 
         parts = env_id.split("/")
         if len(parts) != 2:
@@ -2608,7 +2651,7 @@ def _install_single_environment(env_slug: str, tool: str = "uv", prerelease: boo
     owner, name = env_id.split("/")
 
     try:
-        client = APIClient(require_auth=False)
+        client = APIClient()
         details = fetch_environment_details(client, owner, name, target_version)
     except APIError as e:
         console.print(f"[red]Failed to find environment {env_slug}: {e}[/red]")
@@ -2637,7 +2680,7 @@ def _install_single_environment(env_slug: str, tool: str = "uv", prerelease: boo
                 cmd_parts = ["pip", "install", "--upgrade", str(wheel_path)]
                 if prerelease:
                     cmd_parts.append("--pre")
-            execute_install_command(cmd_parts, env_id, resolved_version, tool)
+            execute_install_command(cmd_parts, env_id, resolved_version, tool, client=client)
             return True
         except Exception as e:
             console.print(f"[red]Failed to install private environment {env_slug}: {e}[/red]")
@@ -2661,7 +2704,7 @@ def _install_single_environment(env_slug: str, tool: str = "uv", prerelease: boo
         return False
 
     try:
-        execute_install_command(cmd_parts, env_id, target_version, tool)
+        execute_install_command(cmd_parts, env_id, target_version, tool, client=client)
         return True
     except Exception as e:
         console.print(f"[red]Installation failed: {e}[/red]")

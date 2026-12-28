@@ -337,7 +337,7 @@ def _resolve_environment_reference(env_reference: str, env_dir_path: str) -> Res
 
     client: Optional[APIClient] = None
     try:
-        client = APIClient(require_auth=False)
+        client = APIClient()
     except Exception:
         client = None
 

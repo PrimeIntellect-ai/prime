@@ -666,9 +666,18 @@ class AsyncEvalsClient:
                     return 0
 
         async with httpx.AsyncClient(headers=headers, timeout=300.0) as http_client:
-            results = await asyncio.gather(
-                *[upload_batch(http_client, i, b) for i, b in enumerate(batches)]
-            )
+            tasks = [
+                asyncio.create_task(upload_batch(http_client, i, batch))
+                for i, batch in enumerate(batches)
+            ]
+            try:
+                results = await asyncio.gather(*tasks)
+            except BaseException:
+                # gather propagates the first failure while siblings can still use the client.
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
         if errors:
             raise EvalsAPIError(f"Failed to push samples: {'; '.join(errors)}")

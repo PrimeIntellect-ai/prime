@@ -671,9 +671,10 @@ class AsyncEvalsClient:
                 for i, batch in enumerate(batches)
             ]
             try:
-                results = await asyncio.gather(*tasks)
+                # Own cancellation here: gather would otherwise cancel the uploads
+                # before our cleanup loop and interrupt their async finalizers twice.
+                results = await asyncio.gather(*(asyncio.shield(task) for task in tasks))
             except BaseException:
-                # gather propagates the first failure while siblings can still use the client.
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)

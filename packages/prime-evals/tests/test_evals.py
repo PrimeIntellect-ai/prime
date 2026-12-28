@@ -259,52 +259,65 @@ def test_async_push_samples_reports_progress_and_reuses_http_client(monkeypatch)
     assert posts[0]["headers"]["Authorization"] == "Bearer secret-token"
 
 
-def test_async_push_drains_other_batches_before_closing_on_callback_failure(monkeypatch):
-    events = []
-
-    class BlockingClient:
-        def __init__(self, **kwargs):
-            self.started = asyncio.Event()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            events.append("close")
-
-        async def post(self, url, json):
-            if json["samples"][0]["x"] == "a":
-                await self.started.wait()
-                return SimpleNamespace(raise_for_status=lambda: None)
-            self.started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                events.append("cleanup")
-
-    def fail_progress(count):
-        raise RuntimeError("progress failed")
-
-    monkeypatch.setattr("prime_evals.evals.httpx.AsyncClient", BlockingClient)
-    client = AsyncEvalsClient.__new__(AsyncEvalsClient)
-    client.client = SimpleNamespace(base_url="https://api.example", api_key=None)
-
+@pytest.mark.parametrize("cancel_push", [False, True])
+def test_async_push_drains_batches_before_closing_on_failure(monkeypatch, cancel_push):
     async def run():
-        with pytest.raises(RuntimeError, match="progress failed"):
-            await asyncio.wait_for(
-                client.push_samples(
-                    "eval-1",
-                    [{"x": "a"}, {"x": "b"}],
-                    max_payload_bytes=35,
-                    max_concurrent=2,
-                    progress_callback=fail_progress,
-                ),
-                timeout=5,
+        both_started = asyncio.Event()
+        events = []
+
+        class BlockingClient:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                events.append("close")
+
+            async def post(self, url, json):
+                if json["samples"][0]["x"] == "a":
+                    await both_started.wait()
+                    if cancel_push:
+                        await asyncio.Event().wait()
+                    return SimpleNamespace(raise_for_status=lambda: None)
+
+                both_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    # Simulate a connection release that outlasts the first request.
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    events.append("cleanup")
+
+        def fail_progress(count):
+            raise RuntimeError("progress failed")
+
+        monkeypatch.setattr("prime_evals.evals.httpx.AsyncClient", BlockingClient)
+        client = AsyncEvalsClient.__new__(AsyncEvalsClient)
+        client.client = SimpleNamespace(base_url="https://api.example", api_key=None)
+        push = asyncio.create_task(
+            client.push_samples(
+                "eval-1",
+                [{"x": "a"}, {"x": "b"}],
+                max_payload_bytes=35,
+                max_concurrent=2,
+                progress_callback=fail_progress,
             )
+        )
+        await both_started.wait()
+        if cancel_push:
+            push.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await push
+        else:
+            with pytest.raises(RuntimeError, match="progress failed"):
+                await push
         # Check before asyncio.run tears down any tasks left in the loop.
         assert events == ["cleanup", "close"]
 
-    asyncio.run(run())
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
 
 
 def test_evals_client_context_manager():

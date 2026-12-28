@@ -1467,7 +1467,7 @@ def info(
             console.print(f"  [green]$[/green] prime env install {owner}/{name}@{target_version}")
 
             # Use simple index if available, otherwise fall back to wheel URL
-            if simple_index_url:
+            if simple_index_url and wheel_url:
                 # For versioned installs, show package name with version specification
                 if target_version and target_version != "latest":
                     console.print(
@@ -1478,10 +1478,6 @@ def info(
                         f"  [green]$[/green] uv add {normalized_name}=={target_version} "
                         f"--index {simple_index_url}"
                     )
-                    console.print(
-                        f"  [green]$[/green] pip install {normalized_name}=={target_version} "
-                        f"--extra-index-url {simple_index_url}"
-                    )
                 else:
                     console.print(
                         f"  [green]$[/green] uv pip install {normalized_name} "
@@ -1490,10 +1486,8 @@ def info(
                     console.print(
                         f"  [green]$[/green] uv add {normalized_name} --index {simple_index_url}"
                     )
-                    console.print(
-                        f"  [green]$[/green] pip install {normalized_name} "
-                        f"--extra-index-url {simple_index_url}"
-                    )
+                # pip would also look on PyPI, and could take a package of this name there
+                console.print(f"  [green]$[/green] pip install {wheel_url}")
             elif wheel_url:
                 console.print(f"  [green]$[/green] uv pip install {wheel_url}")
                 console.print(f"  [green]$[/green] uv add {normalized_name}@{wheel_url}")
@@ -1835,9 +1829,10 @@ def install(
             wheel_url = process_wheel_url(details.get("wheel_url"))
             url_dependencies = details.get("url_dependencies", [])
 
-            # Check if this is a private environment - pull, build, and install from cache
-            if not simple_index_url and not wheel_url and details.get("visibility") == "PRIVATE":
-                console.print("[dim]Private environment detected, pulling and building...[/dim]")
+            # Without a wheel to download, build this environment's own source instead of
+            # looking its name up on an index.
+            if not wheel_url and (simple_index_url or details.get("visibility") == "PRIVATE"):
+                console.print("[dim]No wheel to download, pulling and building...[/dim]")
                 try:
                     # Pull, build, and get actual version (resolves "latest" from pyproject.toml)
                     wheel_path, resolved_version = _pull_and_build_private_env(
@@ -1863,8 +1858,7 @@ def install(
                 except Exception as e:
                     failed_envs.append((f"{env_id}@{target_version}", f"Failed to build: {e}"))
                     console.print(
-                        f"[red]✗ Failed to build private environment {env_id}@{target_version}: "
-                        f"{e}[/red]"
+                        f"[red]✗ Failed to build environment {env_id}@{target_version}: {e}[/red]"
                     )
                 continue
             elif not simple_index_url and not wheel_url:
@@ -2543,42 +2537,28 @@ def _build_install_command(
     """
     normalized_name = normalize_package_name(name)
 
-    if simple_index_url:
-        if tool == "uv":
-            cmd = _uv_pip_command("install")
-            if not no_upgrade:
-                # Use -P to only upgrade this package, not its dependencies
-                cmd.extend(["-P", normalized_name])
-            if version and version != "latest":
-                cmd.append(f"{normalized_name}=={version}")
-            else:
-                cmd.append(normalized_name)
-            # Add URL dependencies as direct requirements (uv requires this)
-            if url_dependencies:
-                cmd.extend(url_dependencies)
-            cmd.extend(["--extra-index-url", simple_index_url])
-            # Hub simple index doesn't emit PEP 700 upload-time metadata, so any
-            # exclude-newer cutoff on the consumer side filters hub wheels
-            # regardless of how permissive the cutoff is. Disable per-package.
-            cmd.extend(["--exclude-newer-package", f"{normalized_name}=false"])
-            if prerelease:
-                cmd.append("--prerelease=allow")
-            return cmd
-        else:  # pip
-            cmd = ["pip", "install"]
-            if not no_upgrade:
-                cmd.append("--upgrade")
-            if prerelease:
-                cmd.append("--pre")
-            if version and version != "latest":
-                cmd.append(f"{normalized_name}=={version}")
-            else:
-                cmd.append(normalized_name)
-            # Add URL dependencies for consistency
-            if url_dependencies:
-                cmd.extend(url_dependencies)
-            cmd.extend(["--extra-index-url", simple_index_url])
-            return cmd
+    # uv takes a package from the extra index if it's there at all. pip merges the
+    # indexes, so PyPI's package of the same name could win: it gets the wheel's URL.
+    if simple_index_url and tool == "uv":
+        cmd = _uv_pip_command("install")
+        if not no_upgrade:
+            # Use -P to only upgrade this package, not its dependencies
+            cmd.extend(["-P", normalized_name])
+        if version and version != "latest":
+            cmd.append(f"{normalized_name}=={version}")
+        else:
+            cmd.append(normalized_name)
+        # Add URL dependencies as direct requirements (uv requires this)
+        if url_dependencies:
+            cmd.extend(url_dependencies)
+        cmd.extend(["--extra-index-url", simple_index_url])
+        # Hub simple index doesn't emit PEP 700 upload-time metadata, so any
+        # exclude-newer cutoff on the consumer side filters hub wheels
+        # regardless of how permissive the cutoff is. Disable per-package.
+        cmd.extend(["--exclude-newer-package", f"{normalized_name}=false"])
+        if prerelease:
+            cmd.append("--prerelease=allow")
+        return cmd
     elif wheel_url:
         try:
             cmd = get_install_command(tool, wheel_url, normalized_name, no_upgrade)
@@ -2618,8 +2598,8 @@ def _install_single_environment(env_slug: str, tool: str = "uv", prerelease: boo
     wheel_url = process_wheel_url(details.get("wheel_url"))
     url_dependencies = details.get("url_dependencies", [])
 
-    # Mirror the same private-environment behavior as `prime env install`.
-    if not simple_index_url and not wheel_url and details.get("visibility") == "PRIVATE":
+    # Mirror the same pull-and-build behavior as `prime env install`.
+    if not wheel_url and (simple_index_url or details.get("visibility") == "PRIVATE"):
         try:
             wheel_path, resolved_version = _pull_and_build_private_env(
                 client,
@@ -2640,7 +2620,7 @@ def _install_single_environment(env_slug: str, tool: str = "uv", prerelease: boo
             execute_install_command(cmd_parts, env_id, resolved_version, tool)
             return True
         except Exception as e:
-            console.print(f"[red]Failed to install private environment {env_slug}: {e}[/red]")
+            console.print(f"[red]Failed to install environment {env_slug}: {e}[/red]")
             return False
 
     if not simple_index_url and not wheel_url:

@@ -194,6 +194,11 @@ def _fetch_remote_env_details(
     client: APIClient, owner_slug: str, env_name: str, version: str = "latest"
 ) -> Optional[dict]:
     try:
+        client._check_auth_required()
+    except APIError as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1) from e
+    try:
         response = client.get(f"/environmentshub/{owner_slug}/{env_name}/@{version}")
         details = response.get("data", response) if isinstance(response, dict) else None
         if isinstance(details, dict):

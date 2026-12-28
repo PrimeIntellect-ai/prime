@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 import pytest
+import typer
 from prime_cli.commands import env
 from prime_cli.core.config import Config
 from prime_cli.utils.hub_netrc import build_hub_netrc, hub_credentials_env
@@ -80,8 +81,34 @@ def test_hub_commands_require_login(isolated_home, monkeypatch, args):
     assert sent == []
 
 
-def test_install_single_environment_requires_login(isolated_home):
+def test_install_single_environment_requires_login(isolated_home, capsys):
     assert env._install_single_environment("alice/demo") is False
+    out = " ".join(capsys.readouterr().out.split())
+    assert "prime login" in out
+    assert "Failed to find environment" not in out
+
+
+def test_hosted_eval_resolution_reports_missing_login(isolated_home, tmp_path, capsys):
+    from prime_cli.utils import eval_environment
+
+    with pytest.raises(typer.Exit):
+        eval_environment._resolve_environment_reference("demo", str(tmp_path))
+    out = " ".join(capsys.readouterr().out.split())
+    assert "prime login" in out
+
+
+def test_hosted_eval_tracked_local_env_reports_missing_login(isolated_home, tmp_path, capsys):
+    from prime_cli.utils import eval_environment
+
+    local = tmp_path / "demo"
+    (local / ".prime").mkdir(parents=True)
+    (local / ".prime" / ".env-metadata.json").write_text('{"owner": "alice", "name": "demo"}')
+
+    with pytest.raises(typer.Exit):
+        eval_environment._resolve_environment_reference("demo", str(tmp_path))
+    out = " ".join(capsys.readouterr().out.split())
+    assert "prime login" in out
+    assert "ahead" not in out
 
 
 def test_local_install_does_not_require_login(isolated_home, tmp_path, monkeypatch):
@@ -308,6 +335,45 @@ def test_install_netrc_removed_when_spawn_fails(isolated_home, monkeypatch):
         )
 
     assert created and not created[0].exists()
+
+
+def test_interrupted_install_stops_installer_before_netrc_cleanup(isolated_home, monkeypatch):
+    events = []
+
+    class InterruptedProcess(_FakeProcess):
+        def __init__(self, netrc: Path) -> None:
+            super().__init__()
+            self.netrc = netrc
+
+        def poll(self) -> None:
+            raise KeyboardInterrupt
+
+        def kill(self) -> None:
+            events.append(("kill", self.netrc.exists()))
+
+        def wait(self) -> int:
+            events.append(("wait", self.netrc.exists()))
+            return -9
+
+    created = []
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> InterruptedProcess:
+        created.append(Path(kwargs["env"]["NETRC"]))
+        return InterruptedProcess(created[0])
+
+    monkeypatch.setattr(env.subprocess, "Popen", fake_popen)
+
+    with pytest.raises(KeyboardInterrupt):
+        env.execute_install_command(
+            ["pip", "install", "demo", "--extra-index-url", HUB_INDEX],
+            "alice/demo",
+            "latest",
+            "pip",
+            client=_FakeClient(),
+        )
+
+    assert events == [("kill", True), ("wait", True)]
+    assert not created[0].exists()
 
 
 def test_install_without_hub_urls_inherits_environment(isolated_home, monkeypatch):

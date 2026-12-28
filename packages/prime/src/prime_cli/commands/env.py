@@ -1743,12 +1743,19 @@ def execute_install_command(
             env=env,
         )
 
-        while True:
-            output = process.stdout.readline() if process.stdout else ""
-            if output == "" and process.poll() is not None:
-                break
-            if output:
-                console.print(output.rstrip())
+        try:
+            while True:
+                output = process.stdout.readline() if process.stdout else ""
+                if output == "" and process.poll() is not None:
+                    break
+                if output:
+                    console.print(output.rstrip())
+        except BaseException:
+            # The installer must not outlive the netrc cleanup: on Windows an
+            # open handle would make the deletion fail and leave the key on disk.
+            process.kill()
+            process.wait()
+            raise
 
     return_code = process.poll()
     if return_code != 0:
@@ -2650,8 +2657,13 @@ def _install_single_environment(env_slug: str, tool: str = "uv", prerelease: boo
 
     owner, name = env_id.split("/")
 
+    client = APIClient()
     try:
-        client = APIClient()
+        client._check_auth_required()
+    except APIError as e:
+        console.print(f"[red]Error: {e}[/red]")
+        return False
+    try:
         details = fetch_environment_details(client, owner, name, target_version)
     except APIError as e:
         console.print(f"[red]Failed to find environment {env_slug}: {e}[/red]")

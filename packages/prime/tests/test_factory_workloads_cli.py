@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -1764,3 +1765,148 @@ def test_workloads_server_filtered_empty_history_is_definitive(
     assert result.exit_code == 0, result.output
     assert "No factory workloads match the given filters." in output
     assert "fetched window" not in output
+
+
+def _reserved(name: str, used: Optional[int], pool: str = "orchard") -> Dict[str, Any]:
+    return {
+        "name": name,
+        "state": "tainted",
+        "gpus_total": 8,
+        "gpus_used": used,
+        "taint_reason": {"taints": [f"prime.ai/pool={pool}"]},
+    }
+
+
+def _pod(name: str, node: str, *, gpu: bool = True, phase: str = "Running") -> Dict[str, Any]:
+    return {
+        "metadata": {
+            "name": name,
+            "uid": name,
+            "creationTimestamp": _iso(datetime.now(timezone.utc) - timedelta(minutes=4)),
+            "labels": {
+                "primeintellect.ai/primerun": "cedar-run",
+                "primeintellect.ai/primerun-uid": "1234567890abcde",
+            },
+        },
+        "spec": {
+            "nodeName": node,
+            "containers": [{"resources": {"requests": {"nvidia.com/gpu": "1"}}} if gpu else {}],
+        },
+        "status": {"phase": phase},
+    }
+
+
+def test_k8s_jobs_share_the_workload_table(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from subprocess import CompletedProcess
+
+    from prime_cli.commands import factory_k8s, factory_k8s_workloads
+
+    inventory = _nodes_payload(
+        [
+            _reserved("tree-a", 2),
+            _reserved("tree-b", 0),
+            _reserved("tree-c", None),
+            {"name": "drained", "state": "offline"},
+            {"name": "worker", "state": "ready", "assigned_to": "slurm", "gpus_used": 8},
+        ]
+    )
+    pods = [
+        _pod("worker-1", "tree-a"),
+        _pod("worker-2", "tree-a"),
+        _pod("helper", "tree-b", gpu=False),
+        _pod("finished", "tree-c", phase="Succeeded"),
+    ]
+    _install(
+        monkeypatch, _workloads_payload([_workload("slurm:1", "slurm")]), nodes_payload=inventory
+    )
+    monkeypatch.setattr(factory_k8s, "KUBECONFIG_DIR", tmp_path)
+    config = tmp_path / "forest.yaml"
+    config.write_text(
+        json.dumps(
+            {
+                "clusters": [
+                    {"name": "forest-orchard", "cluster": {"server": "https://proxy.example"}}
+                ],
+                "contexts": [{"name": "forest-orchard", "context": {"cluster": "forest-orchard"}}],
+            }
+        )
+    )
+    grant = {
+        "server": "https://proxy.example",
+        "pool": "orchard",
+        "teamId": "team-123",
+        "namespace": "garden",
+        "proxyReady": True,
+    }
+    monkeypatch.setattr(
+        factory_k8s_workloads.FactoryK8sClient,
+        "login_access",
+        lambda self: [
+            {
+                "cluster": "forest",
+                "displayName": "cluster-a",
+                "reservations": [grant, dict(grant, teamId="other-team")],
+            },
+        ],
+    )
+    calls = []
+
+    def fake_run(args: List[str], **kwargs: Any) -> CompletedProcess[str]:
+        calls.append(args)
+        return CompletedProcess(args, 0, stdout=json.dumps({"items": pods}))
+
+    monkeypatch.setattr(factory_k8s_workloads.subprocess, "run", fake_run)
+    rows = [" ".join(row) for row in _plain_rows("--cluster", "1")]
+    assert len(calls) == 1
+    assert f"--kubeconfig={tmp_path / 'forest.yaml'}" in calls[0]
+    assert "--context=forest-orchard" in calls[0]
+    assert "--namespace=garden" in calls[0]
+    assert "1 in slurm · 3 in k8s · 0 busy · 1 unavailable" in rows[0]
+    assert rows.count("NAME USER STATE NODES AGE ID") == 1
+    assert "k8s (orchard) · 1 allocated · 1 idle · 1 unknown" in rows
+    assert "cedar-run - running 1 4:00 k8s:1234567890ab" in rows
+    assert "unassigned · 0 free · 0 in slurm · 0 busy · 1 unavailable" in rows
+    result = runner.invoke(app, ["factory", "workloads", "--cluster", "1"], env=TEST_ENV)
+    assert result.exit_code == 0, result.output
+    output = strip_ansi(result.output)
+    assert output.index("slurm-job") < output.index("cedar-run") < output.index("unassigned")
+    assert output.count("┏") == 1
+
+    def missing_kubectl(*args: Any, **kwargs: Any) -> None:
+        raise FileNotFoundError("sensitive plugin details")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(factory_k8s_workloads.subprocess, "run", missing_kubectl)
+        fallback = _plain_rows("--cluster", "1")
+        assert any("jobs unavailable" in " ".join(row) for row in fallback)
+        assert "sensitive" not in str(fallback)
+        assert "slurm-job" in str(fallback)
+
+    # Reusing the cluster and pool names must not query an old proxy.
+    grant["server"] = "https://replacement.example"
+    assert any("jobs unavailable" in " ".join(r) for r in _plain_rows("--cluster", "1"))
+    assert len(calls) == 2
+
+
+def test_k8s_idle_only_and_missing_access(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from prime_cli.commands import factory_k8s
+
+    inventory = _nodes_payload([_reserved("west", 0), _reserved("east", 0, "grove")])
+    inventory["sources"][1]["status"] = "stale"
+    _install(monkeypatch, _workloads_payload([]), nodes_payload=inventory)
+    monkeypatch.setattr(factory_k8s, "KUBECONFIG_DIR", tmp_path / "absent")
+    rows = [" ".join(row) for row in _plain_rows()]
+    assert "k8s (orchard) · 0 allocated · 1 idle · jobs unavailable" in rows
+    assert "k8s (grove) · 0 allocated · 0 idle · 1 unknown · jobs unavailable" in rows
+    assert not any("unassigned" in row or "no running" in row for row in rows)
+
+
+def test_k8s_respects_filtered_views_and_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _workloads_payload([_workload("slurm:1", "slurm")])
+    _install(monkeypatch, payload, nodes_payload=_nodes_payload([_reserved("tree-a", 0)]))
+    monkeypatch.setattr("prime_cli.commands.factory.load_jobs", lambda *_: pytest.fail("lookup"))
+    for args in (["--no-k8s"], ["--type", "slurm"], ["--state", "completed"], ["--user", "carol"]):
+        assert "orchard" not in str(_plain_rows(*args))
+    result = runner.invoke(app, ["factory", "workloads", "--json"], env=TEST_ENV)
+    assert result.exit_code == 0
+    assert json.loads(result.output) == payload

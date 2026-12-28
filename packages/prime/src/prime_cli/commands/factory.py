@@ -1007,11 +1007,13 @@ def _k8s_block(pool: K8sPool, show_reason: bool) -> _PoolBlock:
         label += f" · {pool.unknown} unknown"
     if pool.jobs is None:
         label += " · jobs unavailable"
+    elif pool.limited:
+        label += " · limited view"
     cells = []
     for job in pool.jobs or []:
         state = "+".join(sorted(job.phases))
         style = "green" if state == "running" else "yellow"
-        user = pool.namespace_user or job.submitter
+        user = job.namespace_user or job.submitter
         row = [
             _name_cell(f"    {_short_job_name(job.name)}"),
             Text(user) if user else "[dim]-[/dim]",
@@ -1258,7 +1260,7 @@ def factory_workloads(
 ) -> None:
     """Show your team's factory jobs per cluster and pool (squeue-like).
 
-    The live table includes Kubernetes pools and uses kubectl for namespaces
+    The live table uses kubectl to show visible jobs across each reservation
     configured with `prime factory k8s login`. Job filters and JSON use only
     the factory workloads API.
     """

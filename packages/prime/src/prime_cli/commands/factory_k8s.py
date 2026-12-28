@@ -91,9 +91,9 @@ def valid_submitter(value: Any) -> bool:
     )
 
 
-def kubectl_command(cluster: str, pool: str, namespace: str, server: str) -> list[str]:
+def kubectl_context(cluster: str, pool: str, server: str) -> list[str]:
     """Pin the target to the current grant. Never fall back to the default context."""
-    if not re.fullmatch(r"[\w.-]+", cluster) or not server or not namespace:
+    if not re.fullmatch(r"[\w.-]+", cluster) or not server:
         raise ValueError("Incomplete cluster grant")
     path = _kubeconfig_path(cluster)
     context = _context_name(cluster, pool)
@@ -107,7 +107,13 @@ def kubectl_command(cluster: str, pool: str, namespace: str, server: str) -> lis
         for entry in config["contexts"]
     ):
         raise ValueError("Stale Kubernetes login")
-    return ["kubectl", f"--kubeconfig={path}", f"--context={context}", f"--namespace={namespace}"]
+    return ["kubectl", f"--kubeconfig={path}", f"--context={context}"]
+
+
+def kubectl_command(cluster: str, pool: str, namespace: str, server: str) -> list[str]:
+    if not namespace:
+        raise ValueError("Missing namespace")
+    return [*kubectl_context(cluster, pool, server), f"--namespace={namespace}"]
 
 
 def _build_kubeconfig(

@@ -251,6 +251,25 @@ def test_several_clusters_lists_the_choices(platform):
     assert platform.params(LOGS) == []
 
 
+def test_cluster_lookup_unauthorized_is_reported_as_such(platform):
+    platform.on(CLUSTERS, httpx.Response(401, json={"detail": "Invalid API key"}))
+    result = _run("--json")
+    assert result.exit_code == 4
+    error = json.loads(result.stderr)["error"]
+    assert error["code"] == "unauthorized"
+    assert "Invalid API key" in error["message"]
+
+
+def test_targets_hints_name_the_targets_command(platform):
+    platform.on(
+        CLUSTERS,
+        httpx.Response(200, json={"clusters": [{"cluster": "c2"}, {"cluster": "c1"}]}),
+    )
+    result = _run("targets")
+    assert result.exit_code == 2
+    assert "For example: prime factory k8s logs targets c1" in strip_ansi(result.stderr)
+
+
 def test_no_reservations(platform):
     platform.on(CLUSTERS, httpx.Response(200, json={"clusters": []}))
     result = _run("--json")
@@ -344,6 +363,31 @@ def test_follow_reconnects_from_the_newest_line_without_repeats(platform):
     sent = platform.params(STREAM)
     assert sent[0] == {"cluster": "c1", "since": "10m"}
     assert sent[1] == {"cluster": "c1", "start": "2026-12-29T12:00:05.5Z"}
+
+
+def test_follow_keeps_repeated_lines_and_skips_only_the_replay(platform):
+    same = _line("2026-12-29T12:00:00Z", "retrying")
+    later = _line("2026-12-29T12:00:01Z", "done")
+    platform.on(STREAM, _ndjson(same, same), _ndjson(same, same, same, later), _interrupt)
+    result = _run("c1", "-f", "--json")
+    assert result.exit_code == 0, result.output
+    assert [json.loads(raw)["line"] for raw in result.stdout.splitlines()] == [
+        "retrying",
+        "retrying",
+        "retrying",
+        "done",
+    ]
+
+
+def test_follow_unparseable_timestamp_does_not_freeze_the_resume_point(platform):
+    a = _line("2026-12-29T12:00:00Z", "a")
+    bad = _line("not-a-time", "bad")
+    b = _line("2026-12-29T12:00:03Z", "b")
+    platform.on(STREAM, _ndjson(a, bad, b), _interrupt)
+    result = _run("c1", "-f", "--json")
+    assert result.exit_code == 0, result.output
+    assert [json.loads(raw)["line"] for raw in result.stdout.splitlines()] == ["a", "bad", "b"]
+    assert platform.params(STREAM)[1] == {"cluster": "c1", "start": "2026-12-29T12:00:03Z"}
 
 
 def test_follow_gives_up_on_a_stream_that_keeps_closing(platform):

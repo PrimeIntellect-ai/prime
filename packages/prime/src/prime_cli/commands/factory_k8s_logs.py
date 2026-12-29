@@ -11,8 +11,9 @@ import json
 import re
 import time
 import zlib
+from collections import Counter
 from datetime import datetime, timezone
-from typing import Any, Dict, List, NoReturn, Optional, Set, Tuple
+from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 import typer
 from rich.markup import escape
@@ -141,16 +142,17 @@ def _api_fail(json_mode: bool, error: APIError, cluster: str, all_namespaces: bo
     _fail(json_mode, "server_error", message)
 
 
-def _default_cluster(json_mode: bool) -> str:
+def _default_cluster(json_mode: bool, command: str) -> str:
     """The caller's only reservation cluster; anything else is an error naming the choices."""
     try:
         data: Dict[str, Any] = APIClient().get("/clusters")
     except APIError as e:
+        code = "unauthorized" if isinstance(e, UnauthorizedError) else "server_error"
         _fail(
             json_mode,
-            "cluster_required",
+            code,
             f"Couldn't look up your reservations: {e}",
-            "Pass the cluster name: prime factory k8s logs CLUSTER",
+            f"Pass the cluster name to skip the lookup: {command} CLUSTER",
         )
     names = sorted(
         {entry["cluster"] for entry in data.get("clusters") or [] if entry.get("cluster")}
@@ -163,7 +165,7 @@ def _default_cluster(json_mode: bool) -> str:
         json_mode,
         "cluster_required",
         "You have reservations on several clusters; pass one of: " + ", ".join(names),
-        f"For example: prime factory k8s logs {names[0]}",
+        f"For example: {command} {names[0]}",
     )
 
 
@@ -251,7 +253,11 @@ def _follow(
     the stream (it caps each one) or the connection drops."""
     newest: Optional[Tuple[int, int, int]] = None
     newest_ts: Optional[str] = None
-    seen_at_newest: Set[Tuple[Any, ...]] = set()
+    # Every line printed at the newest timestamp, with how often: a reconnect
+    # resumes at that timestamp, so the server sends them all again.
+    at_newest: Counter = Counter()
+    resumed_at: Optional[Tuple[int, int, int]] = None
+    replay: Counter = Counter()
     quick_closes = 0
     stream_params = dict(params)
     while True:
@@ -275,14 +281,16 @@ def _follow(
                     continue
                 key = _sort_key(entry)
                 ident = tuple(entry.get(k) for k in ("ts", "namespace", "pod", "container", "line"))
-                if newest is None or key > newest:
-                    newest, newest_ts, seen_at_newest = key, entry.get("ts"), {ident}
-                elif key == newest:
-                    # A reconnect resumes at the newest timestamp, which
-                    # replays the lines already printed at that instant.
-                    if ident in seen_at_newest:
-                        continue
-                    seen_at_newest.add(ident)
+                if key == resumed_at and replay[ident] > 0:
+                    replay[ident] -= 1
+                    continue
+                # A line without a usable timestamp prints but can't mark a
+                # resume point.
+                if key[0] == 0:
+                    if newest is None or key > newest:
+                        newest, newest_ts, at_newest = key, entry.get("ts"), Counter([ident])
+                    elif key == newest:
+                        at_newest[ident] += 1
                 if json_mode:
                     typer.echo(raw)
                 else:
@@ -305,9 +313,10 @@ def _follow(
             time.sleep(min(2**quick_closes, 30))
         if interrupted and not quick_closes:
             time.sleep(1)
-        if newest_ts and newest is not None and newest[0] == 0:
+        if newest_ts:
             stream_params = {k: v for k, v in params.items() if k not in ("since", "start")}
             stream_params["start"] = newest_ts
+            resumed_at, replay = newest, Counter(at_newest)
 
 
 CLUSTER_ARGUMENT = typer.Argument(
@@ -372,7 +381,7 @@ def show(
     json_mode = json_output
     if follow and end:
         _fail(json_mode, "invalid_argument", "--end cannot be combined with --follow.")
-    cluster = cluster or _default_cluster(json_mode)
+    cluster = cluster or _default_cluster(json_mode, "prime factory k8s logs")
     params = build_params(
         cluster=cluster,
         pool_id=pool,
@@ -430,7 +439,7 @@ def targets(
     Logs are kept for 30 days. Needs an API key with the factory:read scope.
     """
     json_mode = json_output
-    cluster = cluster or _default_cluster(json_mode)
+    cluster = cluster or _default_cluster(json_mode, "prime factory k8s logs targets")
     try:
         data = FactoryK8sLogsClient(APIClient()).targets(cluster)
     except APIError as e:

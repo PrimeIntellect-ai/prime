@@ -1942,6 +1942,11 @@ def install(
             for env_id, reason in install_failed_envs:
                 console.print(f"[red]✗ {env_id} - {reason}")
 
+        # Everything that could be installed is; a caller chaining on `&&` still has to
+        # know that something it asked for is missing.
+        if install_failed_envs or failed_envs or skipped_envs:
+            raise typer.Exit(1)
+
     except typer.Exit:
         raise
     except APIError as e:

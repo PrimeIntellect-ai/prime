@@ -10,7 +10,7 @@ authors = [
     { name = "Prime Intellect", email = "contact@primeintellect.ai" }
 ]
 dependencies = [
-    "prime-sandboxes>=0.5.27",
+    "prime-sandboxes>=0.5.29",
     "prime-evals>=0.2.4",
     "prime-traces>=0.0.10",
     "prime-tunnel>=0.1.11",
@@ -21,6 +21,7 @@ dependencies = [
     "cryptography>=50.0.2",
     "build>=1.0.0",
     "gitignore-parser>=0.1.13",
+    "pathspec>=0.12.0",
     "pyyaml>=6.0.0",
     "toml>=0.10.0",
     "tomli>=2.0.0",

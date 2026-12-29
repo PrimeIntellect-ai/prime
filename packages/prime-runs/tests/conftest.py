@@ -10,6 +10,7 @@ from prime_runs._http import PlatformClient
 
 _PRIME_ENV_VARS = (
     "PRIME_API_KEY",
+    "PRIME_DPOP_KEY",
     "PRIME_TEAM_ID",
     "PRIME_API_BASE_URL",
     "PRIME_BASE_URL",
@@ -22,11 +23,21 @@ _PRIME_ENV_VARS = (
 
 @pytest.fixture(autouse=True)
 def isolated_prime_config(monkeypatch, tmp_path):
-    """Never read the developer's real ~/.prime or env vars."""
+    """Never read the developer's real ~/.prime, OS keychain, or env vars."""
+    import keyring
+    from keyring.backends import fail
+
+    from prime_runs import _dpop
+
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     for name in _PRIME_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
-    return tmp_path
+    previous = keyring.get_keyring()
+    keyring.set_keyring(fail.Keyring())
+    _dpop._device_keys.clear()
+    yield tmp_path
+    keyring.set_keyring(previous)
+    _dpop._device_keys.clear()
 
 
 @pytest.fixture(autouse=True)

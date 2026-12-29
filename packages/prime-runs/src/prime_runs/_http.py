@@ -98,9 +98,14 @@ class PlatformClient:
             # The internal router reads a hosted run's own token from this header.
             self._headers["x-api-key"] = api_key
         self._timeout = timeout
-        if client is not None:
+        if client is not None and self._hooks:
             # An injected client signs too, each attempt and redirect afresh.
-            client.event_hooks["request"] = [*client.event_hooks["request"], *self._hooks]
+            existing = [
+                h
+                for h in client.event_hooks["request"]
+                if not (isinstance(h, _dpop.DPoPSigner) and h.authorization == authorization)
+            ]
+            client.event_hooks["request"] = [*existing, *self._hooks]
         self._client = client or self._new_client()
         if self._owns_client:  # only a pool we opened is ours to rebuild after a fork
             _fork.register(self)

@@ -152,11 +152,21 @@ def test_keygen_prints_a_matching_key_pair():
     assert dpop.device_code(key) in result.stderr
 
 
-class _Platform:
-    """Stands in for /user/whoami: a pending key is refused until signed."""
+def _pem(key: ec.EllipticCurvePrivateKey) -> str:
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
 
-    def __init__(self, pending):
+
+class _Platform:
+    """Stands in for /user/whoami: refuses pending or bound keys without a matching proof."""
+
+    def __init__(self, *, pending=False, bound_to=None, reject_first_use=False):
         self.pending = pending
+        self.bound_to = bound_to
+        self.reject_first_use = reject_first_use
         self.signed_with = []
 
     def client(self, api_key):
@@ -165,10 +175,22 @@ class _Platform:
 
         class Client:
             def get(self, path):
-                if platform.pending and key is None:
-                    raise config_command.APIError(
-                        "This key binds to the first device that uses it."
-                    )
+                if platform.pending:
+                    if key is None:
+                        raise config_command.APIError(
+                            "This key binds to the first device that uses it."
+                        )
+                    if platform.reject_first_use:
+                        raise config_command.APIError("Another device bound this key first.")
+                if platform.bound_to is not None:
+                    if key is None:
+                        raise config_command.APIError(
+                            "This key is bound to a device: send Authorization: DPoP."
+                        )
+                    if dpop.device_code(key) != dpop.device_code(platform.bound_to):
+                        raise config_command.APIError(
+                            "This key is bound to a different device key."
+                        )
                 platform.signed_with.append(key and dpop.device_code(key))
                 return {"data": {"id": "user-1"}}
 
@@ -188,6 +210,21 @@ def test_set_api_key_leaves_an_unbound_key_on_bearer(home, monkeypatch):
     assert dpop.load_device_key("pit_plain") is None
 
 
+def test_set_api_key_leaves_an_unbound_key_on_bearer_even_with_env_key(home, monkeypatch):
+    platform = _Platform(pending=False)
+    monkeypatch.setattr(config_command, "APIClient", platform.client)
+    env = {
+        "PRIME_DISABLE_VERSION_CHECK": "1",
+        dpop.DPOP_KEY_ENV_VAR: _pem(dpop.generate_key()).replace("\n", "\\n"),
+    }
+
+    result = CliRunner().invoke(app, ["config", "set-api-key", "pit_plain"], env=env)
+
+    assert result.exit_code == 0, result.output
+    assert platform.signed_with == [None]
+    assert dpop.load_device_key("pit_plain") is None
+
+
 def test_set_api_key_binds_a_first_use_key_to_this_device(home, monkeypatch):
     platform = _Platform(pending=True)
     monkeypatch.setattr(config_command, "APIClient", platform.client)
@@ -200,23 +237,32 @@ def test_set_api_key_binds_a_first_use_key_to_this_device(home, monkeypatch):
     assert platform.signed_with == [dpop.device_code(dpop.load_device_key("pit_pending"))]
 
 
+def test_set_api_key_failed_first_use_retry_leaves_no_stored_key(home, monkeypatch):
+    from prime_cli.core import Config
+
+    Config().set_api_key("pit_existing")
+    platform = _Platform(pending=True, reject_first_use=True)
+    monkeypatch.setattr(config_command, "APIClient", platform.client)
+
+    result = CliRunner().invoke(
+        app, ["config", "set-api-key", "pit_pending"], env={"PRIME_DISABLE_VERSION_CHECK": "1"}
+    )
+
+    assert result.exit_code == 1
+    assert "configured successfully" not in result.output
+    assert dpop.load_device_key("pit_pending") is None
+    assert Config().api_key == "pit_existing"
+
+
 def test_set_api_key_keeps_a_generated_private_key(home, monkeypatch):
-    class Client:
-        def __init__(self, api_key):
-            pass
-
-        def get(self, path):
-            return {"data": {"id": "user-1"}}
-
-    monkeypatch.setattr(config_command, "APIClient", Client)
-    dpop.store_device_key("pit_public", dpop.generate_key())
     generated = dpop.generate_key()
-    pem = generated.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    ).decode()
-    env = {"PRIME_DISABLE_VERSION_CHECK": "1", dpop.DPOP_KEY_ENV_VAR: pem.replace("\n", "\\n")}
+    platform = _Platform(bound_to=generated)
+    monkeypatch.setattr(config_command, "APIClient", platform.client)
+    dpop.store_device_key("pit_public", dpop.generate_key())
+    env = {
+        "PRIME_DISABLE_VERSION_CHECK": "1",
+        dpop.DPOP_KEY_ENV_VAR: _pem(generated).replace("\n", "\\n"),
+    }
 
     result = CliRunner().invoke(app, ["config", "set-api-key", "pit_public"], env=env)
 
@@ -225,19 +271,76 @@ def test_set_api_key_keeps_a_generated_private_key(home, monkeypatch):
 
 
 def test_set_api_key_explains_a_key_bound_to_a_pasted_public_key(home, monkeypatch):
-    class Client:
-        def __init__(self, api_key):
-            pass
-
-        def get(self, path):
-            raise config_command.APIError("This key is bound to a different device key.")
-
-    monkeypatch.setattr(config_command, "APIClient", Client)
+    platform = _Platform(bound_to=dpop.generate_key())
+    monkeypatch.setattr(config_command, "APIClient", platform.client)
     result = CliRunner().invoke(
         app, ["config", "set-api-key", "pit_public"], env={"PRIME_DISABLE_VERSION_CHECK": "1"}
     )
 
+    assert result.exit_code == 1
     assert dpop.DPOP_KEY_ENV_VAR in result.output
+    assert "configured successfully" not in result.output
+
+
+def test_set_api_key_mismatch_preserves_existing_device_key_and_config(home, monkeypatch):
+    from prime_cli.core import Config
+
+    device_a = dpop.generate_key()
+    wrong_key = dpop.generate_key()
+    dpop.store_device_key("pit_bound", device_a)
+    Config().set_api_key("pit_prev")
+
+    platform = _Platform(bound_to=device_a)
+    monkeypatch.setattr(config_command, "APIClient", platform.client)
+    env = {
+        "PRIME_DISABLE_VERSION_CHECK": "1",
+        dpop.DPOP_KEY_ENV_VAR: _pem(wrong_key).replace("\n", "\\n"),
+    }
+
+    result = CliRunner().invoke(app, ["config", "set-api-key", "pit_bound"], env=env)
+
+    assert result.exit_code == 1
+    assert dpop.DPOP_KEY_ENV_VAR in result.output
+    assert "configured successfully" not in result.output
+    assert dpop.device_code(dpop.load_device_key("pit_bound")) == dpop.device_code(device_a)
+    assert Config().api_key == "pit_prev"
+
+
+def test_set_api_key_rejects_malformed_env_key_before_mutating_config(home):
+    from prime_cli.core import Config
+
+    Config().set_api_key("pit_prev")
+    env = {"PRIME_DISABLE_VERSION_CHECK": "1", dpop.DPOP_KEY_ENV_VAR: "not-a-private-key"}
+
+    result = CliRunner().invoke(app, ["config", "set-api-key", "pit_new"], env=env)
+
+    assert result.exit_code == 1
+    assert f"Invalid {dpop.DPOP_KEY_ENV_VAR}" in result.output
+    assert "Traceback" not in result.output
+    assert Config().api_key == "pit_prev"
+
+
+def test_k8s_token_rejects_malformed_env_key_cleanly(home):
+    from prime_cli.commands.auth import EXIT_AUTH_EXPIRED
+    from prime_cli.core import Config
+    from prime_cli.utils import kube_token_cache
+
+    config = Config()
+    config.set_api_key("pit_k8s")
+    env = {
+        "PRIME_DISABLE_VERSION_CHECK": "1",
+        kube_token_cache.KEY_FINGERPRINT_ENV: kube_token_cache.key_fingerprint(
+            base_url=config.base_url, api_key="pit_k8s"
+        ),
+        dpop.DPOP_KEY_ENV_VAR: "not-a-private-key",
+    }
+
+    result = CliRunner().invoke(app, ["auth", "k8s-token", "--cluster", "c1"], env=env)
+
+    assert result.exit_code == EXIT_AUTH_EXPIRED
+    assert result.stdout == ""
+    assert f"Invalid {dpop.DPOP_KEY_ENV_VAR}" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 class _MemoryKeyring(keyring.backend.KeyringBackend):

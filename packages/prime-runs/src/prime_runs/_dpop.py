@@ -18,7 +18,7 @@ import os
 import time
 import uuid
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 import httpx
 import keyring
@@ -32,6 +32,7 @@ KEYRING_SERVICE = "prime-dpop"
 
 # Only keys found: a miss is looked up again, in case the keychain was locked.
 _device_keys: dict[str, ec.EllipticCurvePrivateKey] = {}
+_override_keys: dict[str, Optional[ec.EllipticCurvePrivateKey]] = {}
 
 
 def _b64url(data: bytes) -> str:
@@ -49,7 +50,10 @@ def generate_key() -> ec.EllipticCurvePrivateKey:
 def _load_private_key(pem: str) -> ec.EllipticCurvePrivateKey:
     # CI secret stores and .env files often hold the PEM on one line with
     # literal "\n" separators.
-    key = serialization.load_pem_private_key(pem.strip().replace("\\n", "\n").encode(), None)
+    try:
+        key = serialization.load_pem_private_key(pem.strip().replace("\\n", "\n").encode(), None)
+    except TypeError as exc:
+        raise ValueError("DPoP key must not be encrypted") from exc
     if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
         raise ValueError("DPoP key must be an EC P-256 private key")
     return key
@@ -142,9 +146,26 @@ def env_device_key() -> Optional[ec.EllipticCurvePrivateKey]:
     return _load_private_key(pem) if pem else None
 
 
+@contextlib.contextmanager
+def override_device_key(api_key: str, key: Optional[ec.EllipticCurvePrivateKey]) -> Iterator[None]:
+    """Try ``key`` (or ``None`` for Bearer) for ``api_key`` before storing it."""
+    had_prev = api_key in _override_keys
+    prev = _override_keys.get(api_key)
+    _override_keys[api_key] = key
+    try:
+        yield
+    finally:
+        if had_prev:
+            _override_keys[api_key] = prev
+        else:
+            _override_keys.pop(api_key, None)
+
+
 def load_device_key(api_key: str) -> Optional[ec.EllipticCurvePrivateKey]:
     """The device key `api_key` is bound to, or ``PRIME_DPOP_KEY`` for a bound
     key used where the keychain isn't (CI); None for an unbound key."""
+    if api_key in _override_keys:
+        return _override_keys[api_key]
     env_key = env_device_key()
     if env_key:
         return env_key
@@ -176,8 +197,10 @@ class DPoPSigner:
         self.authorization = f"DPoP {access_token}"
 
     def __call__(self, request: httpx.Request) -> None:
-        if request.headers.get("Authorization") != self.authorization:
-            request.headers.pop("DPoP", None)
+        auth = request.headers.get("Authorization") or ""
+        if auth != self.authorization:
+            if not auth.startswith("DPoP "):
+                request.headers.pop("DPoP", None)
             return
         request.headers["DPoP"] = sign_proof(
             self.key, request.method, str(request.url), self.access_token

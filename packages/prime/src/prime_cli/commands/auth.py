@@ -197,6 +197,10 @@ def k8s_token(
     if not api_key:
         _fail("Not logged in. Run `prime login`.", EXIT_AUTH_EXPIRED)
     _check_key_binding(config.base_url, api_key, cluster)
+    try:
+        dpop.env_device_key()
+    except ValueError as e:
+        _fail(f"Invalid {dpop.DPOP_KEY_ENV_VAR}: {e}", EXIT_AUTH_EXPIRED)
 
     # Parsed here rather than through Click's envvar support, which (as of
     # Click 8.2) turns a flag on for any non-empty value, "0" included.
@@ -230,6 +234,8 @@ def k8s_token(
 
     try:
         response = _post_same_origin(url, api_key=api_key, params=params)
+    except ValueError as e:
+        _fail(f"Invalid device key: {e}", EXIT_AUTH_EXPIRED)
     except _CrossOriginRedirect as e:
         _fail(
             f"The Prime platform at {config.base_url} redirected to {e.target}; "

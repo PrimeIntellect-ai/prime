@@ -1383,6 +1383,7 @@ ENDED = {
     "status": "SUCCEEDED",
     "secret_names": ["HF_TOKEN", "GITHUB_TOKEN"],
     "launches": [{"n": 1, "ended_at": "2026-11-25T19:19:12Z", "ok": True, "version": "0.2.0"}],
+    "may_operate": True,
 }
 COMING_UP = {**ENDED, "status": "RUNNING", "restoring": True}
 
@@ -1472,7 +1473,7 @@ BOUND = {
 def test_a_registered_secret_is_left_to_the_platform(
     machine: Dict[str, Any], command: list, endpoint: str, rest: Dict[str, Any]
 ) -> None:
-    machine["reads"] = [{**BOUND, "may_operate": True}]
+    machine["reads"] = [BOUND]
     # Not asked for when it isn't set here.
     env = {**TEST_ENV, "GITHUB_TOKEN": "gh"}
     result = runner.invoke(app, ["pipelines", *command], env=env)
@@ -1640,7 +1641,7 @@ def test_run_from_forks_the_run_with_its_secrets_from_the_environment(
         ),
     )
     # Your own run: its names are the ones you gave it, so they are shown and not asked about.
-    machine["reads"] = [{**ENDED, "may_operate": True}]
+    machine["reads"] = [ENDED]
     env = {**TEST_ENV, "HF_TOKEN": "mine", "GITHUB_TOKEN": "also mine", "COLUMNS": "2000"}
     result = runner.invoke(app, ["pipelines", "run", "--from", "run1", "--run-package"], env=env)
     assert result.exit_code == 0, result.output
@@ -1717,12 +1718,19 @@ def teammates(monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
     return calls
 
 
+@pytest.fixture
+def terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Someone at a terminal, whose answers the test runner's input is."""
+    monkeypatch.setattr("prime_cli.commands.pipelines._can_ask", lambda: True)
+
+
 def _sent(calls: Dict[str, Any]) -> list:
     return [(body["run_package"], body["secrets"]) for _, body in calls["posts"]]
 
 
 @pytest.mark.parametrize("extra", [[], ["--run-package"]])
 @pytest.mark.parametrize("answer", ["n\n", ""])
+@pytest.mark.usefixtures("terminal")
 def test_a_fork_of_someone_elses_run_sends_nothing_until_its_secrets_are_agreed_to(
     teammates: Dict[str, Any], extra: list, answer: str
 ) -> None:
@@ -1735,6 +1743,7 @@ def test_a_fork_of_someone_elses_run_sends_nothing_until_its_secrets_are_agreed_
     assert teammates["posts"] == []
 
 
+@pytest.mark.usefixtures("terminal")
 def test_a_fork_not_agreed_to_was_never_sent_a_secret(teammates: Dict[str, Any]) -> None:
     result = runner.invoke(app, FORK, input="y\nn\n", env=FORK_ENV)
     assert result.exit_code == 0, result.output
@@ -1742,6 +1751,7 @@ def test_a_fork_not_agreed_to_was_never_sent_a_secret(teammates: Dict[str, Any])
     assert _sent(teammates) == [(False, {})]
 
 
+@pytest.mark.usefixtures("terminal")
 def test_a_fork_agreed_to_is_sent_the_secrets_after_the_agreement(
     teammates: Dict[str, Any],
 ) -> None:
@@ -1768,10 +1778,11 @@ def test_a_fork_of_a_personal_run_is_sent_its_secrets_at_once(teammates: Dict[st
     assert _sent(teammates) == [(False, SECRETS)]
 
 
+@pytest.mark.usefixtures("terminal")
 def test_a_fork_withholds_secrets_when_the_platform_does_not_say_whose_the_run_is(
     teammates: Dict[str, Any],
 ) -> None:
-    teammates["run"] = ENDED
+    del teammates["run"]["may_operate"]
     del teammates["pipeline"]["team_id"]
     result = runner.invoke(app, FORK, input="y\nn\n", env=FORK_ENV)
     assert "Give the fork your HF_TOKEN, GITHUB_TOKEN?" in _flat(result)
@@ -1786,11 +1797,33 @@ def test_naming_each_secret_agrees_to_it_without_being_asked(teammates: Dict[str
     assert _sent(teammates) == [(True, SECRETS)]
 
 
+@pytest.mark.usefixtures("terminal")
 def test_naming_some_secrets_still_asks_about_the_others(teammates: Dict[str, Any]) -> None:
     command = [*FORK, "--run-package", "--secret", "HF_TOKEN"]
     result = runner.invoke(app, command, input="n\n", env=FORK_ENV)
     assert "Give the fork your GITHUB_TOKEN?" in _flat(result)
     assert teammates["posts"] == []
+
+
+@pytest.mark.parametrize(
+    "named, missing",
+    [
+        ([], "--secret HF_TOKEN --secret GITHUB_TOKEN"),
+        (["--secret", "HF_TOKEN"], "--secret GITHUB_TOKEN"),
+    ],
+)
+@pytest.mark.parametrize("extra", [[], ["--run-package"], ["--run-package", "-o", "json"]])
+def test_a_piped_yes_does_not_agree_to_secrets_a_script_did_not_name(
+    teammates: Dict[str, Any], named: list, missing: str, extra: list
+) -> None:
+    result = runner.invoke(app, [*FORK, *extra, *named], input="y\ny\n", env=FORK_ENV)
+    assert result.exit_code == 1
+    text = _flat(result)
+    assert text.endswith(f"To give the fork these secrets, add {missing}")
+    assert "Give the fork your" not in text and "-value" not in text
+    assert teammates["posts"] == []
+    if "json" in extra:
+        assert result.stdout == ""
 
 
 def test_a_fork_refuses_a_secret_the_run_did_not_start_with(teammates: Dict[str, Any]) -> None:
@@ -1807,6 +1840,21 @@ def test_launch_of_someone_elses_ended_run_sends_no_secret(teammates: Dict[str, 
     text = _flat(result)
     assert "only the person who started this run can launch it again" in text
     assert "prime pipelines run --from run1" in text
+    assert teammates["posts"] == []
+
+
+@pytest.mark.parametrize("said", [{}, {"may_operate": None}])
+@pytest.mark.parametrize("hold", [[], ["--hold"]])
+def test_launch_sends_no_secret_when_the_platform_does_not_say_whose_the_run_is(
+    teammates: Dict[str, Any], said: Dict[str, Any], hold: list
+) -> None:
+    del teammates["run"]["may_operate"]
+    teammates["run"] |= said
+    result = runner.invoke(app, ["pipelines", "launch", "run1", *hold], env=FORK_ENV)
+    assert result.exit_code == 1
+    text = _flat(result)
+    assert "didn't say whether you started this run" in text
+    assert "HF_TOKEN, GITHUB_TOKEN" in text and "-value" not in text
     assert teammates["posts"] == []
 
 

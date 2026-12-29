@@ -573,10 +573,16 @@ def run(
     console.print(f"Follow it with: prime pipelines get {started['id']}")
 
 
+def _can_ask() -> bool:
+    """Whether someone is there to answer, not a pipe or a file."""
+    return sys.stdin.isatty()
+
+
 def _agree_to_secrets(run: dict[str, Any], agreed: List[str], as_json: bool) -> None:
     """Show the names of the secrets a fork of `run` takes from this environment, and ask about
     those not in `agreed` when someone else started the run: they chose the names, and the
-    package's code reads the values. Nothing is sent before the answer."""
+    package's code reads the values. Nothing is sent before the answer. Only a person at a
+    terminal is asked: a script names each secret, as a piped "y" agrees to names nobody read."""
     names = _inline_names(run)
     if unknown := [name for name in agreed if name not in names]:
         _fail(
@@ -598,6 +604,13 @@ def _agree_to_secrets(run: dict[str, Any], agreed: List[str], as_json: bool) -> 
         "[yellow]Someone else started this run and chose these names. The package's code can "
         "read their values.[/yellow]"
     )
+    if not _can_ask():
+        missing = " ".join(f"--secret {shlex.quote(name)}" for name in asked)
+        out.print(
+            "[red]Error:[/red] there is no terminal to ask on, so nothing was sent. To give the "
+            f"fork these secrets, add {escape(missing)}"
+        )
+        raise typer.Exit(1)
     options = " ".join(f"--secret {shlex.quote(name)}" for name in names)
     out.print(f"[dim]To agree without being asked, pass {escape(options)}.[/dim]")
     if not confirm_or_skip(f"Give the fork your {', '.join(asked)}?", False, err=as_json):
@@ -1043,6 +1056,13 @@ def launch_again(
                 ValueError(
                     "only the person who started this run can launch it again; to run a copy of "
                     f"it as yourself: {shlex.join(['prime', 'pipelines', 'run', '--from', run_id])}"
+                )
+            )
+        if found.get("may_operate") is not True and (names := _inline_names(found)):
+            _fail(
+                ValueError(
+                    "the platform didn't say whether you started this run, so your "
+                    f"{', '.join(names)} can't be sent to it. Nothing was sent"
                 )
             )
         secrets = _secrets_of(found, "its machine")

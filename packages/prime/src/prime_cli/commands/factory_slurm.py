@@ -408,6 +408,74 @@ def remove_member(
     )
 
 
+@app.command(name="add-ssh-key", no_args_is_help=True)
+def add_ssh_key(
+    cluster_id: str,
+    username: str,
+    ssh_key: str = typer.Option(..., "--ssh-key", help="Authorized SSH public key line."),
+    team: Optional[str] = TEAM_OPTION,
+) -> None:
+    """Add one SSH key to an existing member, without touching their other
+    keys or sudo access. Requires team admin.
+
+    Use this instead of remove-member + add-member when a member just
+    needs a second key (e.g. a new devbox): recreating the member resets
+    sudo to no, since add-member has no way to set it.
+    """
+    err_console = _stderr_console_for("table")
+    team_id = _resolve_team_id(team, err_console)
+    if not team_id:
+        return
+
+    try:
+        member = _client().add_ssh_key(team_id, cluster_id, username, ssh_key)
+        try:
+            parsed = FactorySlurmMember.model_validate(member)
+        except Exception as exc:
+            raise APIError("Slurm cluster API returned a malformed response body.") from exc
+    except APIError as e:
+        _plain_error(e, err_console)
+
+    console.print(
+        f"[green]Successfully added a key to {escape(username)} on {escape(cluster_id)}[/green]"
+    )
+    _print_member(parsed)
+
+
+@app.command(name="remove-ssh-key", no_args_is_help=True)
+def remove_ssh_key(
+    cluster_id: str,
+    username: str,
+    key_prefix: str,
+    team: Optional[str] = TEAM_OPTION,
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+) -> None:
+    """Remove one SSH key from a member by a prefix of its base64 blob (at
+    least 8 characters — see `prime factory slurm members` for the full
+    key). Requires team admin. Refuses to remove a member's last key; use
+    remove-member instead.
+    """
+    err_console = _stderr_console_for("table")
+    team_id = _resolve_team_id(team, err_console)
+    if not team_id:
+        return
+
+    if not confirm_or_skip(
+        f"Remove the key starting {key_prefix!r} from {username} on {cluster_id}?", yes
+    ):
+        console.print("Cancelled")
+        return
+
+    try:
+        _client().remove_ssh_key(team_id, cluster_id, username, key_prefix)
+    except (APIError, ValueError) as e:
+        _plain_error(e, err_console)
+
+    console.print(
+        f"[green]Successfully removed a key from {escape(username)} on {escape(cluster_id)}[/green]"
+    )
+
+
 RESIZE_JSON_HELP = json_output_help(
     ". = {numNodes, added[], removed[]}",
     "numNodes: new total node count after resize",

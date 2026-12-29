@@ -575,6 +575,9 @@ sandbox = sandbox_client.create(CreateSandboxRequest(
 ))
 sandbox_client.wait_for_creation(sandbox.id)
 
+# Change the timeout later; it is the total lifetime from the sandbox's start
+sandbox_client.update_timeout(sandbox.id, 2880)  # 48 hours
+
 # Start a long-running job in the background
 job = sandbox_client.start_background_job(
     sandbox.id,

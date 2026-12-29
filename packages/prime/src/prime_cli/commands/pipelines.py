@@ -5,6 +5,7 @@ import math
 import os
 import re
 import shlex
+import sys
 import tempfile
 import time
 import tomllib
@@ -789,6 +790,75 @@ def get(
         )
     for out in found.get("outputs") or []:
         console.print(f"Output: {escape(out['node'] + '/' + out['name'])} ({out['bytes']} bytes)")
+
+
+def _board(run_id: str, output: str, method: Optional[str] = None, args: str = "[]") -> None:
+    """Pass the board's JSON through unchanged, including its result envelope."""
+    try:
+        if output not in ("json", "pretty"):
+            raise ValueError("--output must be json or pretty")
+        if not _ID.fullmatch(run_id):
+            raise ValueError("Expected a run ID")
+        path = f"/pipelines/runs/{run_id}/board"
+        if method is None:
+            response = APIClient().get(f"{path}/calls")
+        else:
+            values = json.loads(sys.stdin.buffer.read() if args == "-" else args)
+            if not isinstance(values, list):
+                raise ValueError("--args must be a JSON array of positional arguments")
+            body = {"method": method, "args": values}
+            json.dumps(body, allow_nan=False)
+            response = APIClient().post(f"{path}/call", json=body, timeout=150)
+    except (APIError, ValueError) as error:
+        typer.echo(
+            json.dumps({"error": str(error), "status": getattr(error, "status_code", None)}),
+            err=True,
+        )
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(response, indent=2 if output == "pretty" else None))
+
+
+@app.command("calls")
+def calls(
+    run_id: str,
+    output: str = typer.Option("json", "--output", "-o", help="json or pretty"),
+) -> None:
+    """List the methods this key can call on this run, with their access classes.
+
+    Use 'describe RUN_ID METHOD' for positional argument schemas and 'call RUN_ID
+    pipeline' for the stage graph and job data schemas.
+    """
+    _board(run_id, output)
+
+
+@app.command("describe")
+def describe(
+    run_id: str,
+    method: str,
+    output: str = typer.Option("json", "--output", "-o", help="json or pretty"),
+) -> None:
+    """Show METHOD's description and ordered argument schemas, as this run defines them.
+
+    Requires a live run with 'describe' listed by 'prime pipelines calls'.
+    """
+    _board(run_id, output, "describe", json.dumps([method]))
+
+
+@app.command("call")
+def call(
+    run_id: str,
+    method: str,
+    args: str = typer.Option(
+        "[]", "--args", help="Positional JSON array, or - to read it from stdin."
+    ),
+    output: str = typer.Option("json", "--output", "-o", help="json or pretty"),
+) -> None:
+    """Invoke a method listed by 'prime pipelines calls RUN_ID'.
+
+    Example: prime pipelines call RUN_ID jobs --args '[{"status":"held"}]'.
+    Read 'job' before steering and pass its revision as the expected revision.
+    """
+    _board(run_id, output, method, args)
 
 
 def _control(run_id: str, control: dict[str, Any]) -> int:

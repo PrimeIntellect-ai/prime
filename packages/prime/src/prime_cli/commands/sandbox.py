@@ -2171,6 +2171,14 @@ def _bulk_delete_and_display(
         raise typer.Exit(1)
 
 
+def _parse_sandbox_ids(sandbox_ids: Optional[List[str]]) -> List[str]:
+    """Split space- or comma-separated sandbox IDs, dropping blanks and duplicates."""
+    parsed_ids = []
+    for id_string in sandbox_ids or []:
+        parsed_ids.extend(id.strip() for id in id_string.split(","))
+    return list(dict.fromkeys(id for id in parsed_ids if id))
+
+
 @app.command(no_args_is_help=True)
 def delete(
     sandbox_ids: Optional[List[str]] = typer.Argument(
@@ -2338,20 +2346,7 @@ def delete(
                 raise typer.Exit(1)
             return
 
-        parsed_ids = []
-        for id_string in sandbox_ids or []:
-            if "," in id_string:
-                parsed_ids.extend([id.strip() for id in id_string.split(",") if id.strip()])
-            else:
-                parsed_ids.append(id_string.strip())
-
-        cleaned_ids = []
-        seen = set()
-        for id in parsed_ids:
-            if id and id not in seen:
-                cleaned_ids.append(id)
-                seen.add(id)
-        sandbox_ids = cleaned_ids
+        sandbox_ids = _parse_sandbox_ids(sandbox_ids)
 
         if len(sandbox_ids) == 1:
             sandbox_id = sandbox_ids[0]
@@ -2722,6 +2717,50 @@ def pause(
 def resume(sandbox_id: str) -> None:
     """Resume a paused VM sandbox on the node that holds it."""
     _request_pause_or_resume(sandbox_id, resume=True)
+
+
+@app.command("set-timeout", no_args_is_help=True)
+def set_timeout(
+    sandbox_ids: List[str] = typer.Argument(
+        ..., help="Sandbox ID(s) to update (space or comma-separated)"
+    ),
+    timeout_minutes: int = typer.Option(
+        ...,
+        "--timeout-minutes",
+        "-t",
+        help="New total lifetime in minutes, counted from the sandbox's start",
+    ),
+) -> None:
+    """Change the timeout of existing VM sandboxes.
+
+    The timeout is the total lifetime from when the sandbox started, not extra
+    time from now. A timeout whose deadline has already passed is rejected.
+    """
+    client = SandboxClient(APIClient())
+    failed = False
+    for sandbox_id in _parse_sandbox_ids(sandbox_ids):
+        try:
+            sandbox = client.update_timeout(sandbox_id, timeout_minutes)
+        except APIError as exc:
+            console.print(
+                f"[red]Failed to update {escape(sandbox_id)}:[/red] "
+                f"{escape(_format_api_error_detail(exc))}"
+            )
+            failed = True
+            continue
+        if sandbox.timeout_minutes < 1:
+            expiry = "no deadline"
+        elif sandbox.started_at is None:
+            expiry = "counts down once the sandbox is running"
+        else:
+            deadline = to_utc(sandbox.started_at) + timedelta(minutes=sandbox.timeout_minutes)
+            expiry = f"expires at {iso_timestamp(deadline)}"
+        console.print(
+            f"[green]Updated {escape(sandbox_id)}[/green]: timeout "
+            f"{sandbox.timeout_minutes}m, {expiry}"
+        )
+    if failed:
+        raise typer.Exit(1)
 
 
 @app.command(no_args_is_help=True)

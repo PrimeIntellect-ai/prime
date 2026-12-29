@@ -479,8 +479,22 @@ class _AsyncPollLeaseRegistry:
             await changed.wait()
 
 
-@functools.lru_cache(maxsize=1)
+_PEM_CERT_MARKER = b"-----BEGIN CERTIFICATE-----"
+
+
 def _ca_bundle() -> bytes:
+    """Resolve the PEM CA bundle for pyqwest transports.
+
+    Honors SSL_CERT_FILE (replacing certifi and failing closed when missing or
+    containing no PEM certificates) and falls back to certifi.where() when unset.
+    """
+    cert_file = os.environ.get("SSL_CERT_FILE")
+    if cert_file:
+        with open(cert_file, "rb") as ca_file:
+            data = ca_file.read()
+        if _PEM_CERT_MARKER not in data:
+            raise ValueError(f"SSL_CERT_FILE did not contain any PEM certificates: {cert_file}")
+        return data
     with open(certifi.where(), "rb") as ca_file:
         return ca_file.read()
 
@@ -628,8 +642,8 @@ def _plaintext_transport() -> HTTPTransport:
     # conduitd authorizes every new LAN connection with a gateway round trip,
     # so idle connections stay pooled as long as direct LAN keeps them.
     # A bare HTTPTransport carries no trust roots on some pyqwest versions
-    # (only the default singleton does), so pass certifi's bundle explicitly:
-    # a process that fell back from the LAN reconnects through the gateway.
+    # (only the default singleton does), so pass the resolved CA bundle
+    # explicitly: a process that fell back from the LAN reconnects through the gateway.
     return HTTPTransport(
         tls_ca_cert=_ca_bundle(),
         tcp_keepalive_interval=_PLAINTEXT_TCP_KEEPALIVE_SECONDS,
@@ -3451,6 +3465,19 @@ class SandboxClient:
             )
         return PausedSandbox.model_validate(response)
 
+    def update_timeout(self, sandbox_id: str, timeout_minutes: int) -> Sandbox:
+        """Set the lifetime of an existing VM sandbox to ``timeout_minutes``.
+
+        The value is the total lifetime counted from the sandbox's start, not
+        additional time from now, and follows the same rules as ``create``. The
+        backend rejects a value whose deadline has already passed."""
+        response = self.client.request(
+            "PUT",
+            f"/sandbox/{sandbox_id}/timeout",
+            json={"timeout_minutes": timeout_minutes},
+        )
+        return Sandbox.model_validate(response)
+
     def resume(self, sandbox_id: str) -> Sandbox:
         """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously
         (``wait_for_resume`` waits for it)."""
@@ -6069,6 +6096,19 @@ class AsyncSandboxClient:
                 "POST", f"/sandbox/{sandbox_id}/pause", idempotent_post=True
             )
         return PausedSandbox.model_validate(response)
+
+    async def update_timeout(self, sandbox_id: str, timeout_minutes: int) -> Sandbox:
+        """Set the lifetime of an existing VM sandbox to ``timeout_minutes``.
+
+        The value is the total lifetime counted from the sandbox's start, not
+        additional time from now, and follows the same rules as ``create``. The
+        backend rejects a value whose deadline has already passed."""
+        response = await self.client.request(
+            "PUT",
+            f"/sandbox/{sandbox_id}/timeout",
+            json={"timeout_minutes": timeout_minutes},
+        )
+        return Sandbox.model_validate(response)
 
     async def resume(self, sandbox_id: str) -> Sandbox:
         """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously

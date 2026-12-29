@@ -594,6 +594,9 @@ type = "http"
 localIP = "{self.local_addr}"
 localPort = {self.local_port}
 subdomain = "{self._tunnel_info.tunnel_id}"
+# Compresses traffic between the tunnel server and this client. The server
+# follows what the client asks for, so this is where it is turned on.
+transport.useCompression = true
 """
 
         # Write to config directory

@@ -56,6 +56,33 @@ def api(monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
     return calls
 
 
+def test_board_commands_pass_through_unknown_methods_and_json(api: Dict[str, Any]) -> None:
+    path = "/pipelines/runs/run1/board"
+    listed = runner.invoke(app, ["pipelines", "calls", "run1"], env=TEST_ENV)
+    assert json.loads(listed.stdout) == RUN and api["get"] == path + "/calls"
+    described = runner.invoke(app, ["pipelines", "describe", "run1", "futureMethod"], env=TEST_ENV)
+    assert json.loads(described.stdout) == RUN
+    assert api["post"] == (path + "/call", {"method": "describe", "args": ["futureMethod"]})
+    args = ["012", None, True, {"nested": [1, "[red]café[/red]"]}]
+    cmd = ["pipelines", "call", "run1", "futureMethod", "--args"]
+    payload = json.dumps(args, ensure_ascii=False)
+    for value in (payload, "-"):
+        result = CliRunner(charset="cp1252").invoke(
+            app, cmd + [value], input=payload.encode(), env=TEST_ENV
+        )
+        assert json.loads(result.stdout) == RUN
+        assert api["post"] == (path + "/call", {"method": "futureMethod", "args": args})
+
+
+def test_board_rejects_non_array_and_non_finite_arguments_locally(api: Dict[str, Any]) -> None:
+    for args in ("{}", "[NaN]", "[1e999]", "bad"):
+        result = runner.invoke(
+            app, ["pipelines", "call", "run1", "jobs", "--args", args], env=TEST_ENV
+        )
+        assert result.exit_code == 1 and json.loads(result.stderr)["error"]
+        assert not api
+
+
 def test_run_submits_the_package_with_the_secrets_it_names(api: Dict[str, Any]) -> None:
     env = {**TEST_ENV, "GITHUB_TOKEN": "gh"}
     result = runner.invoke(
@@ -360,6 +387,9 @@ def test_the_group_is_these_commands(api: Dict[str, Any]) -> None:
         "list",
         "runs",
         "get",
+        "calls",
+        "describe",
+        "call",
         "reply",
         "launch",
         "outputs",
@@ -1416,6 +1446,48 @@ def test_launch_names_the_secrets_that_are_missing_and_sends_nothing(
     result = runner.invoke(app, ["pipelines", "launch", "run1"], env={**TEST_ENV, "HF_TOKEN": "hf"})
     assert result.exit_code == 1
     assert "set GITHUB_TOKEN in your environment" in _flat(result)
+    assert machine["posts"] == []
+
+
+# A run with one registered secret bound to it, and one given from its starter's environment.
+BOUND = {
+    **ENDED,
+    "secret_bindings": [
+        {"name": "HF_TOKEN", "source": "account", "secret_id": "s1", "environment_id": None}
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "command, endpoint, rest",
+    [
+        (["launch", "run1", "--hold"], "/pipelines/runs/run1/up", {}),
+        (
+            ["run", "--from", "run1", "--run-package"],
+            "/pipelines/runs/run1/fork",
+            {"run_package": True},
+        ),
+    ],
+)
+def test_a_registered_secret_is_left_to_the_platform(
+    machine: Dict[str, Any], command: list, endpoint: str, rest: Dict[str, Any]
+) -> None:
+    machine["reads"] = [BOUND]
+    # Not asked for when it isn't set here.
+    env = {**TEST_ENV, "GITHUB_TOKEN": "gh"}
+    result = runner.invoke(app, ["pipelines", *command], env=env)
+    assert result.exit_code == 0, result.output
+    # And not sent when it is: a value given inline would replace the registered one.
+    result = runner.invoke(app, ["pipelines", *command], env={**env, "HF_TOKEN": "other"})
+    assert result.exit_code == 0, result.output
+    assert machine["posts"] == [(endpoint, {"secrets": {"GITHUB_TOKEN": "gh"}, **rest})] * 2
+
+
+def test_a_run_with_registered_secrets_still_asks_for_the_others(machine: Dict[str, Any]) -> None:
+    machine["reads"] = [BOUND]
+    result = runner.invoke(app, ["pipelines", "launch", "run1"], env=TEST_ENV)
+    assert result.exit_code == 1
+    assert "set GITHUB_TOKEN in your environment: the run started with it" in _flat(result)
     assert machine["posts"] == []
 
 

@@ -159,8 +159,8 @@ class BillingClient:
     ) -> List[BillingReportItem]:
         """Fetch every line item in the range, oldest ``period_end`` first.
 
-        The API pages in id order. If a line still shows up twice, only the
-        copy from the later page is kept.
+        A line billed again while the export runs can reappear on a later
+        page with its new total; only that later copy is kept.
         """
         items: Dict[str, BillingReportItem] = {}
         for page in self.iter_report(

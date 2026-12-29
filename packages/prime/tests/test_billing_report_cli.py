@@ -313,7 +313,8 @@ def test_report_follows_next_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_report_keeps_newest_copy_of_rebilled_line(monkeypatch: pytest.MonkeyPatch) -> None:
-    """If a line appears on two pages, keep the later page's copy."""
+    """A line billed again mid-export reappears on a later page; keep only
+    that newer copy."""
     _mock_pages(
         monkeypatch,
         {
@@ -339,7 +340,7 @@ def test_report_keeps_newest_copy_of_rebilled_line(monkeypatch: pytest.MonkeyPat
 
 
 def test_report_sorts_lines_by_period_end(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The API pages in id order; the report reads oldest billing first."""
+    """Lines are listed oldest billing first, whatever order pages arrive in."""
     _mock_pages(
         monkeypatch,
         {

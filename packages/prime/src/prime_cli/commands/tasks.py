@@ -615,11 +615,14 @@ def edit(
         if dry_run and (describing or not labelling):
             raise TaskFolderError("--dry-run is for --label and --remove-label")
         result: dict = {}
+        planned: List[dict] = []
         if describing:
             ref = refs[0]
             if labelling:
                 # A refusal of the labels comes before the other change.
-                _edit_labels(client, refs, labels or [], remove_labels or [], True)
+                planned = _edit_labels(client, refs, labels or [], remove_labels or [], True)[
+                    "changes"
+                ]
             changes: dict = {}
             if description is not None:
                 changes["description"] = description or None
@@ -636,8 +639,9 @@ def edit(
                 client, refs, labels or [], remove_labels or [], dry_run
             )
             if describing:
-                # The answer to the first change has the labels from before this one.
-                for change in result["labels"]["changes"]:
+                # The answer to the first change has the labels from before this one. And if
+                # the answer to this one was lost, asking again changed nothing more.
+                for change in planned + result["labels"]["changes"]:
                     result["task"]["labels"] = change["after"]
     if output == "json":
         output_data_as_json(result, console)

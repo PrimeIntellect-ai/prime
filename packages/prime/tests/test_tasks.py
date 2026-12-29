@@ -565,6 +565,25 @@ def test_the_json_of_a_combined_edit_has_the_labels_it_set(hub):
     assert edited["task"]["labels"] == edited["labels"]["changes"][0]["after"] == ["ci"]
 
 
+def test_a_combined_edit_whose_label_answer_was_lost_still_has_the_labels(hub):
+    make("hello")
+    run_tasks("push", "hello", "--label", "old")
+    lost = []
+
+    def intercept(request):
+        if request.method != "PATCH" or lost or "/hub/" not in request.url.path:
+            return None
+        body = json.loads(request.content)
+        if body.get("dry_run") is not False:
+            return None
+        lost.append(hub._labels("research", body))
+        raise httpx.ReadTimeout("gone")
+
+    hub.intercept = intercept
+    edited = tasks_json("edit", "hello", "--description", "d", "--label", "ci")
+    assert lost and edited["task"]["labels"] == ["ci", "old"]
+
+
 def test_archive_and_restore(hub):
     make("all", 2)
     run_tasks("push", "all", "--taskset", "my-set")

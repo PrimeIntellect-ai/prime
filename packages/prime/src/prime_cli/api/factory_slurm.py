@@ -1,10 +1,22 @@
 """Slurm deployment roster API client (factory `slurm` subcommand)."""
 
+import re
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from prime_cli.core import APIClient, APIError
+
+# After the standard->url-safe base64 translation below, only these
+# characters are ever valid, with 0-2 trailing "=" padding chars (RSA
+# and ECDSA blobs routinely end in "=" or "=="; this pattern is passed
+# the prefix exactly as it appears in a key line, which may be the
+# whole blob). A prefix outside this set — notably a bare "." or
+# ".." — is not just a malformed blob match: as a URL path segment it
+# is a dot-segment, which RFC 3986 normalization collapses away.
+# "ssh-keys/.." resolves to the member's own delete route, so this
+# check rejects it before the request is ever built, not after.
+_URL_SAFE_BASE64_PREFIX = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 
 
 class FactorySlurmCluster(BaseModel):
@@ -120,6 +132,56 @@ class FactorySlurmClient:
 
     def remove_member(self, team_id: str, cluster_id: str, username: str) -> None:
         self.client.delete(f"/slurm-clusters/{team_id}/{cluster_id}/members/{username}")
+
+    def add_ssh_key(
+        self, team_id: str, cluster_id: str, username: str, ssh_authorized_key: str
+    ) -> Dict[str, Any]:
+        """Add one SSH key to an already-existing member, without touching
+        their other keys or their `sudo` flag.
+
+        Platform API: POST /slurm-clusters/{team_id}/{job_id}/members/{username}/ssh-keys
+        Contract: github.com/PrimeIntellect-ai/platform PR #10358
+
+        Raises:
+            APIError: 404 cluster/member not found; 400 malformed or
+                      multi-line key; 403 not a team admin.
+        """
+        body = {"sshAuthorizedKey": ssh_authorized_key}
+        try:
+            return self.client.post(
+                f"/slurm-clusters/{team_id}/{cluster_id}/members/{username}/ssh-keys", json=body
+            )
+        except ValueError as exc:
+            raise APIError("Slurm cluster API returned a malformed response body.") from exc
+
+    def remove_ssh_key(self, team_id: str, cluster_id: str, username: str, key_prefix: str) -> None:
+        """Remove one SSH key from a member by a prefix of its base64 blob
+        (the second field of the `ssh-ed25519 AAAA...` line, exactly as
+        `members` displays it — at least 8 characters to disambiguate).
+
+        Platform API:
+        DELETE /slurm-clusters/{team_id}/{job_id}/members/{username}/ssh-keys/{key_prefix}
+        Contract: github.com/PrimeIntellect-ai/platform PR #10358
+
+        The server's path segment is the RFC 4648 §5 URL-safe alphabet
+        (`-`/`_` instead of standard base64's `+`/`/`); SSH key blobs are
+        plain standard base64, so this translates before building the URL —
+        callers pass the prefix exactly as it appears in a key line.
+
+        Raises:
+            APIError: 404 member or no match; 400 prefix too short (<8
+                      chars), ambiguous (matches >1 key), or would remove
+                      the member's last key; 403 not a team admin.
+        """
+        url_safe_prefix = key_prefix.strip().replace("+", "-").replace("/", "_")
+        if not _URL_SAFE_BASE64_PREFIX.match(url_safe_prefix):
+            raise APIError(
+                f"'{key_prefix}' is not a valid SSH key prefix — a base64 key blob only "
+                "contains letters, digits, '+', and '/' (or their URL-safe '-'/'_' forms)."
+            )
+        self.client.delete(
+            f"/slurm-clusters/{team_id}/{cluster_id}/members/{username}/ssh-keys/{url_safe_prefix}"
+        )
 
     def resize_cluster(
         self, team_id: str, cluster_id: str, num_nodes: int, timeout: Optional[float] = None

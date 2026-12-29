@@ -355,6 +355,171 @@ def test_slurm_remove_member_confirms_and_calls(monkeypatch: pytest.MonkeyPatch)
     assert dummy.calls[0]["endpoint"] == "/slurm-clusters/team-123/job-123/members/carol"
 
 
+def test_slurm_add_ssh_key_body_shape_and_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _PostClient:
+        def __init__(self) -> None:
+            self.post_calls: List[Dict[str, Any]] = []
+
+        def post(self, endpoint, json=None):
+            self.post_calls.append({"endpoint": endpoint, "json": json})
+            # A real add-ssh-key response is the full updated member (every
+            # key, including pre-existing ones) — never just the one posted.
+            return _member(
+                "dave",
+                sudo=True,
+                sshAuthorizedKeys=["ssh-ed25519 OLD old-key", "ssh-ed25519 NEW dave-devbox"],
+            )
+
+    dummy = _PostClient()
+    monkeypatch.setattr("prime_cli.commands.factory_slurm.APIClient", lambda: dummy)
+    monkeypatch.setattr("prime_cli.commands.factory_slurm.Config", lambda: _StubConfig("team-123"))
+    monkeypatch.setattr("prime_cli.main.check_for_update", lambda: (False, None))
+
+    result = runner.invoke(
+        app,
+        [
+            "factory",
+            "slurm",
+            "add-ssh-key",
+            "job-123",
+            "dave",
+            "--ssh-key",
+            "ssh-ed25519 NEW dave-devbox",
+        ],
+        env=TEST_ENV,
+    )
+    output = strip_ansi(result.output)
+    assert result.exit_code == 0, result.output
+    assert "Successfully added a key to dave" in output
+    assert (
+        dummy.post_calls[0]["endpoint"] == "/slurm-clusters/team-123/job-123/members/dave/ssh-keys"
+    )
+    assert dummy.post_calls[0]["json"] == {"sshAuthorizedKey": "ssh-ed25519 NEW dave-devbox"}
+    # Sudo and the pre-existing key survive — this command never touches
+    # either (the bug it exists to avoid: a remove+recreate silently
+    # resets sudo to no).
+    assert "Sudo: yes" in output
+    assert "ssh-ed25519 OLD old-key" in output
+
+
+def test_slurm_add_ssh_key_malformed_response_is_clean_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _BadPostClient:
+        def post(self, endpoint, json=None):
+            return {"unexpected": "shape"}
+
+    monkeypatch.setattr("prime_cli.commands.factory_slurm.APIClient", lambda: _BadPostClient())
+    monkeypatch.setattr("prime_cli.commands.factory_slurm.Config", lambda: _StubConfig("team-123"))
+    monkeypatch.setattr("prime_cli.main.check_for_update", lambda: (False, None))
+
+    result = runner.invoke(
+        app,
+        ["factory", "slurm", "add-ssh-key", "job-123", "dave", "--ssh-key", "key"],
+        env=TEST_ENV,
+    )
+    output = strip_ansi(result.output)
+    assert result.exit_code == 1, result.output
+    assert "Error" in output
+    assert "ValidationError" not in result.output
+
+
+def test_slurm_remove_ssh_key_confirms_and_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    dummy = _install(monkeypatch)
+
+    skipped = runner.invoke(
+        app,
+        ["factory", "slurm", "remove-ssh-key", "job-123", "carol", "AAAAC3xx"],
+        env=TEST_ENV,
+        input="n\n",
+    )
+    assert skipped.exit_code == 0, skipped.output
+    assert "Cancelled" in strip_ansi(skipped.output)
+    assert not dummy.calls
+
+    result = runner.invoke(
+        app,
+        ["factory", "slurm", "remove-ssh-key", "job-123", "carol", "AAAAC3xx", "--yes"],
+        env=TEST_ENV,
+    )
+    output = strip_ansi(result.output)
+    assert result.exit_code == 0, result.output
+    assert "Successfully removed a key from carol" in output
+    assert (
+        dummy.calls[0]["endpoint"]
+        == "/slurm-clusters/team-123/job-123/members/carol/ssh-keys/AAAAC3xx"
+    )
+
+
+def test_slurm_remove_ssh_key_translates_to_url_safe_base64(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Key blobs are standard base64 (may contain + and /); the server's
+    # path segment is the RFC 4648 §5 url-safe alphabet. Users paste the
+    # prefix exactly as it appears in the key line, so the CLI — not the
+    # person — does the translation.
+    dummy = _install(monkeypatch)
+
+    runner.invoke(
+        app,
+        ["factory", "slurm", "remove-ssh-key", "job-123", "carol", "ab+c/d", "--yes"],
+        env=TEST_ENV,
+    )
+    assert (
+        dummy.calls[0]["endpoint"]
+        == "/slurm-clusters/team-123/job-123/members/carol/ssh-keys/ab-c_d"
+    )
+
+
+@pytest.mark.parametrize("prefix", ["..", "../..", ".", "a/../b"])
+def test_slurm_remove_ssh_key_rejects_dot_segment_prefix(
+    monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    # A prefix that is (or contains) a dot segment would, as a URL path
+    # segment, get normalized away — "ssh-keys/.." resolves to the
+    # member's own delete route, removing the whole member instead of
+    # one key. Reject before the request is ever built, never send it.
+    dummy = _install(monkeypatch)
+
+    result = runner.invoke(
+        app,
+        ["factory", "slurm", "remove-ssh-key", "job-123", "carol", prefix, "--yes"],
+        env=TEST_ENV,
+    )
+    output = strip_ansi(result.output)
+    assert result.exit_code == 1, result.output
+    assert "not a valid SSH key prefix" in output
+    assert not dummy.calls
+
+
+@pytest.mark.parametrize(
+    "prefix,expected",
+    [
+        ("AAAAB3NzaC1yc2EAAAADAQABAAABgQC7x==", "AAAAB3NzaC1yc2EAAAADAQABAAABgQC7x=="),
+        ("AAAAB3NzaC1yc2EAAAADAQABAAABgQC7x=", "AAAAB3NzaC1yc2EAAAADAQABAAABgQC7x="),
+        ("ab+c/d==", "ab-c_d=="),
+    ],
+)
+def test_slurm_remove_ssh_key_accepts_padded_blob(
+    monkeypatch: pytest.MonkeyPatch, prefix: str, expected: str
+) -> None:
+    # RSA/ECDSA blobs routinely end in base64 padding ("=" or "=="), and
+    # this command's own docstring says to paste the prefix exactly as
+    # it appears in the key line — which may be the whole blob.
+    dummy = _install(monkeypatch)
+
+    result = runner.invoke(
+        app,
+        ["factory", "slurm", "remove-ssh-key", "job-123", "carol", prefix, "--yes"],
+        env=TEST_ENV,
+    )
+    assert result.exit_code == 0, result.output
+    assert (
+        dummy.calls[0]["endpoint"]
+        == f"/slurm-clusters/team-123/job-123/members/carol/ssh-keys/{expected}"
+    )
+
+
 def test_slurm_escaping_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
     # Rich markup in cluster names, statuses, usernames, and key lines must
     # never crash rendering or be interpreted as markup.

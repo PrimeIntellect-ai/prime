@@ -157,19 +157,18 @@ class BillingClient:
         page_size: int = REPORT_PAGE_SIZE,
         on_page: Optional[Callable[[BillingReportPage], None]] = None,
     ) -> List[BillingReportItem]:
-        """Fetch every line item in the range, oldest first.
+        """Fetch every line item in the range, oldest ``period_end`` first.
 
-        A line billed again while the export runs moves to a later page;
-        only its newest copy is kept.
+        The API pages in id order. If a line still shows up twice, only the
+        copy from the later page is kept.
         """
         items: Dict[str, BillingReportItem] = {}
         for page in self.iter_report(
             start, end, team_id=team_id, page_size=page_size, on_page=on_page
         ):
             for item in page.items:
-                items.pop(item.id, None)
                 items[item.id] = item
-        return list(items.values())
+        return sorted(items.values(), key=lambda item: (item.period_end, item.id))
 
 
 def _format_error(prefix: str, exc: Exception) -> str:

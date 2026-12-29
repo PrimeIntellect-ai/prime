@@ -313,8 +313,7 @@ def test_report_follows_next_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_report_keeps_newest_copy_of_rebilled_line(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A line billed again mid-export reappears on a later page; keep only
-    the newest copy, in its new position."""
+    """If a line appears on two pages, keep the later page's copy."""
     _mock_pages(
         monkeypatch,
         {
@@ -336,6 +335,32 @@ def test_report_keeps_newest_copy_of_rebilled_line(monkeypatch: pytest.MonkeyPat
     assert [(r["resource_id"], r["amount_usd"]) for r in rows] == [
         ("pod_b2", 1.25),
         ("pod_b1", 2.0),
+    ]
+
+
+def test_report_sorts_lines_by_period_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The API pages in id order; the report reads oldest billing first."""
+    _mock_pages(
+        monkeypatch,
+        {
+            None: _page(
+                [
+                    _item("b1", "2026-12-05T00:00:00"),
+                    _item("b2", "2026-12-02T00:00:00"),
+                ],
+                next_cursor="c1",
+            ),
+            "c1": _page([_item("b3", "2026-12-03T00:00:00")]),
+        },
+    )
+
+    result = _invoke([*RANGE, "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert [row["resource_id"] for row in json.loads(result.stdout)] == [
+        "pod_b2",
+        "pod_b3",
+        "pod_b1",
     ]
 
 

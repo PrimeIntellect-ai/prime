@@ -38,8 +38,9 @@ def check_task_name(name: str) -> str:
 
 
 def comparable_name(name: str) -> str:
-    """The form the Hub compares two of an owner's names in: `My_Task`, `my.task` and
-    `my-task` are one name. A taskset's name is always in this form."""
+    """The form the Hub compares a task's name with a taskset's or a package's in: a task
+    `My_Set` or `my.set` keeps its owner from having a taskset `my-set`. Two tasks are
+    compared as written. A taskset's name is always in this form."""
     return re.sub(r"[-_.]+", "-", name).lower()
 
 

@@ -636,9 +636,9 @@ def edit(
                 client, refs, labels or [], remove_labels or [], dry_run
             )
             if describing:
-                # Read again: the answer to the first change has the labels from before.
-                task = client.tasks.get(refs[0].owner, refs[0].name)
-                result["task"] = task.model_dump(mode="json")
+                # The answer to the first change has the labels from before this one.
+                for change in result["labels"]["changes"]:
+                    result["task"]["labels"] = change["after"]
     if output == "json":
         output_data_as_json(result, console)
         return

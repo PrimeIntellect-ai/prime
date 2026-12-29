@@ -173,7 +173,7 @@ def test_push_many_into_a_taskset(hub):
 
 @pytest.mark.parametrize("task", ["my-set", "My_Set", "my.set", "MY-_.set"])
 def test_a_push_whose_own_task_has_the_tasksets_name_uploads_nothing(hub, task):
-    # The Hub takes all of these for one name.
+    # Under one owner, the Hub lets none of these be a task beside a taskset `my-set`.
     make(f"named/{task}")
     make("my-set")
     for push in (["push", f"named/{task}"], ["push", "my-set", "--name", task]):
@@ -552,6 +552,12 @@ def test_the_json_of_a_combined_edit_has_the_labels_it_set(hub):
     make("hello")
     run_tasks("push", "hello", "--label", "old")
     edit = ["--description", "Updated", "--label", "ci", "--remove-label", "old"]
+    # Nothing is read once the task is changed, so nothing can fail after it.
+    hub.intercept = lambda request: (
+        fake_hub.error(500, "internal_error")
+        if request.method == "GET" and "/hub/" in request.url.path
+        else None
+    )
 
     edited = tasks_json("edit", "hello", "--name", "renamed", *edit)
 

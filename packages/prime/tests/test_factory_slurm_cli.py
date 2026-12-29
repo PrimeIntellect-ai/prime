@@ -492,6 +492,34 @@ def test_slurm_remove_ssh_key_rejects_dot_segment_prefix(
     assert not dummy.calls
 
 
+@pytest.mark.parametrize(
+    "prefix,expected",
+    [
+        ("AAAAB3NzaC1yc2EAAAADAQABAAABgQC7x==", "AAAAB3NzaC1yc2EAAAADAQABAAABgQC7x=="),
+        ("AAAAB3NzaC1yc2EAAAADAQABAAABgQC7x=", "AAAAB3NzaC1yc2EAAAADAQABAAABgQC7x="),
+        ("ab+c/d==", "ab-c_d=="),
+    ],
+)
+def test_slurm_remove_ssh_key_accepts_padded_blob(
+    monkeypatch: pytest.MonkeyPatch, prefix: str, expected: str
+) -> None:
+    # RSA/ECDSA blobs routinely end in base64 padding ("=" or "=="), and
+    # this command's own docstring says to paste the prefix exactly as
+    # it appears in the key line — which may be the whole blob.
+    dummy = _install(monkeypatch)
+
+    result = runner.invoke(
+        app,
+        ["factory", "slurm", "remove-ssh-key", "job-123", "carol", prefix, "--yes"],
+        env=TEST_ENV,
+    )
+    assert result.exit_code == 0, result.output
+    assert (
+        dummy.calls[0]["endpoint"]
+        == f"/slurm-clusters/team-123/job-123/members/carol/ssh-keys/{expected}"
+    )
+
+
 def test_slurm_escaping_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
     # Rich markup in cluster names, statuses, usernames, and key lines must
     # never crash rendering or be interpreted as markup.

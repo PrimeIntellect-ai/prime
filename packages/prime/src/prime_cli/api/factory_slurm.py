@@ -8,12 +8,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from prime_cli.core import APIClient, APIError
 
 # After the standard->url-safe base64 translation below, only these
-# characters are ever valid. A prefix outside this set — notably a bare
-# "." or ".." — is not just a malformed blob match: as a URL path
-# segment it is a dot-segment, which RFC 3986 normalization collapses
-# away. "ssh-keys/.." resolves to the member's own delete route, so this
+# characters are ever valid, with 0-2 trailing "=" padding chars (RSA
+# and ECDSA blobs routinely end in "=" or "=="; this pattern is passed
+# the prefix exactly as it appears in a key line, which may be the
+# whole blob). A prefix outside this set — notably a bare "." or
+# ".." — is not just a malformed blob match: as a URL path segment it
+# is a dot-segment, which RFC 3986 normalization collapses away.
+# "ssh-keys/.." resolves to the member's own delete route, so this
 # check rejects it before the request is ever built, not after.
-_URL_SAFE_BASE64_PREFIX = re.compile(r"^[A-Za-z0-9_-]+$")
+_URL_SAFE_BASE64_PREFIX = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 
 
 class FactorySlurmCluster(BaseModel):

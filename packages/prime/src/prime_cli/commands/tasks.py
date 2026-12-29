@@ -6,7 +6,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, List, Optional, Set, Tuple
 
 import typer
-from prime_hub import (
+from rich.markup import escape
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
+
+from prime_cli.hub import (
     HubClient,
     HubError,
     MembersResult,
@@ -20,10 +23,8 @@ from prime_hub import (
     parse_many,
     task_name,
 )
-from prime_hub.client import MAX_PER_EDIT
-from prime_hub.refs import check_taskset_name
-from rich.markup import escape
-from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
+from prime_cli.hub.client import MAX_PER_EDIT
+from prime_cli.hub.refs import check_taskset_name
 
 from ..client import APIClient, APIError
 from ..core import Config

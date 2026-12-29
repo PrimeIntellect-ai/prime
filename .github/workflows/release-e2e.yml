@@ -9,7 +9,6 @@ on:
     paths:
       - "packages/prime/**"
       - "packages/prime-evals/**"
-      - "packages/prime-hub/**"
       - "packages/prime-sandboxes/**"
       - "packages/prime-traces/**"
       - "packages/prime-tunnel/**"

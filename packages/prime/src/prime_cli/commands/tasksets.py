@@ -4,13 +4,14 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 import typer
-from prime_hub import (
+from rich.markup import escape
+
+from prime_cli.hub import (
     NotFoundError,
     PrimeHubError,
     TaskFolderError,
 )
-from prime_hub.refs import check_taskset_name
-from rich.markup import escape
+from prime_cli.hub.refs import check_taskset_name
 
 from ..utils import (
     PlainTyper,

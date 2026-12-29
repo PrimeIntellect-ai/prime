@@ -3,7 +3,10 @@
 from datetime import datetime
 from typing import List, Optional, Sequence
 
-from prime_hub import (
+from rich.markup import escape
+from rich.table import Table
+
+from prime_cli.hub import (
     ManifestTask,
     Task,
     TaskDetail,
@@ -13,8 +16,6 @@ from prime_hub import (
     TasksetRelease,
     TransferReport,
 )
-from rich.markup import escape
-from rich.table import Table
 
 from ..utils import build_table, get_console, human_age
 

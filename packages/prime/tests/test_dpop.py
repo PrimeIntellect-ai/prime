@@ -55,6 +55,8 @@ def _verified(proof: str) -> tuple[dict, dict]:
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv(dpop.DPOP_KEY_ENV_VAR, raising=False)
+    monkeypatch.delenv("PRIME_API_KEY", raising=False)
+    monkeypatch.delenv("PRIME_BASE_URL", raising=False)
     return tmp_path
 
 

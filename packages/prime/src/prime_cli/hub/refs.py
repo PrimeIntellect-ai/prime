@@ -37,6 +37,12 @@ def check_task_name(name: str) -> str:
     return name
 
 
+def comparable_name(name: str) -> str:
+    """The form the Hub compares two of an owner's names in: `My_Task`, `my.task` and
+    `my-task` are one name. A taskset's name is always in this form."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 def check_taskset_name(name: str) -> str:
     if _TASKSET_NAME.fullmatch(name) is None or "--" in name:
         raise TaskFolderError(

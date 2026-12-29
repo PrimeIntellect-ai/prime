@@ -171,15 +171,40 @@ def test_push_many_into_a_taskset(hub):
     assert len(hub.tasksets["research/other"]["members"]) == 12
 
 
-def test_a_push_whose_own_task_has_the_tasksets_name_uploads_nothing(hub):
+@pytest.mark.parametrize("task", ["my-set", "My_Set", "my.set", "MY-_.set"])
+def test_a_push_whose_own_task_has_the_tasksets_name_uploads_nothing(hub, task):
+    # The Hub takes all of these for one name.
+    make(f"named/{task}")
     make("my-set")
-    result = run_tasks("push", "my-set", "--taskset", "my-set", ok=False)
-    assert "give the taskset another name" in result.output
+    for push in (["push", f"named/{task}"], ["push", "my-set", "--name", task]):
+        result = run_tasks(*push, "--taskset", "my-set", ok=False)
+        assert "give the taskset another name" in result.output
+    assert not any("/hub/" in path for _, path in hub.requests)
     assert hub.tasks == {} and hub.tasksets == {}
     # Named otherwise, or into a taskset of another name, it goes.
     run_tasks("push", "my-set", "--name", "other", "--taskset", "my-set")
     run_tasks("push", "my-set", "--taskset", "second")
     assert sorted(hub.tasksets) == ["research/my-set", "research/second"]
+
+
+def test_a_push_of_older_files_into_a_taskset_says_what_a_release_takes(hub):
+    make("hello")
+    first = Path("hello/instruction.md").read_text()
+    run_tasks("push", "hello", "--taskset", "before")
+    Path("hello/instruction.md").write_text("new")
+    assert "Note:" not in run_tasks("push", "hello", "--taskset", "before").output
+    Path("hello/instruction.md").write_text(first)
+
+    result = run_tasks("push", "hello", "--taskset", "my-set")
+
+    assert "Already uploaded: research/hello@1" in result.stdout
+    assert "takes each task's latest version" in result.stderr
+    assert "research/hello@2 (these files are @1)" in result.stderr
+    # JSON's stdout stays JSON.
+    assert tasks_json("push", "hello", "--taskset", "my-set")["items"][0]["version"] == 1
+    run_tasksets("release", "my-set")
+    ((_, pinned),) = hub.tasksets["research/my-set"]["releases"][0]["pinned"]
+    assert pinned["version"] == 2
 
 
 def test_ten_tasks_are_asked_about(hub):
@@ -521,6 +546,17 @@ def test_rename_and_label_in_one_edit(hub):
     )
     run_tasks("edit", "renamed", "--name", "taken", "--label", "y", ok=False)
     assert hub.tasks["research/renamed"]["labels"] == ["x"]
+
+
+def test_the_json_of_a_combined_edit_has_the_labels_it_set(hub):
+    make("hello")
+    run_tasks("push", "hello", "--label", "old")
+    edit = ["--description", "Updated", "--label", "ci", "--remove-label", "old"]
+
+    edited = tasks_json("edit", "hello", "--name", "renamed", *edit)
+
+    assert (edited["task"]["name"], edited["task"]["description"]) == ("renamed", "Updated")
+    assert edited["task"]["labels"] == edited["labels"]["changes"][0]["after"] == ["ci"]
 
 
 def test_archive_and_restore(hub):

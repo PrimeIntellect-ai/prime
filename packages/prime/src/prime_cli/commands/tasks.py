@@ -10,6 +10,7 @@ from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
 
 from prime_cli.hub import (
+    ArchiveLink,
     HubClient,
     HubError,
     MembersResult,
@@ -24,7 +25,7 @@ from prime_cli.hub import (
     task_name,
 )
 from prime_cli.hub.client import MAX_PER_EDIT
-from prime_cli.hub.refs import check_taskset_name
+from prime_cli.hub.refs import check_taskset_name, comparable_name
 
 from ..client import APIClient, APIError
 from ..core import Config
@@ -289,6 +290,26 @@ def _readable_names(folders: List[Path]) -> Set[str]:
     return names
 
 
+def _note_newer_versions(client: HubClient, report: TransferReport) -> None:
+    """A taskset holds tasks, not versions. Say so where files just pushed are an older
+    version of their task, since the next release won't have them."""
+    pushed = [item for item in report.items if item.status == "exists" and item.owner]
+    links = client.tasks.archive_links([Ref(item.owner or "", item.name) for item in pushed])
+    newer = [
+        f"{item.owner}/{item.name}@{link.version.version} (these files are @{item.version})"
+        for item, link in zip(pushed, links)
+        if isinstance(link, ArchiveLink) and link.version.version != item.version
+    ]
+    if newer:
+        listed = ", ".join(newer[:5]) + (f", and {len(newer) - 5} more" if len(newer) > 5 else "")
+        error_console.print(
+            "[yellow]Note:[/yellow] a release takes each task's latest version, which isn't "
+            f"what was pushed for {_tasks(len(newer))}: {escape(listed)}",
+            soft_wrap=True,
+            highlight=False,
+        )
+
+
 def _require_open_taskset(client: HubClient, taskset: Ref) -> None:
     """Find out before the uploads, not after, that they can't go in this taskset."""
     try:
@@ -354,10 +375,12 @@ def push(
         if into is not None and into.owner == under:
             # Found before anything is uploaded: a task of that name would take it for good.
             names = {name} if name else _readable_names(folders)
-            if into.name in names:
+            same = sorted(name for name in names if comparable_name(name) == into.name)
+            if same:
                 raise TaskFolderError(
-                    f"One of these tasks is named {into.name!r}, and so is the taskset. Under "
-                    "one owner a name is a task or a taskset: give the taskset another name."
+                    f"The task {same[0]!r} and the taskset {into.name!r} have the same name to "
+                    "the Hub. Under one owner a name is a task or a taskset: give the taskset "
+                    "another name."
                 )
 
         if len(folders) >= _CONFIRM_FROM and not yes:
@@ -402,6 +425,7 @@ def push(
                         "added": members.added,
                         "member_count": members.member_count,
                     }
+                    _note_newer_versions(client, report)
 
         if output != "json" and not report.failures:
             if len(report.items) == 1:
@@ -611,6 +635,10 @@ def edit(
             result["labels"] = _edit_labels(
                 client, refs, labels or [], remove_labels or [], dry_run
             )
+            if describing:
+                # Read again: the answer to the first change has the labels from before.
+                task = client.tasks.get(refs[0].owner, refs[0].name)
+                result["task"] = task.model_dump(mode="json")
     if output == "json":
         output_data_as_json(result, console)
         return

@@ -3,6 +3,7 @@ the real one reads them by, and downloads come from links on another host."""
 
 import io
 import json
+import re
 import struct
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -321,7 +322,12 @@ class FakeHub:
             key = f"{body['owner']}/{body['name']}"
             if key in self.tasksets:
                 return error(409, "taskset_exists")
-            if key in self.tasks:
+            named = {
+                re.sub(r"[-_.]+", "-", task["name"]).lower()
+                for task in self.tasks.values()
+                if task["owner"] == body["owner"]
+            }
+            if body["name"] in named:
                 return error(409, "name_taken")
             self.tasksets[key] = {
                 "id": f"set-{len(self.tasksets)}",

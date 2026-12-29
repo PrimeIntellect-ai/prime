@@ -1,10 +1,19 @@
 """Slurm deployment roster API client (factory `slurm` subcommand)."""
 
+import re
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from prime_cli.core import APIClient, APIError
+
+# After the standard->url-safe base64 translation below, only these
+# characters are ever valid. A prefix outside this set — notably a bare
+# "." or ".." — is not just a malformed blob match: as a URL path
+# segment it is a dot-segment, which RFC 3986 normalization collapses
+# away. "ssh-keys/.." resolves to the member's own delete route, so this
+# check rejects it before the request is ever built, not after.
+_URL_SAFE_BASE64_PREFIX = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 class FactorySlurmCluster(BaseModel):
@@ -162,6 +171,11 @@ class FactorySlurmClient:
                       the member's last key; 403 not a team admin.
         """
         url_safe_prefix = key_prefix.strip().replace("+", "-").replace("/", "_")
+        if not _URL_SAFE_BASE64_PREFIX.match(url_safe_prefix):
+            raise APIError(
+                f"'{key_prefix}' is not a valid SSH key prefix — a base64 key blob only "
+                "contains letters, digits, '+', and '/' (or their URL-safe '-'/'_' forms)."
+            )
         self.client.delete(
             f"/slurm-clusters/{team_id}/{cluster_id}/members/{username}/ssh-keys/{url_safe_prefix}"
         )

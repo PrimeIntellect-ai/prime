@@ -471,6 +471,27 @@ def test_slurm_remove_ssh_key_translates_to_url_safe_base64(
     )
 
 
+@pytest.mark.parametrize("prefix", ["..", "../..", ".", "a/../b"])
+def test_slurm_remove_ssh_key_rejects_dot_segment_prefix(
+    monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    # A prefix that is (or contains) a dot segment would, as a URL path
+    # segment, get normalized away — "ssh-keys/.." resolves to the
+    # member's own delete route, removing the whole member instead of
+    # one key. Reject before the request is ever built, never send it.
+    dummy = _install(monkeypatch)
+
+    result = runner.invoke(
+        app,
+        ["factory", "slurm", "remove-ssh-key", "job-123", "carol", prefix, "--yes"],
+        env=TEST_ENV,
+    )
+    output = strip_ansi(result.output)
+    assert result.exit_code == 1, result.output
+    assert "not a valid SSH key prefix" in output
+    assert not dummy.calls
+
+
 def test_slurm_escaping_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
     # Rich markup in cluster names, statuses, usernames, and key lines must
     # never crash rendering or be interpreted as markup.

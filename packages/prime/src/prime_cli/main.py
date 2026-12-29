@@ -23,6 +23,8 @@ from .commands.rl import app as train_app
 from .commands.sandbox import app as sandbox_app
 from .commands.secrets import app as secret_app
 from .commands.switch import app as switch_app
+from .commands.tasks import app as tasks_app
+from .commands.tasksets import app as tasksets_app
 from .commands.teams import app as teams_app
 from .commands.traces import app as traces_app
 from .commands.tunnel import app as tunnel_app
@@ -40,6 +42,11 @@ app = PlainTyper(
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
+
+# Data Factory commands
+# Hidden until stored tasksets can be used in hosted evals and training.
+app.add_typer(tasks_app, name="tasks", rich_help_panel="Data Factory", hidden=True)
+app.add_typer(tasksets_app, name="tasksets", rich_help_panel="Data Factory", hidden=True)
 
 # Model Factory commands
 app.add_typer(lab_app, name="lab", hidden=True, deprecated=True)

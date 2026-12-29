@@ -518,5 +518,5 @@ def _write_private(path: Path, content: str) -> None:
         raise
 
 
-# Reservation management registers its commands on `app`.
-from . import factory_k8s_pools  # noqa: E402,F401
+# Reservation management and reservation logs register their commands on `app`.
+from . import factory_k8s_logs, factory_k8s_pools  # noqa: E402,F401

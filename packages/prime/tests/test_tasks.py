@@ -104,10 +104,11 @@ def test_command_surface_uses_separate_tasks_and_tasksets_groups(hub):
         "archive",
         "restore",
     }
-    help_out = runner.invoke(app, ["--help"]).stdout
-    assert "Data Factory" in help_out
-    assert "tasks" in help_out
-    assert "tasksets" in help_out
+    # Both run, but `prime --help` doesn't list them yet.
+    hidden = {group.name: group.hidden for group in app.registered_groups}
+    assert hidden["tasks"] is True and hidden["tasksets"] is True
+    assert "Upload, version, and pull tasks" in run_tasks("--help").stdout
+    assert "tasksets" not in runner.invoke(app, ["--help"]).stdout
 
 
 def test_push_a_task(hub):

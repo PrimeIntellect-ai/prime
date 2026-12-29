@@ -44,8 +44,9 @@ app = PlainTyper(
 )
 
 # Data Factory commands
-app.add_typer(tasks_app, name="tasks", rich_help_panel="Data Factory")
-app.add_typer(tasksets_app, name="tasksets", rich_help_panel="Data Factory")
+# Hidden until stored tasksets can be used in hosted evals and training.
+app.add_typer(tasks_app, name="tasks", rich_help_panel="Data Factory", hidden=True)
+app.add_typer(tasksets_app, name="tasksets", rich_help_panel="Data Factory", hidden=True)
 
 # Model Factory commands
 app.add_typer(lab_app, name="lab", hidden=True, deprecated=True)

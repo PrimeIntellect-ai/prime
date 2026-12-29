@@ -1,6 +1,7 @@
-"""Billing API client — token usage and cost for an RFT run."""
+"""Billing API client — RFT run usage and date-range billing reports."""
 
-from typing import Optional
+from datetime import date, datetime
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -37,6 +38,38 @@ class RunUsage(BaseModel):
     record_count: int = 0
 
 
+class BillingReportItem(BaseModel):
+    """One billing line item last billed inside the requested range.
+
+    ``amount_usd`` is the line's running total as of ``period_end``: the
+    platform keeps one billing row per resource and adds to it over time.
+    """
+
+    id: str
+    period_start: datetime
+    period_end: datetime
+    resource_type: str
+    resource_id: Optional[str] = None
+    resource_name: Optional[str] = None
+    quantity: Optional[float] = None
+    unit: Optional[str] = None
+    amount_usd: float
+    credits_covered_usd: float = 0.0
+    currency: str
+
+
+class BillingReportPage(BaseModel):
+    wallet_id: str
+    team_id: Optional[str] = None
+    start: date
+    end: date
+    items: List[BillingReportItem] = Field(default_factory=list)
+    next_cursor: Optional[str] = None
+
+
+REPORT_PAGE_SIZE = 500
+
+
 class BillingClient:
     """Thin client for `/api/v1/billing/*` endpoints."""
 
@@ -62,6 +95,81 @@ class BillingClient:
             # except-APIError branch surfaces it as a clean CLI error
             # instead of an unhandled traceback.
             raise APIError(f"Unexpected /billing/runs/{run_id}/usage response: {exc}") from exc
+
+    def get_report_page(
+        self,
+        start: date,
+        end: date,
+        team_id: Optional[str] = None,
+        limit: int = REPORT_PAGE_SIZE,
+        cursor: Optional[str] = None,
+    ) -> BillingReportPage:
+        """Fetch one page of line items last billed in [start, end)."""
+        params: Dict[str, Any] = {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "limit": limit,
+        }
+        if team_id:
+            params["teamId"] = team_id
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            response = self.client.get("/billing/report", params=params)
+        except APIError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise APIError(_format_error("Failed to get billing report", exc)) from exc
+
+        try:
+            return BillingReportPage.model_validate(response)
+        except ValidationError as exc:
+            raise APIError(f"Unexpected /billing/report response: {exc}") from exc
+
+    def iter_report(
+        self,
+        start: date,
+        end: date,
+        team_id: Optional[str] = None,
+        page_size: int = REPORT_PAGE_SIZE,
+        on_page: Optional[Callable[[BillingReportPage], None]] = None,
+    ) -> Iterator[BillingReportPage]:
+        """Yield every page of the report, following ``next_cursor``."""
+        cursor: Optional[str] = None
+        seen_cursors: set[str] = set()
+        while True:
+            page = self.get_report_page(start, end, team_id=team_id, limit=page_size, cursor=cursor)
+            if on_page is not None:
+                on_page(page)
+            yield page
+            if not page.next_cursor:
+                return
+            if page.next_cursor in seen_cursors:
+                raise APIError("Billing report pagination did not advance")
+            seen_cursors.add(page.next_cursor)
+            cursor = page.next_cursor
+
+    def get_report(
+        self,
+        start: date,
+        end: date,
+        team_id: Optional[str] = None,
+        page_size: int = REPORT_PAGE_SIZE,
+        on_page: Optional[Callable[[BillingReportPage], None]] = None,
+    ) -> List[BillingReportItem]:
+        """Fetch every line item in the range, oldest first.
+
+        A line billed again while the export runs moves to a later page;
+        only its newest copy is kept.
+        """
+        items: Dict[str, BillingReportItem] = {}
+        for page in self.iter_report(
+            start, end, team_id=team_id, page_size=page_size, on_page=on_page
+        ):
+            for item in page.items:
+                items.pop(item.id, None)
+                items[item.id] = item
+        return list(items.values())
 
 
 def _format_error(prefix: str, exc: Exception) -> str:

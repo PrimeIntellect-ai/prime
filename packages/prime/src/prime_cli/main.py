@@ -15,6 +15,7 @@ from .commands.fork import fork as fork_command
 from .commands.images import app as images_app
 from .commands.inference import app as inference_app
 from .commands.lab import app as lab_app
+from .commands.limits import app as limits_app
 from .commands.login import app as login_app
 from .commands.logout import app as logout_app
 from .commands.pipelines import app as pipelines_app
@@ -78,6 +79,7 @@ app.add_typer(auth_app, name="auth", rich_help_panel="Account")
 app.add_typer(teams_app, name="teams", rich_help_panel="Account")
 app.add_typer(secret_app, name="secret", rich_help_panel="Account")
 app.command("wallet", rich_help_panel="Account", epilog=WALLET_JSON_HELP)(wallet_command)
+app.add_typer(limits_app, name="limits", rich_help_panel="Account")
 app.add_typer(upgrade_app, name="upgrade", rich_help_panel="Account")
 app.add_typer(upgrade_app, name="update", rich_help_panel="Account", hidden=True)
 app.add_typer(feedback_app, name="feedback", rich_help_panel="Account")

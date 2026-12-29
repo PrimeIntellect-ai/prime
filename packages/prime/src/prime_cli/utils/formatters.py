@@ -2,11 +2,27 @@ import re
 from typing import Any, Dict, List, Optional, Union
 
 ANSI_ESCAPE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+_TERMINAL_ESCAPE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]*[@-~]"
+)
+_CONTROL_CHARS_MULTILINE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_CONTROL_CHARS_SINGLELINE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def strip_ansi(text: str) -> str:
     """Remove ANSI escape codes from text."""
     return ANSI_ESCAPE.sub("", text)
+
+
+def sanitize_terminal_text(text: str, *, allow_newlines: bool = False) -> str:
+    """Strip ANSI CSI/OSC/ESC sequences and C0/C1 control characters."""
+    cleaned = _TERMINAL_ESCAPE.sub("", text)
+    if allow_newlines:
+        return _CONTROL_CHARS_MULTILINE.sub("", cleaned)
+    return _CONTROL_CHARS_SINGLELINE.sub("", cleaned)
 
 
 def obfuscate_env_vars(env_vars: Dict[str, Any]) -> Dict[str, str]:

@@ -217,13 +217,23 @@ def _launch(path: Path) -> dict[str, Any]:
     return data
 
 
+def _registered(run: dict[str, Any]) -> set[str]:
+    """The names of the registered secrets bound to a run, which the platform looks up itself."""
+    return {str(binding.get("name")) for binding in run.get("secret_bindings") or []}
+
+
+def _inline_names(run: dict[str, Any]) -> list[str]:
+    """The names of the secrets a run was given from its starter's environment, who chose them."""
+    bound = _registered(run)
+    return [str(name) for name in run.get("secret_names") or [] if str(name) not in bound]
+
+
 def _secrets_of(run: dict[str, Any], doing: str) -> dict[str, str]:
     """The secrets a run was given from its starter's environment, taken again from this one by
     their names: the platform keeps the names and never the values. The registered secrets bound
     to it are left out, as the platform looks those up again itself. `doing` is what they are
     for."""
-    bound = {str(binding.get("name")) for binding in run.get("secret_bindings") or []}
-    names = [str(name) for name in run.get("secret_names") or [] if str(name) not in bound]
+    names = _inline_names(run)
     missing = [name for name in names if name not in os.environ]
     if missing:
         _fail(
@@ -242,12 +252,17 @@ def _start(
     as_json: bool,
     endpoint: str = "/pipelines/runs",
     doing: str = "start the run",
+    withhold_secrets: bool = False,
 ) -> dict[str, Any]:
     """Start the run. A team run needs its starter's agreement to run the package's code and to
     what its launch declares: the platform's refusal lists it, and this asks, once. `endpoint`
-    is where the run is started, and `doing` what the question calls that."""
+    is where the run is started, and `doing` what the question calls that. `withhold_secrets`
+    leaves the secrets out of the request the platform refuses, so none is sent before the
+    agreement: only for a run that is refused without it, as any other would start with none."""
     try:
         sent = {**body, "run_package": agreed}
+        if withhold_secrets and not agreed:
+            sent["secrets"] = {}
         return APIClient().post(endpoint, json=sent, timeout=120)
     except APIError as error:
         if "with pipeline_id" in str(error):
@@ -421,7 +436,8 @@ def run(
         "release, whose machine comes up with a copy of that run's saved files and nothing "
         "running, for you to launch. It works with your access, not that run's. Registered "
         "secrets bound to that run are looked up again; the others it started with are taken "
-        "from your environment, by the same names.",
+        "from your environment, by the same names. If someone else started that run, you are "
+        "shown the names and asked first.",
     ),
     launch: Optional[Path] = typer.Option(
         None,
@@ -460,7 +476,8 @@ def run(
         [],
         "--secret",
         help="A secret the package reads from its environment, taken from yours by name. Repeat "
-        "for more.",
+        "for more. With --from: agree, without being asked, to give the fork this one of the "
+        "secrets that run started with.",
     ),
     allow_host: List[str] = typer.Option(
         [],
@@ -484,17 +501,17 @@ def run(
     validate_output_format(output, console)
     if source is not None:
         given = (target, launch, team, name, pipeline, spend_limit)
-        if any(option is not None for option in given) or secret or allow_host:
+        if any(option is not None for option in given) or allow_host:
             _fail(
                 ValueError(
                     "--from forks a run as it is: it takes no package or pipeline, and none of "
-                    "--launch, --team, --name, --pipeline, --spend-limit, --secret and "
-                    "--allow-host. The fork runs that run's package and launch, in its account, "
-                    "with its hosts and registered secrets, and takes its other secrets from your "
-                    "environment by name."
+                    "--launch, --team, --name, --pipeline, --spend-limit and --allow-host. The "
+                    "fork runs that run's package and launch, in its account, with its hosts and "
+                    "registered secrets, and takes its other secrets from your environment by "
+                    "name."
                 )
             )
-        _fork(source, run_package, output == "json")
+        _fork(source, secret, run_package, output == "json")
         return
     if target is None:
         # Raised here, not through `_fail`: what follows reads `target` as a name.
@@ -556,16 +573,60 @@ def run(
     console.print(f"Follow it with: prime pipelines get {started['id']}")
 
 
-def _fork(run_id: str, agreed: bool, as_json: bool) -> None:
+def _agree_to_secrets(run: dict[str, Any], agreed: List[str], as_json: bool) -> None:
+    """Show the names of the secrets a fork of `run` takes from this environment, and ask about
+    those not in `agreed` when someone else started the run: they chose the names, and the
+    package's code reads the values. Nothing is sent before the answer."""
+    names = _inline_names(run)
+    if unknown := [name for name in agreed if name not in names]:
+        _fail(
+            ValueError(
+                f"--secret {', '.join(unknown)}: a fork takes from your environment only the "
+                f"secrets the run started with ({', '.join(names) or 'none'})"
+            )
+        )
+    if not names:
+        return
+    # To stderr with --output json, so stdout stays the run alone.
+    out = get_console(stderr=True) if as_json else console
+    out.print(f"The fork takes from your environment: {escape(', '.join(names))}")
+    asked = [name for name in names if name not in agreed]
+    # Only a run the platform says is yours: its names are the ones you gave it.
+    if run.get("may_operate") is True or not asked:
+        return
+    out.print(
+        "[yellow]Someone else started this run and chose these names. The package's code can "
+        "read their values.[/yellow]"
+    )
+    options = " ".join(f"--secret {shlex.quote(name)}" for name in names)
+    out.print(f"[dim]To agree without being asked, pass {escape(options)}.[/dim]")
+    if not confirm_or_skip(f"Give the fork your {', '.join(asked)}?", False, err=as_json):
+        out.print("Cancelled.")
+        raise typer.Exit(0)
+
+
+def _is_teams(run: dict[str, Any]) -> bool:
+    """Whether the run is a team's: so, too, when the platform doesn't say."""
+    try:
+        found = APIClient().get(f"/pipelines/{quote(str(run['pipeline_id']), safe='')}")
+    except APIError as error:
+        _fail(error)
+    return found.get("team_id", "unknown") is not None
+
+
+def _fork(run_id: str, agreed_secrets: List[str], agreed: bool, as_json: bool) -> None:
     """Fork the run, with the secrets it was given inline taken from this environment by name,
     and say what came of it."""
-    secrets = _secrets_of(_run(run_id), "a fork")
+    source = _run(run_id)
+    secrets = _secrets_of(source, "a fork")
+    _agree_to_secrets(source, agreed_secrets, as_json)
     forked = _start(
         {"secrets": secrets},
         agreed,
         as_json,
         f"/pipelines/runs/{quote(run_id, safe='')}/fork",
         "fork the run",
+        withhold_secrets=bool(secrets) and not agreed and _is_teams(source),
     )
     if as_json:
         output_data_as_json(forked, console)
@@ -759,6 +820,10 @@ def get(
         for stage, counts in stages.items():
             table.add_row(escape(stage), *(str(counts.get(status, 0)) for status in statuses))
         console.print(table)
+    if names := [str(name) for name in found.get("secret_names") or []]:
+        bound = _registered(found)
+        listed = ", ".join(f"{name} (registered)" if name in bound else name for name in names)
+        console.print(f"Secrets: {escape(listed)}")
     for launch in found.get("launches") or []:
         console.print(_launched(launch))
     _machines(found)
@@ -971,6 +1036,15 @@ def launch_again(
     get = shlex.join(["prime", "pipelines", "get", run_id])
     coming_up = bool(found.get("restoring"))
     if found.get("status") not in _LIVE:
+        # The platform would refuse, but only after it was sent this environment's secrets by
+        # the names someone else chose.
+        if found.get("may_operate") is False:
+            _fail(
+                ValueError(
+                    "only the person who started this run can launch it again; to run a copy of "
+                    f"it as yourself: {shlex.join(['prime', 'pipelines', 'run', '--from', run_id])}"
+                )
+            )
         secrets = _secrets_of(found, "its machine")
         try:
             APIClient().post(

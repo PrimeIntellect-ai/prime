@@ -171,3 +171,66 @@ def test_info_displays_scoped_install_index(monkeypatch):
     assert SCOPED_INDEX_URL in output
     assert INDEX_URL not in output
     assert f"pipinstall{WHEEL_URL}" in output
+
+
+def _hub(monkeypatch, install):
+    """A hub that has every package but `owner/missing`, and no wheel for `owner/no-wheel`."""
+    client = Mock()
+
+    def get(path):
+        if "/missing/" in path:
+            raise env.APIError("404 Not Found")
+        index = {} if "/no-wheel/" in path else {"install_index_url": SCOPED_INDEX_URL}
+        return {
+            "data": {"visibility": "PUBLIC", "wheel_url": WHEEL_URL if index else None, **index}
+        }
+
+    client.get.side_effect = get
+    monkeypatch.setattr(env, "APIClient", lambda **kwargs: client)
+    monkeypatch.setattr(env.shutil, "which", lambda tool: f"/bin/{tool}")
+    monkeypatch.setattr(env, "execute_install_command", install)
+
+
+@pytest.mark.parametrize(
+    "error", [Exception("Installation failed with exit code 1"), FileNotFoundError("uv")]
+)
+@pytest.mark.parametrize("others", [[], ["owner/working"]])
+def test_install_exits_nonzero_when_an_install_fails(monkeypatch, error, others):
+    install = Mock(side_effect=[error, None])
+    _hub(monkeypatch, install)
+
+    result = CliRunner().invoke(env.app, ["install", "owner/failing", *others])
+
+    assert result.exit_code == 1, result.output
+    assert "Failed to install 1 environment" in result.output
+    # The rest are still installed.
+    assert install.call_count == 1 + len(others)
+    assert ("Installed 1 environment" in result.output) == bool(others)
+
+
+@pytest.mark.parametrize(
+    "unavailable", ["owner/missing", "missing-local", "owner/not/a-name", "owner/no-wheel"]
+)
+def test_install_exits_nonzero_when_an_environment_cannot_be_installed(
+    monkeypatch, tmp_path, unavailable
+):
+    install = Mock()
+    _hub(monkeypatch, install)
+
+    result = CliRunner().invoke(
+        env.app, ["install", unavailable, "owner/working", "--path", str(tmp_path)]
+    )
+
+    assert result.exit_code == 1, result.output
+    install.assert_called_once()
+    assert "Installed 1 environment" in result.output
+
+
+def test_install_exits_zero_when_every_environment_is_installed(monkeypatch):
+    install = Mock()
+    _hub(monkeypatch, install)
+
+    result = CliRunner().invoke(env.app, ["install", "owner/one", "owner/two"])
+
+    assert result.exit_code == 0, result.output
+    assert install.call_count == 2

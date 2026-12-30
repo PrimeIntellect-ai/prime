@@ -110,10 +110,12 @@ def test_an_online_run_returns_the_platforms_id_and_viewer_url(online):
     run.finish()
 
 
-def test_eval_uploaders_keep_the_permanent_retirement(online):
+def test_eval_uploaders_pause_rather_than_retire_after_an_outage(online):
+    from prime_runs.run import RETIRE_COOLDOWN
+
     run, _ = online()
 
-    assert run._worker._retire_cooldown is None
+    assert run._worker._retire_cooldown == RETIRE_COOLDOWN == 300.0
     run.finish()
 
 
@@ -426,12 +428,12 @@ def test_a_failed_training_run_is_marked_failed_with_the_reason(online_train):
 
 
 def test_training_uploaders_pause_rather_than_retire_after_an_outage(online_train):
-    from prime_runs.run import TRAIN_RETIRE_COOLDOWN
+    from prime_runs.run import RETIRE_COOLDOWN
 
     run, _, _, _ = online_train()
 
-    assert run._worker._retire_cooldown == TRAIN_RETIRE_COOLDOWN == 300.0
-    assert run._metrics_worker._retire_cooldown == TRAIN_RETIRE_COOLDOWN
+    assert run._worker._retire_cooldown == RETIRE_COOLDOWN == 300.0
+    assert run._metrics_worker._retire_cooldown == RETIRE_COOLDOWN
     run.finish()
 
 

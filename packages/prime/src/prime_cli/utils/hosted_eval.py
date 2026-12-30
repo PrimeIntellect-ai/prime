@@ -35,7 +35,8 @@ class EvalStatus(str, Enum):
 
 @dataclass
 class HostedEvalConfig:
-    environment_id: str
+    # None when `taskset` is what runs.
+    environment_id: Optional[str]
     inference_model: str
     num_examples: int
     rollouts_per_example: int
@@ -57,6 +58,8 @@ class HostedEvalConfig:
     api_client_type: Optional[str] = None
     api_base_url: Optional[str] = None
     api_key_var: Optional[str] = None
+    # A stored taskset's release, as owner/name@RELEASE.
+    taskset: Optional[str] = None
 
 
 def filter_progress_bars(text: str) -> str:

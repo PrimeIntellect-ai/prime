@@ -73,6 +73,22 @@ def test_create_hosted_evaluation_omits_unset_optional_fields():
     }
 
 
+def test_create_hosted_evaluation_of_a_stored_taskset():
+    client = RecordingClient(team_id="team-123")
+
+    EvalsClient(client).create_hosted_evaluation(
+        [], "openai/gpt-4.1-mini", {}, taskset="acme/terminal@3"
+    )
+
+    assert client.calls[0]["json"] == {
+        "environment_ids": [],
+        "inference_model": "openai/gpt-4.1-mini",
+        "eval_config": {},
+        "team_id": "team-123",
+        "taskset": "acme/terminal@3",
+    }
+
+
 def test_create_hosted_evaluation_team_id_falls_back_to_config():
     client = RecordingClient(team_id="team-123")
     evals = EvalsClient(client)
@@ -147,6 +163,21 @@ def test_async_create_hosted_evaluation_matches_sync_contract():
         "eval_config": eval_config,
         "name": "my-eval",
         "team_id": "team-123",
+    }
+
+
+def test_async_create_hosted_evaluation_of_a_stored_taskset():
+    client = _async_client()
+
+    asyncio.run(
+        client.create_hosted_evaluation([], "openai/gpt-4.1-mini", {}, taskset="acme/terminal@3")
+    )
+
+    assert client.client.calls[0]["json"] == {
+        "environment_ids": [],
+        "inference_model": "openai/gpt-4.1-mini",
+        "eval_config": {},
+        "taskset": "acme/terminal@3",
     }
 
 

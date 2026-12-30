@@ -400,13 +400,16 @@ class EvalsClient:
         *,
         name: Optional[str] = None,
         team_id: Optional[str] = None,
+        taskset: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Start a hosted evaluation on the platform.
 
         environment_ids must be resolved environment IDs; this method performs
-        no environment resolution. Single non-idempotent POST: no retry is
-        attempted on transport/server failure, so an ambiguous failure never
-        creates duplicate evaluations.
+        no environment resolution. To evaluate a stored taskset instead, pass an
+        empty list and ``taskset``, as ``owner/name`` or ``owner/name@RELEASE``.
+
+        Single non-idempotent POST: no retry is attempted on transport/server
+        failure, so an ambiguous failure never creates duplicate evaluations.
 
         eval_config is passed through verbatim, so inference credentials
         (api_base_url, api_key_var, custom_secrets, headers) stay caller-owned.
@@ -425,6 +428,8 @@ class EvalsClient:
             team_id = self.client.config.team_id
         if team_id:
             payload["team_id"] = team_id
+        if taskset is not None:
+            payload["taskset"] = taskset
 
         return self.client.request("POST", "/hosted-evaluations", json=payload)
 
@@ -792,13 +797,16 @@ class AsyncEvalsClient:
         *,
         name: Optional[str] = None,
         team_id: Optional[str] = None,
+        taskset: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Start a hosted evaluation on the platform.
 
         environment_ids must be resolved environment IDs; this method performs
-        no environment resolution. Single non-idempotent POST: no retry is
-        attempted on transport/server failure, so an ambiguous failure never
-        creates duplicate evaluations.
+        no environment resolution. To evaluate a stored taskset instead, pass an
+        empty list and ``taskset``, as ``owner/name`` or ``owner/name@RELEASE``.
+
+        Single non-idempotent POST: no retry is attempted on transport/server
+        failure, so an ambiguous failure never creates duplicate evaluations.
 
         eval_config is passed through verbatim, so inference credentials
         (api_base_url, api_key_var, custom_secrets, headers) stay caller-owned.
@@ -817,6 +825,8 @@ class AsyncEvalsClient:
             team_id = self.client.config.team_id
         if team_id:
             payload["team_id"] = team_id
+        if taskset is not None:
+            payload["taskset"] = taskset
 
         return await self.client.request("POST", "/hosted-evaluations", json=payload)
 

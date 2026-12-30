@@ -41,6 +41,7 @@ from ..utils.eval_environment import (
     _is_config_target,
     _resolve_environment_reference,
     _split_owner_and_name,
+    _split_version,
 )
 from ..utils.eval_push import load_results_jsonl
 from ..utils.hosted_eval import (
@@ -571,16 +572,21 @@ def _create_hosted_evaluations(
     config: HostedEvalConfig, environment_ids: Optional[list[str]] = None
 ) -> dict[str, Any]:
     api_client = APIClient()
+    # Explicit empty list stays empty; only None falls back to the config's
+    # single environment.
+    if environment_ids is None:
+        environment_ids = [config.environment_id] if config.environment_id else []
+    # Runs in place of environments, so it's sent only when there is one.
+    taskset = {"taskset": config.taskset} if config.taskset else {}
 
     # team_id is not passed explicitly: the SDK falls back to the injected
     # client's config.team_id, same source as before the refactor.
     created = EvalsClient(api_client).create_hosted_evaluation(
-        # Explicit empty list stays empty; only None falls back to the config's
-        # single environment.
-        environment_ids if environment_ids is not None else [config.environment_id],
+        environment_ids,
         config.inference_model,
         _build_hosted_eval_config(config),
         name=config.name or None,
+        **taskset,
     )
     evaluation_id = created.get("evaluation_id")
     evaluation_ids = created.get("evaluation_ids")
@@ -721,12 +727,39 @@ def _display_logs(
         raise typer.Exit(1) from exc
 
 
+def _resolve_stored_taskset(
+    client: APIClient, owner: str, name: str, release: Optional[str]
+) -> Optional[str]:
+    """The taskset release to run, as owner/name@RELEASE. None if there is no such
+    taskset, or the caller can't read it."""
+    try:
+        taskset = client.get(f"/hub/tasksets/{owner}/{name}")
+    except APIError as exc:
+        if is_http_status(exc, 404):
+            return None
+        raise
+
+    if release in (None, "latest"):
+        release = taskset.get("latest_release")
+        if release is None:
+            console.print(f"[red]Error:[/red] taskset {owner}/{name} has no releases yet")
+            console.print(
+                f"[yellow]Make one with `prime tasksets release {owner}/{name}` first.[/yellow]"
+            )
+            raise typer.Exit(1)
+    return f"{owner}/{name}@{release}"
+
+
 def _resolve_hosted_environment(
     environment: str,
     *,
     env_dir_path: Optional[str],
     env_path: Optional[str],
-) -> tuple[str, str]:
+) -> tuple[str, Optional[str]]:
+    """The environment to run, as its slug and ID.
+
+    An owner's environments and stored tasksets share one set of names, so a slug
+    that is no environment can be a taskset. That gives its release and no ID."""
     resolved = _resolve_environment_reference(environment, env_dir_path or DEFAULT_ENV_DIR_PATH)
 
     platform_slug = resolved.platform_slug or resolved.upstream_slug
@@ -762,11 +795,22 @@ def _resolve_hosted_environment(
         response = api_client.get(f"/environmentshub/{owner}/{env_name}/@latest")
     except APIError as exc:
         if is_http_status(exc, 404) or "not found" in str(exc).lower():
+            if resolved.install_mode == "remote":
+                release = _split_version(environment)[1]
+                taskset = _resolve_stored_taskset(api_client, owner, env_name, release)
+                if taskset is not None:
+                    console.print(f"[dim]Using stored taskset {taskset}[/dim]")
+                    return taskset, None
             console.print(
                 "[red]Error:[/red] hosted evaluations require an environment "
                 "that is published to the platform"
             )
             console.print(f"[yellow]Publish {platform_slug} with `prime env push` first.[/yellow]")
+            if resolved.install_mode == "remote":
+                console.print(
+                    "[yellow]If it is a stored taskset, check its name and that you can "
+                    "read it.[/yellow]"
+                )
             raise typer.Exit(1) from exc
         raise
 
@@ -1711,6 +1755,7 @@ def run_eval_cmd(
                     "targets": [],
                     "platform_slugs": [],
                     "environment_ids": [],
+                    "tasksets": [],
                 }
                 target_order.append(group_key)
             grouped_targets[group_key]["targets"].append(target)
@@ -1724,20 +1769,33 @@ def run_eval_cmd(
                         env_dir_path=grouped_target["env_dir_path"],
                         env_path=env_path,
                     )
+                    if environment_id is None:
+                        group["tasksets"].append(platform_slug)
+                        continue
                     group["platform_slugs"].append(platform_slug)
                     group["environment_ids"].append(environment_id)
         except APIError as exc:
             console.print(f"[red]Error:[/red] {exc}")
             raise typer.Exit(1) from exc
 
+        # One request takes several environments, or a single taskset.
+        requests: list[tuple[dict[str, Any], list[str], list[str], Optional[str]]] = []
+        for group_key in target_order:
+            group = grouped_targets[group_key]
+            if group["environment_ids"]:
+                requests.append(
+                    (group["target"], group["platform_slugs"], group["environment_ids"], None)
+                )
+            requests.extend(
+                (group["target"], [taskset], [], taskset) for taskset in group["tasksets"]
+            )
+
         all_platform_slugs: list[str] = []
         all_evaluation_ids: list[str] = []
         try:
-            for group_key in target_order:
-                group = grouped_targets[group_key]
-                target = group["target"]
+            for target, platform_slugs, environment_ids, taskset in requests:
                 hosted_config = HostedEvalConfig(
-                    environment_id=group["environment_ids"][0],
+                    environment_id=environment_ids[0] if environment_ids else None,
                     inference_model=target["model"],
                     num_examples=target["num_examples"],
                     rollouts_per_example=target["rollouts_per_example"],
@@ -1759,20 +1817,22 @@ def run_eval_cmd(
                     api_client_type=target.get("api_client_type"),
                     api_base_url=target.get("api_base_url"),
                     api_key_var=target.get("api_key_var"),
+                    taskset=taskset,
                 )
                 result = _create_hosted_evaluations(
                     hosted_config,
-                    environment_ids=group["environment_ids"],
+                    environment_ids=environment_ids,
                 )
-                all_platform_slugs.extend(group["platform_slugs"])
+                all_platform_slugs.extend(platform_slugs)
                 all_evaluation_ids.extend(result.get("evaluation_ids") or [result["evaluation_id"]])
         except APIError as exc:
             console.print(f"[red]Hosted evaluation failed:[/red] {exc}")
             raise typer.Exit(1) from exc
 
+        subject_label = "Taskset" if requests[0][3] else "Environment"
         if follow:
             console.print("[green]✓ Hosted evaluation started[/green]")
-            console.print(f"[cyan]Environment:[/cyan] {all_platform_slugs[0]}")
+            console.print(f"[cyan]{subject_label}:[/cyan] {all_platform_slugs[0]}")
             console.print(f"[cyan]Evaluation ID:[/cyan] {all_evaluation_ids[0]}")
             console.print()
             _display_logs(
@@ -1785,7 +1845,7 @@ def run_eval_cmd(
 
         console.print("[green]✓ Hosted evaluation started[/green]")
         if len(all_platform_slugs) == 1:
-            console.print(f"[cyan]Environment:[/cyan] {all_platform_slugs[0]}")
+            console.print(f"[cyan]{subject_label}:[/cyan] {all_platform_slugs[0]}")
             console.print(f"[cyan]Evaluation ID:[/cyan] {all_evaluation_ids[0]}")
             console.print(
                 f"[green]View results:[/green] {get_eval_viewer_url(all_evaluation_ids[0])}"

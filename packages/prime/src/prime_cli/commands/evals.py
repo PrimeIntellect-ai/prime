@@ -1827,6 +1827,14 @@ def run_eval_cmd(
                 all_evaluation_ids.extend(result.get("evaluation_ids") or [result["evaluation_id"]])
         except APIError as exc:
             console.print(f"[red]Hosted evaluation failed:[/red] {exc}")
+            if all_evaluation_ids:
+                console.print("[yellow]These had already started, and are still running:[/yellow]")
+                console.print(f"[cyan]Environments:[/cyan] {', '.join(all_platform_slugs)}")
+                console.print(f"[cyan]Evaluation IDs:[/cyan] {', '.join(all_evaluation_ids)}")
+                console.print(
+                    "[yellow]Take them out of the config before you run it again, "
+                    "or they will start twice.[/yellow]"
+                )
             raise typer.Exit(1) from exc
 
         subject_label = "Taskset" if requests[0][3] else "Environment"

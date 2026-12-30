@@ -141,6 +141,37 @@ def test_the_platforms_refusal_is_shown(platform, monkeypatch):
 
     assert code == 1
     assert "aren't available yet" in output
+    assert "already started" not in output
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        'env_id = "acme/terminal"',
+        # Environments with different settings are sent as separate requests too.
+        'env_id = "acme/wordle"\nnum_examples = 9',
+    ],
+)
+def test_a_later_refusal_shows_what_already_started(platform, monkeypatch, tmp_path, second):
+    def request(method, endpoint, **kwargs):
+        if method == "POST" and platform.started:
+            raise APIError("HTTP 400: refused")
+        return Platform.request(platform, method, endpoint, **kwargs)
+
+    monkeypatch.setattr(platform, "request", request)
+    config = tmp_path / "evals.toml"
+    config.write_text(
+        f'model = "some/model"\n[[eval]]\nenv_id = "acme/gsm8k"\n[[eval]]\n{second}\n'
+    )
+
+    code, output = run(str(config))
+
+    assert code == 1
+    assert platform.subjects() == [(["env-1"], None)]
+    assert "HTTP 400: refused" in output
+    assert "Environments: acme/gsm8k\n" in output
+    assert "Evaluation IDs: eval-1-0\n" in output
+    assert "before you run it again" in output
 
 
 def test_a_config_mixes_environments_and_tasksets(platform, tmp_path):

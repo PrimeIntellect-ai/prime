@@ -10,8 +10,7 @@ from .commands.env import app as env_app
 from .commands.evals import app as evals_app
 from .commands.factory import app as factory_app
 from .commands.feedback import app as feedback_app
-from .commands.fork import FORK_JSON_HELP
-from .commands.fork import fork as fork_command
+from .commands.fork import FORK_JSON_HELP, deprecated_fork
 from .commands.images import app as images_app
 from .commands.inference import app as inference_app
 from .commands.lab import app as lab_app
@@ -56,10 +55,11 @@ app.add_typer(tasksets_app, name="tasksets", rich_help_panel="Data Factory", hid
 app.add_typer(env_app, name="env", rich_help_panel="Data Factory")
 app.command(
     "fork",
+    help="Deprecated alias for `prime env fork`.",
     rich_help_panel="Data Factory",
     hidden=True,
     epilog=FORK_JSON_HELP,
-)(fork_command)
+)(deprecated_fork)
 
 # Model Factory commands
 app.add_typer(lab_app, name="lab", hidden=True, deprecated=True)

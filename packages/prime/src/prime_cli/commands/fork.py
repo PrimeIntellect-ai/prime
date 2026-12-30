@@ -1,4 +1,5 @@
-from typing import Dict, Optional, Tuple
+from functools import wraps
+from typing import Any, Dict, Optional, Tuple
 
 import typer
 
@@ -105,3 +106,13 @@ def fork(
     except Exception as e:
         console.print(f"[red]Unexpected error: {e}[/red]")
         raise typer.Exit(1)
+
+
+@wraps(fork)
+def deprecated_fork(*args: Any, **kwargs: Any) -> None:
+    # On stderr, so `--output json` stays parseable.
+    typer.echo(
+        "[DEPRECATED] The 'prime fork' command is deprecated. Use 'prime env fork' instead.",
+        err=True,
+    )
+    fork(*args, **kwargs)

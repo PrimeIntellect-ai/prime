@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 from prime_cli.client import APIError
 from prime_cli.main import app
 from typer.testing import CliRunner
@@ -98,7 +99,7 @@ def test_prime_fork_team_slug_overrides_configured_team_id(monkeypatch):
         "endpoint": "/environmentshub/openai/gsm8k/fork",
         "json": {"team_slug": "research"},
     }
-    assert json.loads(result.output)["slug"] == "alice/gsm8k"
+    assert json.loads(result.stdout)["slug"] == "alice/gsm8k"
 
 
 def test_prime_fork_sends_the_chosen_name(monkeypatch):
@@ -122,6 +123,32 @@ def test_prime_fork_sends_the_chosen_name(monkeypatch):
     assert "Forked openai/gsm8k to alice/my-gsm8k" in result.output
     # The code still has the original's name, and a push goes by the code's.
     assert 'set name = "my-gsm8k" in pyproject.toml' in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "warning"),
+    [
+        (
+            ["fork"],
+            "[DEPRECATED] The 'prime fork' command is deprecated. Use 'prime env fork' instead.\n",
+        ),
+        (["env", "fork"], ""),
+    ],
+)
+def test_only_the_old_command_name_is_deprecated(monkeypatch, command, warning):
+    class DummyAPIClient:
+        config = SimpleNamespace(team_id=None)
+
+        def post(self, endpoint, json=None):
+            return _fork_response()
+
+    monkeypatch.setattr("prime_cli.commands.fork.APIClient", DummyAPIClient)
+
+    result = runner.invoke(app, [*command, "openai/gsm8k", "--output", "json"], env=TEST_ENV)
+
+    assert result.exit_code == 0
+    assert result.stderr == warning
+    assert json.loads(result.stdout)["slug"] == "alice/gsm8k"
 
 
 def test_prime_fork_says_why_a_name_was_refused(monkeypatch):

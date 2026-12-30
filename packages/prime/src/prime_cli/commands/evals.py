@@ -1827,13 +1827,21 @@ def run_eval_cmd(
                 all_evaluation_ids.extend(result.get("evaluation_ids") or [result["evaluation_id"]])
         except APIError as exc:
             console.print(f"[red]Hosted evaluation failed:[/red] {exc}")
+            # Only a 4xx says that nothing started. A timeout, a lost connection or a
+            # server error can come after the platform started it.
+            if not 400 <= (getattr(exc, "status_code", None) or 0) < 500:
+                console.print(
+                    "[yellow]It may have started anyway. Check `prime eval list` before you "
+                    "run it again.[/yellow]"
+                )
             if all_evaluation_ids:
                 console.print("[yellow]These had already started, and are still running:[/yellow]")
                 console.print(f"[cyan]Environments:[/cyan] {', '.join(all_platform_slugs)}")
                 console.print(f"[cyan]Evaluation IDs:[/cyan] {', '.join(all_evaluation_ids)}")
                 console.print(
-                    "[yellow]Take them out of the config before you run it again, "
-                    "or they will start twice.[/yellow]"
+                    "[yellow]Before you run the config again, stop them with "
+                    "`prime eval stop EVAL_ID` or take them out of it. "
+                    "Otherwise they will start twice.[/yellow]"
                 )
             raise typer.Exit(1) from exc
 

@@ -2,6 +2,7 @@
 
 import pytest
 from prime_cli.client import APIError
+from prime_cli.core import APITimeoutError
 from prime_cli.main import app
 from typer.testing import CliRunner
 
@@ -128,7 +129,9 @@ def test_a_failed_taskset_lookup_is_not_reported_as_missing(platform):
 
 
 def test_the_platforms_refusal_is_shown(platform, monkeypatch):
-    refuse = APIError("HTTP 400: Hosted evaluations of stored tasksets aren't available yet")
+    refuse = APIError(
+        "HTTP 400: Hosted evaluations of stored tasksets aren't available yet", status_code=400
+    )
 
     def request(method, endpoint, **kwargs):
         if method == "POST":
@@ -142,6 +145,30 @@ def test_the_platforms_refusal_is_shown(platform, monkeypatch):
     assert code == 1
     assert "aren't available yet" in output
     assert "already started" not in output
+    assert "may have started" not in output
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        APITimeoutError("The request timed out; try again."),
+        APIError("Couldn't reach Prime Intellect; check your connection and try again."),
+        APIError("HTTP 502: Bad Gateway", status_code=502),
+    ],
+)
+def test_an_unclear_failure_says_it_may_have_started(platform, monkeypatch, failure):
+    def request(method, endpoint, **kwargs):
+        if method == "POST":
+            raise failure
+        return Platform.request(platform, method, endpoint)
+
+    monkeypatch.setattr(platform, "request", request)
+
+    code, output = run("acme/gsm8k")
+
+    assert code == 1
+    assert str(failure) in output
+    assert "It may have started anyway. Check `prime eval list`" in output
 
 
 @pytest.mark.parametrize(
@@ -155,7 +182,7 @@ def test_the_platforms_refusal_is_shown(platform, monkeypatch):
 def test_a_later_refusal_shows_what_already_started(platform, monkeypatch, tmp_path, second):
     def request(method, endpoint, **kwargs):
         if method == "POST" and platform.started:
-            raise APIError("HTTP 400: refused")
+            raise APIError("HTTP 400: refused", status_code=400)
         return Platform.request(platform, method, endpoint, **kwargs)
 
     monkeypatch.setattr(platform, "request", request)
@@ -171,7 +198,8 @@ def test_a_later_refusal_shows_what_already_started(platform, monkeypatch, tmp_p
     assert "HTTP 400: refused" in output
     assert "Environments: acme/gsm8k\n" in output
     assert "Evaluation IDs: eval-1-0\n" in output
-    assert "before you run it again" in output
+    assert "stop them with `prime eval stop EVAL_ID`" in output
+    assert "may have started" not in output
 
 
 def test_a_config_mixes_environments_and_tasksets(platform, tmp_path):

@@ -94,6 +94,7 @@ from .exceptions import (
     UploadTimeoutError,
 )
 from .models import (
+    AdvancedConfigs,
     BackgroundJob,
     BackgroundJobStatus,
     BackgroundJobStatusSnapshot,
@@ -3542,6 +3543,7 @@ class SandboxClient:
         cpu_cores: Optional[float] = None,
         memory_gb: Optional[float] = None,
         with_memory: bool = False,
+        advanced_monitoring: Optional[bool] = None,
         timeout_seconds: float = 300,
     ) -> Sandbox:
         """Fork a running sandbox into a new sandbox that keeps its filesystem.
@@ -3574,6 +3576,11 @@ class SandboxClient:
         memory, so rekey or regenerate them in the workload.
         """
         _validate_fork_arguments(with_memory, cpu_cores, memory_gb, timeout_seconds)
+        advanced_configs = (
+            AdvancedConfigs(advanced_monitoring=advanced_monitoring)
+            if advanced_monitoring is not None
+            else None
+        )
         if not with_memory:
             source = self.get(sandbox_id)
             checkpoint = self.checkpoint(sandbox_id)
@@ -3591,6 +3598,7 @@ class SandboxClient:
                         source.timeout_minutes if timeout_minutes is None else timeout_minutes
                     ),
                     labels=source.labels if labels is None else labels,
+                    advanced_configs=advanced_configs,
                 )
             )
         source, _ = self._pause_and_wait(sandbox_id, timeout_seconds)
@@ -3603,6 +3611,7 @@ class SandboxClient:
                 source.timeout_minutes if timeout_minutes is None else timeout_minutes
             ),
             labels=source.labels if labels is None else labels,
+            advanced_configs=advanced_configs,
         )
         try:
             forked = self.create(request)
@@ -6176,6 +6185,7 @@ class AsyncSandboxClient:
         cpu_cores: Optional[float] = None,
         memory_gb: Optional[float] = None,
         with_memory: bool = False,
+        advanced_monitoring: Optional[bool] = None,
         timeout_seconds: float = 300,
     ) -> Sandbox:
         """Fork a running sandbox into a new sandbox that keeps its filesystem.
@@ -6208,6 +6218,11 @@ class AsyncSandboxClient:
         memory, so rekey or regenerate them in the workload.
         """
         _validate_fork_arguments(with_memory, cpu_cores, memory_gb, timeout_seconds)
+        advanced_configs = (
+            AdvancedConfigs(advanced_monitoring=advanced_monitoring)
+            if advanced_monitoring is not None
+            else None
+        )
         if not with_memory:
             source = await self.get(sandbox_id)
             checkpoint = await self.checkpoint(sandbox_id)
@@ -6227,6 +6242,7 @@ class AsyncSandboxClient:
                         source.timeout_minutes if timeout_minutes is None else timeout_minutes
                     ),
                     labels=source.labels if labels is None else labels,
+                    advanced_configs=advanced_configs,
                 )
             )
         source, _ = await self._pause_and_wait(sandbox_id, timeout_seconds)
@@ -6239,6 +6255,7 @@ class AsyncSandboxClient:
                 source.timeout_minutes if timeout_minutes is None else timeout_minutes
             ),
             labels=source.labels if labels is None else labels,
+            advanced_configs=advanced_configs,
         )
         try:
             forked = await self.create(request)

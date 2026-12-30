@@ -338,3 +338,37 @@ def test_spot_requires_gpus_and_is_omitted_by_default() -> None:
 
     with pytest.raises(ValueError, match="spot requires gpu_count"):
         CreateSandboxRequest(name="c", docker_image="python:3.11-slim", spot=True)
+
+
+def test_advanced_monitoring_strict_bool_and_omitted_by_default() -> None:
+    """advanced_monitoring is a strict bool and omitted unless explicitly set."""
+    from prime_sandboxes import AdvancedConfigs
+
+    default_req = CreateSandboxRequest(name="a", docker_image="python:3.11-slim")
+    assert "advanced_configs" not in default_req.model_dump(exclude_none=True)
+
+    empty_cfg = CreateSandboxRequest(
+        name="b", docker_image="python:3.11-slim", advanced_configs=AdvancedConfigs()
+    )
+    assert empty_cfg.model_dump(exclude_none=True)["advanced_configs"] == {}
+
+    opted_out = CreateSandboxRequest(
+        name="c",
+        docker_image="python:3.11-slim",
+        advanced_configs=AdvancedConfigs(advanced_monitoring=False),
+    )
+    assert opted_out.model_dump(exclude_none=True)["advanced_configs"] == {
+        "advanced_monitoring": False
+    }
+
+    opted_in = CreateSandboxRequest(
+        name="d",
+        docker_image="python:3.11-slim",
+        advanced_configs=AdvancedConfigs(advanced_monitoring=True),
+    )
+    assert opted_in.model_dump(exclude_none=True)["advanced_configs"] == {
+        "advanced_monitoring": True
+    }
+
+    with pytest.raises(ValueError):
+        AdvancedConfigs(advanced_monitoring="false")  # type: ignore[arg-type]

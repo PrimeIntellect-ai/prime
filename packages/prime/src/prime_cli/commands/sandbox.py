@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import click
 import typer
 from prime_sandboxes import (
+    AdvancedConfigs,
     APIClient,
     APIError,
     BulkDeleteSandboxResponse,
@@ -313,7 +314,9 @@ def _format_sandbox_for_details(sandbox: Sandbox) -> Dict[str, Any]:
     if sandbox.secrets:
         data["secrets"] = obfuscate_secrets(sandbox.secrets)
     if sandbox.advanced_configs:
-        advanced_configs = sandbox.advanced_configs.model_dump()
+        advanced_configs = {
+            k: v for k, v in sandbox.advanced_configs.model_dump().items() if v is not None
+        }
         advanced_configs.pop("vmEgressPolicy", None)
         advanced_configs.pop("pauseResumeAt", None)
         if advanced_configs:
@@ -1370,6 +1373,11 @@ def checkpoint_restore(
             "for another account's public volume. Can be specified multiple times."
         ),
     ),
+    advanced_monitoring: Optional[bool] = typer.Option(
+        None,
+        "--advanced-monitoring/--no-advanced-monitoring",
+        help="Enable or disable outbound TLS inspection (omit to inherit from checkpoint).",
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
     """Create a new sandbox from a checkpoint's disk, or with --memory fork a paused sandbox.
@@ -1386,6 +1394,11 @@ def checkpoint_restore(
             for field, value in (("cpu_cores", cpu_cores), ("memory_gb", memory_gb))
             if value is not None
         }
+        advanced_configs = (
+            AdvancedConfigs(advanced_monitoring=advanced_monitoring)
+            if advanced_monitoring is not None
+            else None
+        )
         request = CreateSandboxRequest(
             name=sandbox_name,
             checkpoint_id=checkpoint_id,
@@ -1393,6 +1406,7 @@ def checkpoint_restore(
             team_id=team_id,
             timeout_minutes=timeout_minutes,
             volumes=volume_mounts or None,
+            advanced_configs=advanced_configs,
             **shape,
         )
         if not confirm_or_skip(
@@ -1439,6 +1453,11 @@ def fork(
             "for another account's public volume. Can be specified multiple times."
         ),
     ),
+    advanced_monitoring: Optional[bool] = typer.Option(
+        None,
+        "--advanced-monitoring/--no-advanced-monitoring",
+        help="Enable or disable outbound TLS inspection (omit to inherit from source).",
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
     """Fork a running sandbox into a new sandbox with the same filesystem.
@@ -1473,12 +1492,16 @@ def fork(
             return
         if with_memory:
             with console.status("[bold blue]Forking sandbox...", spinner="dots"):
+                fork_kwargs: Dict[str, Any] = {}
+                if advanced_monitoring is not None:
+                    fork_kwargs["advanced_monitoring"] = advanced_monitoring
                 sandbox = client.fork(
                     sandbox_id,
                     name=sandbox_name,
                     timeout_minutes=timeout_minutes,
                     with_memory=True,
                     timeout_seconds=wait_timeout,
+                    **fork_kwargs,
                 )
         else:
             with console.status("[bold blue]Forking sandbox...", spinner="dots"):
@@ -1493,6 +1516,11 @@ def fork(
                     ) from exc
                 except RuntimeError as exc:
                     raise RuntimeError(f"Fork of {sandbox_id} failed: {exc}") from exc
+            advanced_configs = (
+                AdvancedConfigs(advanced_monitoring=advanced_monitoring)
+                if advanced_monitoring is not None
+                else None
+            )
             request = CreateSandboxRequest(
                 name=sandbox_name,
                 checkpoint_id=checkpoint.id,
@@ -1506,6 +1534,7 @@ def fork(
                 ),
                 labels=source.labels,
                 volumes=volume_mounts or None,
+                advanced_configs=advanced_configs,
             )
             with console.status("[bold blue]Forking sandbox...", spinner="dots"):
                 sandbox = client.create(request)
@@ -1669,6 +1698,11 @@ def create(
             "destination lists (exactly one, as with the flags) and 'rules' "
             "mapping hosts to headers."
         ),
+    ),
+    advanced_monitoring: Optional[bool] = typer.Option(
+        None,
+        "--advanced-monitoring/--no-advanced-monitoring",
+        help="Enable or disable outbound TLS inspection (omit to use platform default).",
     ),
     timeout_minutes: int = typer.Option(60, help="Timeout in minutes"),
     idle_timeout_minutes: Optional[int] = typer.Option(
@@ -1896,6 +1930,11 @@ def create(
         else:
             resolved_start_command = None
 
+        advanced_configs = (
+            AdvancedConfigs(advanced_monitoring=advanced_monitoring)
+            if advanced_monitoring is not None
+            else None
+        )
         request = CreateSandboxRequest(
             name=name,
             docker_image=docker_image,
@@ -1914,6 +1953,7 @@ def create(
             labels=labels if labels else [],
             team_id=team_id,
             volumes=volume_mounts if volume_mounts else None,
+            advanced_configs=advanced_configs,
             **request_kwargs,
         )
 
@@ -1942,6 +1982,10 @@ def create(
                 for host, rule in sorted(network_rules.items())
             )
             console.print(f"Header Rules: {rules_summary}")
+        if advanced_monitoring is not None:
+            console.print(
+                f"Advanced Monitoring: {'enabled' if advanced_monitoring else 'disabled'}"
+            )
         console.print(f"Timeout: {timeout_minutes} minutes")
         # Only show the idle timeout in the summary when the SDK actually
         # accepted it; otherwise we'd display a value the backend never sees.

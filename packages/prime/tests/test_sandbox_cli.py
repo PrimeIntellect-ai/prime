@@ -2603,3 +2603,69 @@ def test_gpu_availability_queries_and_prints(monkeypatch: pytest.MonkeyPatch) ->
         "available": True,
         "sxm": True,
     }
+
+
+def test_advanced_monitoring_cli_flags_across_create_fork_and_restore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_cli(monkeypatch)
+    created_requests: list[Any] = []
+    fork_calls: list[dict[str, Any]] = []
+    source = _fake_sandbox(id="sbx-1", team_id="team-1", gpu_count=0, gpu_type=None, labels=["a"])
+    pending = SimpleNamespace(id="checkpoint-1")
+
+    def fake_create(self: Any, request: Any) -> SimpleNamespace:
+        created_requests.append(request)
+        return SimpleNamespace(id="sbx-new")
+
+    def fake_fork(self: Any, sandbox_id: str, **kwargs: Any) -> SimpleNamespace:
+        fork_calls.append({"sandbox_id": sandbox_id, **kwargs})
+        return SimpleNamespace(id="forked-1")
+
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.create", fake_create)
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.get", lambda self, sid: source)
+    monkeypatch.setattr(
+        "prime_cli.commands.sandbox.SandboxClient.checkpoint", lambda self, sid: pending
+    )
+    monkeypatch.setattr(
+        "prime_cli.commands.sandbox.SandboxClient.wait_for_checkpoint",
+        lambda self, cid, timeout_seconds: pending,
+    )
+    monkeypatch.setattr("prime_cli.commands.sandbox.SandboxClient.fork", fake_fork)
+
+    # create: omitted -> None; --no-advanced-monitoring -> False; --advanced-monitoring -> True
+    for flags, expected in (
+        ([], None),
+        (["--no-advanced-monitoring"], False),
+        (["--advanced-monitoring"], True),
+    ):
+        created_requests.clear()
+        res = runner.invoke(app, ["sandbox", "create", "python:3.11-slim", *flags, "--yes"])
+        assert res.exit_code == 0, res.output
+        req = created_requests[0]
+        if expected is None:
+            assert req.advanced_configs is None
+        else:
+            assert req.advanced_configs is not None
+            assert req.advanced_configs.advanced_monitoring is expected
+
+    # disk fork + memory fork
+    created_requests.clear()
+    res = runner.invoke(app, ["sandbox", "fork", "sbx-1", "--no-advanced-monitoring", "--yes"])
+    assert res.exit_code == 0, res.output
+    assert created_requests[0].advanced_configs.advanced_monitoring is False
+
+    res = runner.invoke(
+        app, ["sandbox", "fork", "sbx-1", "--with-memory", "--advanced-monitoring", "--yes"]
+    )
+    assert res.exit_code == 0, res.output
+    assert fork_calls[0]["advanced_monitoring"] is True
+
+    # checkpoint restore
+    created_requests.clear()
+    res = runner.invoke(
+        app,
+        ["sandbox", "checkpoint", "restore", "checkpoint-1", "--no-advanced-monitoring", "--yes"],
+    )
+    assert res.exit_code == 0, res.output
+    assert created_requests[0].advanced_configs.advanced_monitoring is False

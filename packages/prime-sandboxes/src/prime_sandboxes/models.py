@@ -11,6 +11,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     ValidationInfo,
     computed_field,
     model_validator,
@@ -526,9 +527,10 @@ class SSHSession(BaseModel):
 class AdvancedConfigs(BaseModel):
     """Advanced configuration options for sandbox"""
 
-    # Reserved for future advanced configuration options
     # Allow extra fields for backward compatibility with existing data
     model_config = ConfigDict(extra="allow")
+
+    advanced_monitoring: Optional[StrictBool] = None
 
 
 class StartCommand(BaseModel):

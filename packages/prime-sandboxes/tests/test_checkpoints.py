@@ -1185,6 +1185,26 @@ async def test_fork_disk_path_applies_its_overrides(checkpoint_client, monkeypat
     assert payload["memory_gb"] == 16
     assert payload["timeout_minutes"] == 30
     assert payload["labels"] == ["b"]
+    assert "advanced_configs" not in payload
+
+
+@pytest.mark.asyncio
+async def test_fork_applies_advanced_monitoring_override(checkpoint_client, monkeypatch):
+    calls = []
+    payloads = []
+    mock_disk_fork(checkpoint_client, monkeypatch, calls, payloads)
+
+    await fork(checkpoint_client, advanced_monitoring=False)
+
+    assert payloads[0]["advanced_configs"] == {"advanced_monitoring": False}
+
+    calls.clear()
+    payloads.clear()
+    mock_disk_fork(checkpoint_client, monkeypatch, calls, payloads)
+
+    await fork(checkpoint_client, advanced_monitoring=True)
+
+    assert payloads[0]["advanced_configs"] == {"advanced_monitoring": True}
 
 
 @pytest.mark.asyncio

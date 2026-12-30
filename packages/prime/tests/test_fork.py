@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace
 
+from prime_cli.client import APIError
 from prime_cli.main import app
 from typer.testing import CliRunner
 
@@ -48,6 +49,7 @@ def test_prime_fork_posts_to_environment_fork_endpoint(monkeypatch):
     }
     assert "Forked openai/gsm8k to alice/gsm8k" in result.output
     assert "prime env pull alice/gsm8k" in result.output
+    assert "pyproject.toml" not in result.output
 
 
 def test_prime_fork_uses_configured_team_id(monkeypatch):
@@ -97,6 +99,44 @@ def test_prime_fork_team_slug_overrides_configured_team_id(monkeypatch):
         "json": {"team_slug": "research"},
     }
     assert json.loads(result.output)["slug"] == "alice/gsm8k"
+
+
+def test_prime_fork_sends_the_chosen_name(monkeypatch):
+    captured = {}
+
+    class DummyAPIClient:
+        config = SimpleNamespace(team_id="configured-team")
+
+        def post(self, endpoint, json=None):
+            captured["json"] = json
+            response = _fork_response()
+            response["data"].update(name="my-gsm8k", slug="alice/my-gsm8k")
+            return response
+
+    monkeypatch.setattr("prime_cli.commands.fork.APIClient", DummyAPIClient)
+
+    result = runner.invoke(app, ["env", "fork", "openai/gsm8k", "--name", "my-gsm8k"], env=TEST_ENV)
+
+    assert result.exit_code == 0
+    assert captured["json"] == {"name": "my-gsm8k", "team_id": "configured-team"}
+    assert "Forked openai/gsm8k to alice/my-gsm8k" in result.output
+    # The code still has the original's name, and a push goes by the code's.
+    assert 'set name = "my-gsm8k" in pyproject.toml' in result.output
+
+
+def test_prime_fork_says_why_a_name_was_refused(monkeypatch):
+    class DummyAPIClient:
+        config = SimpleNamespace(team_id=None)
+
+        def post(self, endpoint, json=None):
+            raise APIError("The name 'taken' is taken. Choose another name for the fork.")
+
+    monkeypatch.setattr("prime_cli.commands.fork.APIClient", DummyAPIClient)
+
+    result = runner.invoke(app, ["fork", "openai/gsm8k", "-n", "taken"], env=TEST_ENV)
+
+    assert result.exit_code == 1
+    assert "The name 'taken' is taken" in result.output
 
 
 def test_prime_fork_rejects_versioned_sources():

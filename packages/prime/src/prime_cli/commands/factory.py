@@ -59,7 +59,10 @@ FACTORY_NODES_JSON_HELP = json_output_help(
     ".nodes[] = {name, state, gpu_type, gpus_total, gpus_used, assigned_to,",
     "            slurm_bucket, partitions, taint_reason, power_cycle_requested_at}",
     ".partitions = [<name>] — [] means in no partition (state no_partition)",
-    ".taint_reason = {taints, validation, validation_failure, validation_failure_at}",
+    ".taint_reason = {taints, validation, validation_failure, validation_message,",
+    "                 validation_failure_at}",
+    ".validation_message = what a pending node's validation last reported; may be a",
+    "                      check still in progress",
     ".power_cycle_requested_at = when a reboot was requested (ISO 8601 UTC), or",
     "                            'pending'; null when no reboot is pending",
     ".sources[] = {kind, status, observed_at} — one capacity entry per cluster,",
@@ -1540,10 +1543,16 @@ def _partitions_cell(node: FactoryNode) -> str:
 
 
 def _validation_failure_lines(nodes: List[FactoryNode]) -> List[str]:
-    """One line per node whose hardware validation failed, with the recorded failure."""
+    """One line per node whose hardware validation failed or is pending with a message."""
     lines = []
     for node in nodes:
         reason = node.taint_reason
+        if reason is not None and reason.validation == "pending" and reason.validation_message:
+            lines.append(
+                f"{rich_escape(node.name)}: validation pending"
+                f" — {rich_escape(reason.validation_message)}"
+            )
+            continue
         if reason is None or not (reason.validation_failure or reason.validation == "failed"):
             continue
         line = f"{rich_escape(node.name)}: validation failed"

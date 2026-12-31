@@ -1,16 +1,12 @@
 import hashlib
 import json
 import os
-import subprocess
-import time
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 import typer
 from rich.table import Table
 from rich.text import Text
-
-from prime_cli.core import Config
 
 from ..api.pods import HistoryObj, Pod, PodsClient, PodStatus
 from ..client import APIClient, APIError
@@ -534,106 +530,6 @@ def history(
                     f"{min(limit, remaining)} items.[/yellow]"
                 )
 
-    except APIError as e:
-        console.print(f"[red]Error:[/red] {str(e)}")
-        raise typer.Exit(1)
-    except Exception as e:
-        console.print(f"[red]Unexpected error:[/red] {str(e)}")
-        import traceback
-
-        traceback.print_exc()
-        raise typer.Exit(1)
-
-
-@app.command(name="connect", no_args_is_help=True)
-@app.command(name="ssh", no_args_is_help=True)
-def connect(pod_id: str) -> None:
-    """SSH / connect to a pod using configured SSH key"""
-    try:
-        base_client = APIClient()
-        pods_client = PodsClient(base_client)
-
-        # Keep trying until SSH connection is available
-        status_message = "[bold blue]Waiting for SSH connection to become available..."
-        with console.status(status_message, spinner="dots"):
-            while True:
-                # Get pod status to check SSH connection details
-                statuses = pods_client.get_status([pod_id])
-                if not statuses:
-                    console.print(f"[red]No status found for pod {pod_id}[/red]")
-                    raise typer.Exit(1)
-
-                status = statuses[0]
-                if status.ssh_connection:
-                    break
-
-                # Wait before retrying
-                time.sleep(5)  # Wait 5 seconds before retrying
-
-        # Get SSH key path from config
-        ssh_key_path = Config().ssh_key_path
-        if not os.path.exists(ssh_key_path):
-            console.print(f"[red]SSH key not found at {ssh_key_path}[/red]")
-            raise typer.Exit(1)
-
-        console.print(f"[blue]Using SSH key:[/blue] {ssh_key_path}")
-        console.print("[dim]To change SSH key path, use: prime config set-ssh-key-path[/dim]")
-
-        ssh_conn = status.ssh_connection
-        # Handle ssh_conn being either a string or list of strings
-        connections: List[str] = []
-        if isinstance(ssh_conn, List):
-            # Filter out None values and convert to strings
-            connections = [str(conn) for conn in ssh_conn if conn is not None]
-        else:
-            connections = [str(ssh_conn)] if ssh_conn else []
-
-        if not connections:
-            console.print("[red]No valid SSH connections available[/red]")
-            raise typer.Exit(1)
-
-        # If multiple connections available, let user choose
-        connection_str: str
-        if len(connections) > 1:
-            console.print("\nMultiple nodes available. Please select one:")
-            for idx, conn in enumerate(connections):
-                console.print(f"[blue]{idx + 1}[/blue]) {conn}")
-
-            choice = typer.prompt("Enter node number", type=int, default=1, show_default=False)
-
-            if choice < 1 or choice > len(connections):
-                console.print("[red]Invalid selection[/red]")
-                raise typer.Exit(1)
-
-            connection_str = connections[choice - 1]
-        else:
-            connection_str = connections[0]
-
-        connection_parts = connection_str.split(" -p ")
-        host = connection_parts[0]
-        port = connection_parts[1] if len(connection_parts) > 1 else "22"
-
-        ssh_command = [
-            "ssh",
-            "-i",
-            ssh_key_path,
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-p",
-            port,
-            host,
-        ]
-
-        # Execute SSH command
-        try:
-            subprocess.run(ssh_command)
-        except subprocess.CalledProcessError as e:
-            console.print(f"[red]SSH connection failed: {str(e)}[/red]")
-            raise typer.Exit(1)
-
-    except typer.Abort:
-        console.print("\n[yellow]Operation cancelled[/yellow]")
-        raise typer.Exit(0)
     except APIError as e:
         console.print(f"[red]Error:[/red] {str(e)}")
         raise typer.Exit(1)

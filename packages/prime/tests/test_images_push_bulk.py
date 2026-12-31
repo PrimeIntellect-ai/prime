@@ -257,7 +257,7 @@ def test_rate_limited_submit_retries(tmp_path, fake_api, monkeypatch):
     _make_context(tmp_path, "a")
     manifest = tmp_path / "builds.jsonl"
     _write_manifest(manifest, [{"image": "app-a:v1", "context": "a"}])
-    fake_api.build_error_queue = [APIError("HTTP 429: Too Many Requests (per-token limit)")]
+    fake_api.build_error_queue = [APIError("Too Many Requests (per-token limit)", status_code=429)]
 
     result = runner.invoke(app, ["images", "push-bulk", "--manifest", str(manifest)], env=TEST_ENV)
 
@@ -272,7 +272,10 @@ def test_quota_429_aborts_and_skips_remaining(tmp_path, fake_api, monkeypatch):
     manifest = tmp_path / "builds.jsonl"
     _write_manifest(manifest, [{"image": f"app-{n}:v1", "context": n} for n in ("a", "b", "c")])
     fake_api.build_error_queue = [
-        APIError("HTTP 429: Image limit exceeded. Personal has 100 images. Maximum allowed is 100.")
+        APIError(
+            "Image limit exceeded. Personal has 100 images. Maximum allowed is 100.",
+            status_code=429,
+        )
     ]
 
     result = runner.invoke(app, ["images", "push-bulk", "--manifest", str(manifest)], env=TEST_ENV)

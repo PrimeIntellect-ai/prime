@@ -164,7 +164,7 @@ class _DummyAPIClient:
         self.calls.append({"endpoint": endpoint, "params": params})
         if endpoint == STATUS_ENDPOINT:
             if self._status is None:
-                raise NotFoundError("HTTP 404: Not Found")
+                raise NotFoundError("Not Found", status_code=404)
             if isinstance(self._status, Exception):
                 raise self._status
             return self._status
@@ -366,7 +366,7 @@ def test_unknown_keys_are_tolerated_and_not_rendered(monkeypatch: pytest.MonkeyP
 
 
 def test_unknown_node_is_a_friendly_404(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install(monkeypatch, NotFoundError("HTTP 404: Not Found"))
+    _install(monkeypatch, NotFoundError("Not Found", status_code=404))
 
     result, output = _run("pc_123", "--node", "gpu-99")
 
@@ -428,10 +428,10 @@ def test_table_current_only_hides_trends(monkeypatch: pytest.MonkeyPatch) -> Non
 @pytest.mark.parametrize(
     ("error", "code", "exit_code"),
     [
-        (NotFoundError("HTTP 404: Not Found"), "not_found", 3),
+        (NotFoundError("Not Found", status_code=404), "not_found", 3),
         (UnauthorizedError("API key unauthorized."), "unauthorized", 4),
-        (ServerError("HTTP 503: unavailable"), "metrics_unavailable", 5),
-        (ServerError("HTTP 500: boom"), "server_error", 1),
+        (ServerError("unavailable", status_code=503), "metrics_unavailable", 5),
+        (ServerError("boom", status_code=500), "server_error", 1),
     ],
 )
 def test_json_errors_are_structured_on_stderr(
@@ -468,7 +468,10 @@ def test_json_usage_errors_are_structured(monkeypatch: pytest.MonkeyPatch) -> No
 
 @pytest.mark.parametrize(
     ("error", "exit_code"),
-    [(NotFoundError("HTTP 404: Not Found"), 3), (ServerError("HTTP 503: unavailable"), 1)],
+    [
+        (NotFoundError("Not Found", status_code=404), 3),
+        (ServerError("unavailable", status_code=503), 1),
+    ],
 )
 @pytest.mark.parametrize("selector", ["research h100", "2"])
 def test_failed_status_lookup_does_not_send_a_name_as_id(
@@ -496,7 +499,7 @@ def test_help_documents_current_only_errors_and_exit_codes() -> None:
 
 
 def test_failed_status_lookup_still_passes_an_id_through(monkeypatch: pytest.MonkeyPatch) -> None:
-    status = ServerError("HTTP 503: unavailable")
+    status = ServerError("unavailable", status_code=503)
     dummy = _install(monkeypatch, _payload(), status=status, team_id="team-1")
 
     result, _ = _run("pc_123")
@@ -529,10 +532,10 @@ def test_unavailable_metrics_say_why(
 @pytest.mark.parametrize(
     ("error", "expected", "exit_code"),
     [
-        (NotFoundError("HTTP 404: Not Found"), "was not found, or you are not a member", 3),
-        (ServerError("HTTP 503: unavailable"), "the metrics store can't be reached", 5),
+        (NotFoundError("Not Found", status_code=404), "was not found, or you are not a member", 3),
+        (ServerError("unavailable", status_code=503), "the metrics store can't be reached", 5),
         (UnauthorizedError("API key unauthorized."), "need the factory read scope", 4),
-        (ServerError("HTTP 500: boom"), "HTTP 500: boom", 1),
+        (ServerError("boom", status_code=500), "boom", 1),
     ],
 )
 def test_api_errors_are_friendly(
@@ -550,7 +553,7 @@ def test_api_errors_are_friendly(
 
 def test_not_found_without_a_team_points_at_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     """A teamless 404 is usually an unresolved display name, not a missing cluster."""
-    _install(monkeypatch, NotFoundError("HTTP 404: Not Found"))
+    _install(monkeypatch, NotFoundError("Not Found", status_code=404))
 
     result, output = _run("dell-h100-nj")
 
@@ -593,7 +596,7 @@ def test_an_unknown_id_falls_back_to_the_status_lookup(monkeypatch: pytest.Monke
     status = _status({"id": "pc_123", "display_name": "abcdefghij0123456789"})
     dummy = _install(
         monkeypatch,
-        NotFoundError("HTTP 404: Not Found"),
+        NotFoundError("Not Found", status_code=404),
         _payload(),
         status=status,
         team_id="team-1",
@@ -610,7 +613,7 @@ def test_a_resolved_name_does_not_look_up_twice(monkeypatch: pytest.MonkeyPatch)
     """A name already cost a status call; a 404 after it is the answer, not a retry."""
     status = _status({"id": "pc_123", "display_name": "research-h100"})
     dummy = _install(
-        monkeypatch, NotFoundError("HTTP 404: Not Found"), status=status, team_id="team-1"
+        monkeypatch, NotFoundError("Not Found", status_code=404), status=status, team_id="team-1"
     )
 
     result, output = _run("research-h100", "--node", "gpu-99")
@@ -624,7 +627,7 @@ def test_a_node_404_without_a_team_still_points_at_switch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The cause is the same with --node: nothing can resolve a name without a team."""
-    _install(monkeypatch, NotFoundError("HTTP 404: Not Found"))
+    _install(monkeypatch, NotFoundError("Not Found", status_code=404))
 
     result, output = _run("dell-h100-nj", "--node", "gpu-01")
 
@@ -683,7 +686,7 @@ def test_watch_refreshes_and_survives_a_failed_refresh(monkeypatch: pytest.Monke
     dummy = _install(
         monkeypatch,
         _payload(),
-        ServerError("HTTP 503: unavailable"),
+        ServerError("unavailable", status_code=503),
         _payload(nodes=[_node("gpu-01", util=12.0)]),
     )
     sleeps = _stop_after(monkeypatch, 3)

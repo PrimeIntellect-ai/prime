@@ -10,8 +10,7 @@ from .commands.env import app as env_app
 from .commands.evals import app as evals_app
 from .commands.factory import app as factory_app
 from .commands.feedback import app as feedback_app
-from .commands.fork import FORK_JSON_HELP
-from .commands.fork import fork as fork_command
+from .commands.fork import FORK_JSON_HELP, deprecated_fork
 from .commands.images import app as images_app
 from .commands.inference import app as inference_app
 from .commands.lab import app as lab_app
@@ -23,12 +22,14 @@ from .commands.rl import app as train_app
 from .commands.sandbox import app as sandbox_app
 from .commands.secrets import app as secret_app
 from .commands.switch import app as switch_app
+from .commands.tasks import app as tasks_app
+from .commands.tasksets import app as tasksets_app
 from .commands.teams import app as teams_app
 from .commands.traces import app as traces_app
 from .commands.tunnel import app as tunnel_app
 from .commands.upgrade import app as upgrade_app
 from .commands.volumes import app as volumes_app
-from .commands.wallet import WALLET_JSON_HELP, wallet_command
+from .commands.wallet import app as wallet_app
 from .commands.whoami import app as whoami_app
 from .core import Config
 from .utils import PlainTyper, get_console
@@ -41,12 +42,30 @@ app = PlainTyper(
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 
+# Inference commands
+app.add_typer(inference_app, name="inference", rich_help_panel="Inference")
+
+# Data Factory commands
+app.add_typer(traces_app, name="traces", rich_help_panel="Data Factory")
+# Hidden while pipelines are behind their flag on the platform.
+app.add_typer(pipelines_app, name="pipelines", rich_help_panel="Data Factory", hidden=True)
+# Hidden until stored tasksets can be used in hosted evals and training.
+app.add_typer(tasks_app, name="tasks", rich_help_panel="Data Factory", hidden=True)
+app.add_typer(tasksets_app, name="tasksets", rich_help_panel="Data Factory", hidden=True)
+app.add_typer(env_app, name="env", rich_help_panel="Data Factory")
+app.command(
+    "fork",
+    help="Deprecated alias for `prime env fork`.",
+    rich_help_panel="Data Factory",
+    hidden=True,
+    epilog=FORK_JSON_HELP,
+)(deprecated_fork)
+
 # Model Factory commands
 app.add_typer(lab_app, name="lab", hidden=True, deprecated=True)
-app.add_typer(env_app, name="env", rich_help_panel="Model Factory")
-app.command("fork", rich_help_panel="Model Factory", epilog=FORK_JSON_HELP)(fork_command)
 app.add_typer(evals_app, name="eval", rich_help_panel="Model Factory")
 app.add_typer(train_app, name="train", rich_help_panel="Model Factory")
+app.add_typer(factory_app, name="factory", rich_help_panel="Model Factory")
 app.add_typer(volumes_app, name="volumes", rich_help_panel="Model Factory")
 app.add_typer(
     train_app,
@@ -55,17 +74,12 @@ app.add_typer(
     hidden=True,
     rich_help_panel="Model Factory",
 )
-app.add_typer(traces_app, name="traces", rich_help_panel="Model Factory")
-# Hidden while pipelines are behind their flag on the platform.
-app.add_typer(pipelines_app, name="pipelines", rich_help_panel="Data Factory", hidden=True)
 
 # Compute commands
-app.add_typer(factory_app, name="factory", rich_help_panel="Compute")
-app.add_typer(pods_app, name="pods", rich_help_panel="Compute")
 app.add_typer(sandbox_app, name="sandbox", rich_help_panel="Compute")
 app.add_typer(images_app, name="images", rich_help_panel="Compute")
+app.add_typer(pods_app, name="pods", rich_help_panel="Compute")
 app.add_typer(tunnel_app, name="tunnel", rich_help_panel="Compute")
-app.add_typer(inference_app, name="inference", rich_help_panel="Compute")
 
 # Account commands
 app.add_typer(login_app, name="login", rich_help_panel="Account")
@@ -77,7 +91,7 @@ app.add_typer(config_app, name="config", rich_help_panel="Account")
 app.add_typer(auth_app, name="auth", rich_help_panel="Account")
 app.add_typer(teams_app, name="teams", rich_help_panel="Account")
 app.add_typer(secret_app, name="secret", rich_help_panel="Account")
-app.command("wallet", rich_help_panel="Account", epilog=WALLET_JSON_HELP)(wallet_command)
+app.add_typer(wallet_app, name="wallet", rich_help_panel="Account")
 app.add_typer(upgrade_app, name="upgrade", rich_help_panel="Account")
 app.add_typer(upgrade_app, name="update", rich_help_panel="Account", hidden=True)
 app.add_typer(feedback_app, name="feedback", rich_help_panel="Account")

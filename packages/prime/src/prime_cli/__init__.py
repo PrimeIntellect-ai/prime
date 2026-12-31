@@ -19,7 +19,7 @@ from prime_cli.core import (
     Config,
 )
 
-__version__ = "0.35.1"
+__version__ = "0.38.0"
 
 __all__ = [
     "APIClient",

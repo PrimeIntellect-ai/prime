@@ -16,7 +16,7 @@ from ..api.factory_slurm import (
     FactorySlurmMember,
 )
 from ..client import APIClient, APIError
-from ..core import Config
+from ..core import Config, is_http_status
 from ..utils import (
     PlainTyper,
     confirm_or_skip,
@@ -408,6 +408,74 @@ def remove_member(
     )
 
 
+@app.command(name="add-ssh-key", no_args_is_help=True)
+def add_ssh_key(
+    cluster_id: str,
+    username: str,
+    ssh_key: str = typer.Option(..., "--ssh-key", help="Authorized SSH public key line."),
+    team: Optional[str] = TEAM_OPTION,
+) -> None:
+    """Add one SSH key to an existing member, without touching their other
+    keys or sudo access. Requires team admin.
+
+    Use this instead of remove-member + add-member when a member just
+    needs a second key (e.g. a new devbox): recreating the member resets
+    sudo to no, since add-member has no way to set it.
+    """
+    err_console = _stderr_console_for("table")
+    team_id = _resolve_team_id(team, err_console)
+    if not team_id:
+        return
+
+    try:
+        member = _client().add_ssh_key(team_id, cluster_id, username, ssh_key)
+        try:
+            parsed = FactorySlurmMember.model_validate(member)
+        except Exception as exc:
+            raise APIError("Slurm cluster API returned a malformed response body.") from exc
+    except APIError as e:
+        _plain_error(e, err_console)
+
+    console.print(
+        f"[green]Successfully added a key to {escape(username)} on {escape(cluster_id)}[/green]"
+    )
+    _print_member(parsed)
+
+
+@app.command(name="remove-ssh-key", no_args_is_help=True)
+def remove_ssh_key(
+    cluster_id: str,
+    username: str,
+    key_prefix: str,
+    team: Optional[str] = TEAM_OPTION,
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
+) -> None:
+    """Remove one SSH key from a member by a prefix of its base64 blob (at
+    least 8 characters — see `prime factory slurm members` for the full
+    key). Requires team admin. Refuses to remove a member's last key; use
+    remove-member instead.
+    """
+    err_console = _stderr_console_for("table")
+    team_id = _resolve_team_id(team, err_console)
+    if not team_id:
+        return
+
+    if not confirm_or_skip(
+        f"Remove the key starting {key_prefix!r} from {username} on {cluster_id}?", yes
+    ):
+        console.print("Cancelled")
+        return
+
+    try:
+        _client().remove_ssh_key(team_id, cluster_id, username, key_prefix)
+    except (APIError, ValueError) as e:
+        _plain_error(e, err_console)
+
+    console.print(
+        f"[green]Successfully removed a key from {escape(username)} on {escape(cluster_id)}[/green]"
+    )
+
+
 RESIZE_JSON_HELP = json_output_help(
     ". = {numNodes, added[], removed[]}",
     "numNodes: new total node count after resize",
@@ -418,32 +486,23 @@ RESIZE_JSON_HELP = json_output_help(
 
 
 RESIZE_ERROR_HINTS = {
-    "HTTP 400": ("Ensure numNodes is >= 1 and <= 512 with sufficient resources."),
-    "HTTP 403": (
+    400: ("Ensure numNodes is >= 1 and <= 512 with sufficient resources."),
+    403: (
         "Resizing requires an API key with the factory:write scope, team admin "
         "privileges, and a cluster with self-service enabled."
     ),
-    "HTTP 404": "Cluster not found. Check the cluster ID and team context.",
-    "HTTP 409": (
+    404: "Cluster not found. Check the cluster ID and team context.",
+    409: (
         "The cluster may not be running, another operation is in progress, "
         "or there are insufficient idle nodes."
     ),
-    "HTTP 502": "Node labels were changed but verification failed. Check cluster status.",
-    "HTTP 503": ("Slurm state unavailable. This is likely temporary - please retry in a moment."),
+    502: "Node labels were changed but verification failed. Check cluster status.",
+    503: ("Slurm state unavailable. This is likely temporary - please retry in a moment."),
 }
 LOOKUP_403_HINT = "Looking up the cluster requires an API key with the slurm_clusters:read scope."
 
 RESIZE_WAIT_TIMEOUT_S = 300
 RESIZE_POLL_INTERVAL_S = 5
-
-
-def _resize_error_hint(error: APIError) -> Optional[str]:
-    """Status-code-specific guidance for a failed resize request."""
-    error_str = str(error)
-    for status, hint in RESIZE_ERROR_HINTS.items():
-        if status in error_str:
-            return hint
-    return None
 
 
 def _target_gpu_count(
@@ -546,7 +605,7 @@ def resize_cluster(
         cluster = _find_cluster(team_id, cluster_id, err_console)
     except (APIError, ValueError) as e:
         err_console.print(f"[red]Error:[/red] {escape(str(e))}")
-        if "HTTP 403" in str(e):
+        if is_http_status(e, 403):
             err_console.print(f"[dim]{LOOKUP_403_HINT}[/dim]")
         raise typer.Exit(1)
     gpus_before = cluster.gpu_count
@@ -567,7 +626,7 @@ def resize_cluster(
         response = _client().resize_cluster(team_id, cluster_id, nodes)
     except APIError as e:
         err_console.print(f"[red]Error:[/red] {escape(str(e))}")
-        hint = _resize_error_hint(e)
+        hint = RESIZE_ERROR_HINTS.get(e.status_code)
         if hint:
             err_console.print(f"[dim]{hint}[/dim]")
         raise typer.Exit(1)

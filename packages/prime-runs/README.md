@@ -93,9 +93,9 @@ run.finish()
   platform raises escapes into your loop; `on_error="raise"` surfaces the first
   failure from `flush()` or `finish()`, for tests and CI. Platform errors are
   the `prime_traces` exception family.
-- **Degrades.** A transient failure costs its batch, three in a row retire the
-  sink (a training run pauses it for five minutes instead), and a full queue
-  (10,000 records waiting) drops a new batch rather than stalling the run.
+- **Degrades.** A transient failure costs its batch, three in a row pause the
+  sink for five minutes, and a full queue (10,000 records waiting) drops a new
+  batch rather than stalling the run. Records logged during a pause are lost.
   Losses are counted in `run.dropped_records` and `run.failed_records`.
 - **Drains on exit.** `finish()` gives queued uploads up to `finish_timeout`
   (300 s) before closing the run out; an abort path can pass

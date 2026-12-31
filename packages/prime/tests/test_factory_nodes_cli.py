@@ -618,6 +618,15 @@ def test_nodes_tainted_shows_validation_reason_and_failure(
             ),
             _node("gpu-03", state="tainted", taint_reason={"taints": ["nvidia.com/gpu=xid"]}),
             _node("gpu-04", state="tainted"),
+            _node(
+                "gpu-05",
+                state="tainted",
+                taint_reason={
+                    "taints": ["primeintellect.ai/validation=pending"],
+                    "validation": "pending",
+                    "validation_message": "gpu-burn: 0000:c1:00.0 173 TFLOPS",
+                },
+            ),
         ]
     )
     _install(monkeypatch, payload)
@@ -634,6 +643,7 @@ def test_nodes_tainted_shows_validation_reason_and_failure(
         in output
     )
     assert "gpu-01: validation" not in output
+    assert "gpu-05: validation pending — gpu-burn: 0000:c1:00.0 173 TFLOPS" in output
 
     result = runner.invoke(app, ["factory", "nodes", "--json"], env=TEST_ENV)
     nodes = json.loads(result.output)["clusters"][0]["nodes"]

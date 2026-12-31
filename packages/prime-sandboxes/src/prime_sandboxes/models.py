@@ -11,6 +11,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     ValidationInfo,
     computed_field,
     model_validator,
@@ -526,9 +527,10 @@ class SSHSession(BaseModel):
 class AdvancedConfigs(BaseModel):
     """Advanced configuration options for sandbox"""
 
-    # Reserved for future advanced configuration options
     # Allow extra fields for backward compatibility with existing data
     model_config = ConfigDict(extra="allow")
+
+    advanced_monitoring: Optional[StrictBool] = None
 
 
 class StartCommand(BaseModel):
@@ -581,7 +583,6 @@ class Sandbox(BaseModel):
     error_message: Optional[str] = Field(None, alias="errorMessage")
     user_id: Optional[str] = Field(None, alias="userId")
     team_id: Optional[str] = Field(None, alias="teamId")
-    region: Optional[str] = None
     pending_image_build_id: Optional[str] = Field(default=None, alias="pendingImageBuildId")
     resume_at: Optional[datetime] = Field(default=None, alias="resumeAt")
 
@@ -866,7 +867,6 @@ class CreateSandboxRequest(BaseModel):
     secrets: Optional[Dict[str, str]] = None
     labels: List[str] = Field(default_factory=list)
     team_id: Optional[str] = None
-    region: Optional[str] = None
     advanced_configs: Optional[AdvancedConfigs] = None
     idempotency_key: Optional[str] = None
     # Client-side only: when set, the sandbox joins this LAN network with these
@@ -970,6 +970,15 @@ class SandboxLogsResponse(BaseModel):
     """Sandbox logs response model"""
 
     logs: str
+
+
+class GPUAvailability(BaseModel):
+    """Whether a sandbox asking for that many GPUs of ``gpu_type`` could be
+    placed now, from GET /sandbox/gpu-availability. A snapshot, not a reservation."""
+
+    gpu_type: str
+    available: bool
+    sxm: bool = False  # NVSwitch node: a sandbox takes 1 GPU or the whole node
 
 
 class SandboxEvent(BaseModel):

@@ -94,6 +94,18 @@ jobs:
     - name: Reject remote installer scripts piped into a shell
       run: python3 .github/scripts/check_dockerfiles_no_pipe_sh.py
 
+  check-setup-uv-pins:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+
+    - name: Assert every uv install pins an exact version and checksum
+      run: |
+        python3 -m unittest discover -s .github/scripts -p "test_check_setup_uv_pins.py"
+        python3 .github/scripts/check_setup_uv_pins.py
+
   lock-check:
     # Advisory check: warns (does not fail) if uv.lock has drifted from
     # pyproject.toml or has been hand-edited. Surfaces stale locks early
@@ -106,7 +118,8 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
       with:
-        version: "latest"
+        version: "0.13.15"
+        checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
 
     - name: Check uv.lock drift (advisory)
       run: |
@@ -137,7 +150,8 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
       with:
-        version: "latest"
+        version: "0.13.15"
+        checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
 
     - name: Install dependencies
       working-directory: packages/prime-sandboxes
@@ -174,7 +188,8 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
       with:
-        version: "latest"
+        version: "0.13.15"
+        checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
 
     - name: Install dependencies
       working-directory: packages/prime-traces
@@ -201,7 +216,8 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
       with:
-        version: "latest"
+        version: "0.13.15"
+        checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
 
     - name: Install dependencies
       working-directory: packages/prime-tunnel
@@ -228,7 +244,8 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
       with:
-        version: "latest"
+        version: "0.13.15"
+        checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
 
     - name: Install dependencies
       working-directory: packages/prime-evals
@@ -255,7 +272,8 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
       with:
-        version: "latest"
+        version: "0.13.15"
+        checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
 
     - name: Install dependencies
       working-directory: packages/prime-runs
@@ -282,7 +300,8 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
       with:
-        version: "latest"
+        version: "0.13.15"
+        checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
 
     - name: Install dependencies
       working-directory: packages/prime
@@ -310,7 +329,8 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
       with:
-        version: "latest"
+        version: "0.13.15"
+        checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
 
     - name: Install dependencies
       working-directory: packages/prime
@@ -341,7 +361,8 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
       with:
-        version: "latest"
+        version: "0.13.15"
+        checksum: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"  # uv-x86_64-unknown-linux-gnu.tar.gz
 
     - name: Install dependencies
       working-directory: packages/prime

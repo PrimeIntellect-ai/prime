@@ -94,6 +94,7 @@ from .exceptions import (
     UploadTimeoutError,
 )
 from .models import (
+    AdvancedConfigs,
     BackgroundJob,
     BackgroundJobStatus,
     BackgroundJobStatusSnapshot,
@@ -108,6 +109,7 @@ from .models import (
     DeleteSandboxCheckpointsResponse,
     EgressPolicyStatus,
     FileUploadResponse,
+    GPUAvailability,
     HeaderRule,
     LanNetwork,
     LanNetworkCheckpoint,
@@ -478,8 +480,22 @@ class _AsyncPollLeaseRegistry:
             await changed.wait()
 
 
-@functools.lru_cache(maxsize=1)
+_PEM_CERT_MARKER = b"-----BEGIN CERTIFICATE-----"
+
+
 def _ca_bundle() -> bytes:
+    """Resolve the PEM CA bundle for pyqwest transports.
+
+    Honors SSL_CERT_FILE (replacing certifi and failing closed when missing or
+    containing no PEM certificates) and falls back to certifi.where() when unset.
+    """
+    cert_file = os.environ.get("SSL_CERT_FILE")
+    if cert_file:
+        with open(cert_file, "rb") as ca_file:
+            data = ca_file.read()
+        if _PEM_CERT_MARKER not in data:
+            raise ValueError(f"SSL_CERT_FILE did not contain any PEM certificates: {cert_file}")
+        return data
     with open(certifi.where(), "rb") as ca_file:
         return ca_file.read()
 
@@ -529,7 +545,8 @@ class _ExecSession:
             session_uuid=self.uuid,
             after_sequence=0,
         )
-        self.deadline = time.monotonic() + timeout
+        self.started_at = time.monotonic()
+        self.deadline = self.started_at + timeout
         self.cursor = ReplayCursor(sandbox_id)
         self.stdout = bytearray()
         self.stderr = bytearray()
@@ -627,8 +644,8 @@ def _plaintext_transport() -> HTTPTransport:
     # conduitd authorizes every new LAN connection with a gateway round trip,
     # so idle connections stay pooled as long as direct LAN keeps them.
     # A bare HTTPTransport carries no trust roots on some pyqwest versions
-    # (only the default singleton does), so pass certifi's bundle explicitly:
-    # a process that fell back from the LAN reconnects through the gateway.
+    # (only the default singleton does), so pass the resolved CA bundle
+    # explicitly: a process that fell back from the LAN reconnects through the gateway.
     return HTTPTransport(
         tls_ca_cert=_ca_bundle(),
         tcp_keepalive_interval=_PLAINTEXT_TCP_KEEPALIVE_SECONDS,
@@ -3182,6 +3199,29 @@ class SandboxClient:
         )
         return SandboxErrorContext.model_validate(response)
 
+    def get_gpu_availability(
+        self,
+        gpu_type: Optional[str] = None,
+        gpu_count: int = 1,
+        team_id: Optional[str] = None,
+        spot: bool = False,
+    ) -> List[GPUAvailability]:
+        """Whether a GPU sandbox could be placed right now, per GPU type.
+
+        ``gpu_type`` omitted checks every type sandboxes offer. ``spot`` checks for
+        a spot sandbox. A snapshot, not a reservation: a create may still wait or fail.
+        """
+        params: Dict[str, Any] = {"gpu_count": gpu_count}
+        if gpu_type is not None:
+            params["gpu_type"] = gpu_type
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        if team_id is not None:
+            params["team_id"] = team_id
+        if spot:
+            params["spot"] = "true"
+        response = self.client.request("GET", "/sandbox/gpu-availability", params=params)
+        return [GPUAvailability.model_validate(g) for g in response.get("gpus", [])]
+
     def get_events(self, sandbox_id: str) -> List[SandboxEvent]:
         """Get the owner-scoped lifecycle event timeline for a sandbox."""
         response = self.client.request("GET", f"/sandbox/{sandbox_id}/events")
@@ -3427,6 +3467,19 @@ class SandboxClient:
             )
         return PausedSandbox.model_validate(response)
 
+    def update_timeout(self, sandbox_id: str, timeout_minutes: int) -> Sandbox:
+        """Set the lifetime of an existing VM sandbox to ``timeout_minutes``.
+
+        The value is the total lifetime counted from the sandbox's start, not
+        additional time from now, and follows the same rules as ``create``. The
+        backend rejects a value whose deadline has already passed."""
+        response = self.client.request(
+            "PUT",
+            f"/sandbox/{sandbox_id}/timeout",
+            json={"timeout_minutes": timeout_minutes},
+        )
+        return Sandbox.model_validate(response)
+
     def resume(self, sandbox_id: str) -> Sandbox:
         """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously
         (``wait_for_resume`` waits for it)."""
@@ -3490,13 +3543,14 @@ class SandboxClient:
         cpu_cores: Optional[float] = None,
         memory_gb: Optional[float] = None,
         with_memory: bool = False,
+        advanced_monitoring: Optional[bool] = None,
         timeout_seconds: float = 300,
     ) -> Sandbox:
         """Fork a running sandbox into a new sandbox that keeps its filesystem.
 
         By default the source's disk is checkpointed, the wait runs until the
         checkpoint is DURABLE, and the new sandbox takes the source's team,
-        region, shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
+        shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
         timeout, and labels; the source keeps running.
 
         With ``with_memory=True`` the fork also continues the source's memory
@@ -3522,6 +3576,11 @@ class SandboxClient:
         memory, so rekey or regenerate them in the workload.
         """
         _validate_fork_arguments(with_memory, cpu_cores, memory_gb, timeout_seconds)
+        advanced_configs = (
+            AdvancedConfigs(advanced_monitoring=advanced_monitoring)
+            if advanced_monitoring is not None
+            else None
+        )
         if not with_memory:
             source = self.get(sandbox_id)
             checkpoint = self.checkpoint(sandbox_id)
@@ -3531,7 +3590,6 @@ class SandboxClient:
                     name=name or f"{source.name}-fork",
                     checkpoint_id=checkpoint.id,
                     team_id=source.team_id,
-                    region=source.region,
                     cpu_cores=source.cpu_cores if cpu_cores is None else cpu_cores,
                     memory_gb=source.memory_gb if memory_gb is None else memory_gb,
                     gpu_count=source.gpu_count,
@@ -3540,6 +3598,7 @@ class SandboxClient:
                         source.timeout_minutes if timeout_minutes is None else timeout_minutes
                     ),
                     labels=source.labels if labels is None else labels,
+                    advanced_configs=advanced_configs,
                 )
             )
         source, _ = self._pause_and_wait(sandbox_id, timeout_seconds)
@@ -3552,6 +3611,7 @@ class SandboxClient:
                 source.timeout_minutes if timeout_minutes is None else timeout_minutes
             ),
             labels=source.labels if labels is None else labels,
+            advanced_configs=advanced_configs,
         )
         try:
             forked = self.create(request)
@@ -4413,6 +4473,7 @@ class SandboxClient:
                     continue
 
                 if e.code == Code.DEADLINE_EXCEEDED:
+                    elapsed = time.monotonic() - session.started_at
                     ctx = self._get_sandbox_error_context(sandbox_id)
                     if ctx["status"] is not None and ctx["status"] != "RUNNING":
                         _raise_not_running_error(sandbox_id, ctx, command=command, cause=e)
@@ -4422,6 +4483,7 @@ class SandboxClient:
                         effective_timeout,
                         stdout=session.stdout.decode("utf-8", errors="replace"),
                         stderr=session.stderr.decode("utf-8", errors="replace"),
+                        elapsed=elapsed,
                     )
                     _attach_lookup_note(timeout_err, ctx)
                     raise timeout_err from e
@@ -5763,6 +5825,29 @@ class AsyncSandboxClient:
         )
         return SandboxErrorContext.model_validate(response)
 
+    async def get_gpu_availability(
+        self,
+        gpu_type: Optional[str] = None,
+        gpu_count: int = 1,
+        team_id: Optional[str] = None,
+        spot: bool = False,
+    ) -> List[GPUAvailability]:
+        """Whether a GPU sandbox could be placed right now, per GPU type.
+
+        ``gpu_type`` omitted checks every type sandboxes offer. ``spot`` checks for
+        a spot sandbox. A snapshot, not a reservation: a create may still wait or fail.
+        """
+        params: Dict[str, Any] = {"gpu_count": gpu_count}
+        if gpu_type is not None:
+            params["gpu_type"] = gpu_type
+        team_id = team_id if team_id is not None else self.client.config.team_id
+        if team_id is not None:
+            params["team_id"] = team_id
+        if spot:
+            params["spot"] = "true"
+        response = await self.client.request("GET", "/sandbox/gpu-availability", params=params)
+        return [GPUAvailability.model_validate(g) for g in response.get("gpus", [])]
+
     async def get_events(self, sandbox_id: str) -> List[SandboxEvent]:
         """Get the owner-scoped lifecycle event timeline for a sandbox (async)."""
         response = await self.client.request("GET", f"/sandbox/{sandbox_id}/events")
@@ -6024,6 +6109,19 @@ class AsyncSandboxClient:
             )
         return PausedSandbox.model_validate(response)
 
+    async def update_timeout(self, sandbox_id: str, timeout_minutes: int) -> Sandbox:
+        """Set the lifetime of an existing VM sandbox to ``timeout_minutes``.
+
+        The value is the total lifetime counted from the sandbox's start, not
+        additional time from now, and follows the same rules as ``create``. The
+        backend rejects a value whose deadline has already passed."""
+        response = await self.client.request(
+            "PUT",
+            f"/sandbox/{sandbox_id}/timeout",
+            json={"timeout_minutes": timeout_minutes},
+        )
+        return Sandbox.model_validate(response)
+
     async def resume(self, sandbox_id: str) -> Sandbox:
         """Request a resume of a paused VM sandbox; it reaches RUNNING asynchronously
         (``wait_for_resume`` waits for it)."""
@@ -6087,13 +6185,14 @@ class AsyncSandboxClient:
         cpu_cores: Optional[float] = None,
         memory_gb: Optional[float] = None,
         with_memory: bool = False,
+        advanced_monitoring: Optional[bool] = None,
         timeout_seconds: float = 300,
     ) -> Sandbox:
         """Fork a running sandbox into a new sandbox that keeps its filesystem.
 
         By default the source's disk is checkpointed, the wait runs until the
         checkpoint is DURABLE, and the new sandbox takes the source's team,
-        region, shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
+        shape (unless ``cpu_cores`` or ``memory_gb`` overrides it),
         timeout, and labels; the source keeps running.
 
         With ``with_memory=True`` the fork also continues the source's memory
@@ -6119,6 +6218,11 @@ class AsyncSandboxClient:
         memory, so rekey or regenerate them in the workload.
         """
         _validate_fork_arguments(with_memory, cpu_cores, memory_gb, timeout_seconds)
+        advanced_configs = (
+            AdvancedConfigs(advanced_monitoring=advanced_monitoring)
+            if advanced_monitoring is not None
+            else None
+        )
         if not with_memory:
             source = await self.get(sandbox_id)
             checkpoint = await self.checkpoint(sandbox_id)
@@ -6130,7 +6234,6 @@ class AsyncSandboxClient:
                     name=name or f"{source.name}-fork",
                     checkpoint_id=checkpoint.id,
                     team_id=source.team_id,
-                    region=source.region,
                     cpu_cores=source.cpu_cores if cpu_cores is None else cpu_cores,
                     memory_gb=source.memory_gb if memory_gb is None else memory_gb,
                     gpu_count=source.gpu_count,
@@ -6139,6 +6242,7 @@ class AsyncSandboxClient:
                         source.timeout_minutes if timeout_minutes is None else timeout_minutes
                     ),
                     labels=source.labels if labels is None else labels,
+                    advanced_configs=advanced_configs,
                 )
             )
         source, _ = await self._pause_and_wait(sandbox_id, timeout_seconds)
@@ -6151,6 +6255,7 @@ class AsyncSandboxClient:
                 source.timeout_minutes if timeout_minutes is None else timeout_minutes
             ),
             labels=source.labels if labels is None else labels,
+            advanced_configs=advanced_configs,
         )
         try:
             forked = await self.create(request)
@@ -7342,6 +7447,7 @@ class AsyncSandboxClient:
                     continue
 
                 if e.code == Code.DEADLINE_EXCEEDED:
+                    elapsed = time.monotonic() - session.started_at
                     ctx = await self._get_sandbox_error_context(sandbox_id)
                     if ctx["status"] is not None and ctx["status"] != "RUNNING":
                         _raise_not_running_error(sandbox_id, ctx, command=command, cause=e)
@@ -7351,6 +7457,7 @@ class AsyncSandboxClient:
                         effective_timeout,
                         stdout=session.stdout.decode("utf-8", errors="replace"),
                         stderr=session.stderr.decode("utf-8", errors="replace"),
+                        elapsed=elapsed,
                     )
                     _attach_lookup_note(timeout_err, ctx)
                     raise timeout_err from e

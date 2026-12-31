@@ -36,7 +36,7 @@ from rich.progress import (
 
 from ..api.rl import CheckpointDownloadPage, RLCheckpoint, RLClient
 from ..client import APIClient, APIError, APITimeoutError, ServerError, UnauthorizedError
-from ..core.client import ValidationError, default_user_agent
+from ..core.client import default_user_agent
 from ..utils import get_console, json_output_help, output_data_as_json, validate_output_format
 from ..utils.prompt import confirm_or_skip
 
@@ -66,7 +66,6 @@ PART_SUFFIX = ".part"
 STATE_FILE = ".prime-download.json"
 
 NOT_FOUND_MESSAGE = "Checkpoint not found, or you don't have access to it."
-_STATUS_PREFIX = re.compile(r"^HTTP (\d{3})\b")
 _URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
 
 
@@ -88,16 +87,6 @@ class _Retryable(Exception):
 
 def _redact(text: str) -> str:
     return _URL.sub("<url>", text)
-
-
-def _status(error: APIError) -> Optional[int]:
-    status = getattr(error, "status_code", None)
-    if isinstance(status, int):
-        return status
-    if isinstance(error, ValidationError):
-        return 422
-    match = _STATUS_PREFIX.match(str(error))
-    return int(match.group(1)) if match else None
 
 
 def _backoff(attempt: int) -> float:
@@ -167,7 +156,7 @@ class Manifest:
                     self.checkpoint_id, offset=offset, limit=PAGE_LIMIT
                 )
             except APIError as e:
-                status = _status(e)
+                status = e.status_code
                 if status == 404:
                     raise DownloadError(NOT_FOUND_MESSAGE) from None
                 if status == 409:

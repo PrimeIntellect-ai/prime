@@ -5,7 +5,6 @@ from prime_cli.commands.rl import (
     _load_config_stack,
     _load_toml,
     _looks_like_lora,
-    _warn_legacy_full_finetune_type,
 )
 
 
@@ -127,31 +126,3 @@ def test_looks_like_lora_prime_rl_config() -> None:
         "trainer": {},
     }
     assert _looks_like_lora(cfg) is False
-
-
-def test_warn_legacy_full_finetune_type_warns_on_leftover_type(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    printed: list[str] = []
-    monkeypatch.setattr(
-        "prime_cli.commands.rl.console.print",
-        lambda *args, **_: printed.append(" ".join(str(a) for a in args)),
-    )
-
-    _warn_legacy_full_finetune_type({"type": "full_finetune"}, "rl.toml")
-
-    assert any("type" in line and "no longer used" in line for line in printed)
-
-
-def test_warn_legacy_full_finetune_type_silent_without_type(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    printed: list[str] = []
-    monkeypatch.setattr(
-        "prime_cli.commands.rl.console.print",
-        lambda *args, **_: printed.append(" ".join(str(a) for a in args)),
-    )
-
-    _warn_legacy_full_finetune_type({"deployment": {"num_train_gpus": 1}}, "rl.toml")
-
-    assert printed == []

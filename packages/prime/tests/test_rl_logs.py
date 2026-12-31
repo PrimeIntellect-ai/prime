@@ -483,13 +483,13 @@ def test_follow_surfaces_api_errors_after_rendering(monkeypatch: pytest.MonkeyPa
         calls += 1
         if calls == 1:
             return "[adminlog] " + _json_log()
-        raise APIError("HTTP 403: denied")
+        raise APIError("denied", status_code=403)
 
     monkeypatch.setattr(RLClient, "get_logs", get_logs)
     result = CliRunner().invoke(app, ["train", "logs", RUN_ID, "--follow"])
     assert result.exit_code == 1
     assert "INFO [adminlog] Ready" in _plain(result.output)
-    assert "HTTP 403: denied" in result.output
+    assert "Error: denied" in result.output
 
 
 def test_follow_recovers_startup_and_rate_limit_without_reprinting(
@@ -499,11 +499,11 @@ def test_follow_recovers_startup_and_rate_limit_without_reprinting(
     second = "[trainer0]:" + _json_log(message="Second")
     responses = iter(
         [
-            APIError("HTTP 404: run is queued"),
+            APIError("run is queued", status_code=404),
             first,
-            APIError("HTTP 429: rate limited"),
-            APIError("HTTP 429: rate limited"),
-            APIError("HTTP 429: rate limited"),
+            APIError("rate limited", status_code=429),
+            APIError("rate limited", status_code=429),
+            APIError("rate limited", status_code=429),
             first + "\n" + second,
         ]
     )
@@ -758,7 +758,7 @@ def test_logs_run_not_started(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def mock_get(self: Any, endpoint: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
         calls["n"] += 1
-        raise APIError("Failed to get Hosted Training run logs: 404 run is queued")
+        raise APIError("run is queued", status_code=404)
 
     monkeypatch.setattr("prime_cli.core.APIClient.get", mock_get)
 
@@ -778,7 +778,7 @@ def test_logs_startup_marker_without_404_exits_error(
 
     def mock_get(self: Any, endpoint: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
         calls["n"] += 1
-        raise APIError("Failed to get Hosted Training run logs: HTTP 403: run is pending")
+        raise APIError("run is pending", status_code=403)
 
     monkeypatch.setattr("prime_cli.core.APIClient.get", mock_get)
 
@@ -796,7 +796,7 @@ def test_logs_queued_run_succeeds_when_logs_appear(monkeypatch: pytest.MonkeyPat
     def mock_get(self: Any, endpoint: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
         calls["n"] += 1
         if calls["n"] < 3:
-            raise APIError("Failed to get Hosted Training run logs: 404 run is queued")
+            raise APIError("run is queued", status_code=404)
         return {"logs": "orch-ready"}
 
     monkeypatch.setattr("prime_cli.core.APIClient.get", mock_get)
@@ -1210,7 +1210,7 @@ def test_components_trainer_only_sft_still_hides_the_rollout_side(
 # ---------- prime train logs on an ended run (ENG-8504) ----------
 
 ENDED_MESSAGE = f"Run {RUN_ID} has ended; use --all to view its full logs."
-NO_LOGS_DETAIL = "HTTP 404: No logs available for run"
+NO_LOGS_DETAIL = "No logs available for run"
 
 
 def _mock_logs_error(
@@ -1238,7 +1238,9 @@ def _mock_logs_error(
 def test_logs_on_ended_run_points_at_all(
     monkeypatch: pytest.MonkeyPatch, status: str, follow: bool
 ) -> None:
-    _mock_logs_error(monkeypatch, NotFoundError(NO_LOGS_DETAIL), _run_payload(status))
+    _mock_logs_error(
+        monkeypatch, NotFoundError(NO_LOGS_DETAIL, status_code=404), _run_payload(status)
+    )
 
     args = ["train", "logs", RUN_ID, *(["-f"] if follow else [])]
     result = CliRunner().invoke(app, args, env={"COLUMNS": "200"})
@@ -1251,7 +1253,9 @@ def test_logs_on_ended_run_points_at_all(
 
 
 def test_logs_without_logs_on_live_run_keeps_api_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mock_logs_error(monkeypatch, NotFoundError(NO_LOGS_DETAIL), _run_payload("RUNNING"))
+    _mock_logs_error(
+        monkeypatch, NotFoundError(NO_LOGS_DETAIL, status_code=404), _run_payload("RUNNING")
+    )
 
     result = CliRunner().invoke(app, ["train", "logs", RUN_ID], env={"COLUMNS": "200"})
 
@@ -1264,8 +1268,8 @@ def test_logs_without_logs_on_live_run_keeps_api_error(monkeypatch: pytest.Monke
 def test_logs_for_unknown_run_keeps_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _mock_logs_error(
         monkeypatch,
-        NotFoundError(f"HTTP 404: Run {RUN_ID} not found"),
-        NotFoundError(f"HTTP 404: Run {RUN_ID} not found"),
+        NotFoundError(f"Run {RUN_ID} not found", status_code=404),
+        NotFoundError(f"Run {RUN_ID} not found", status_code=404),
     )
 
     result = CliRunner().invoke(app, ["train", "logs", RUN_ID], env={"COLUMNS": "200"})
@@ -1278,7 +1282,11 @@ def test_logs_for_unknown_run_keeps_not_found(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_logs_keeps_api_error_when_status_lookup_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mock_logs_error(monkeypatch, NotFoundError(NO_LOGS_DETAIL), APIError("HTTP 502: Bad Gateway"))
+    _mock_logs_error(
+        monkeypatch,
+        NotFoundError(NO_LOGS_DETAIL, status_code=404),
+        APIError("Bad Gateway", status_code=502),
+    )
 
     result = CliRunner().invoke(app, ["train", "logs", RUN_ID], env={"COLUMNS": "200"})
 

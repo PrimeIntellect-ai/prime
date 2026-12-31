@@ -26,7 +26,7 @@ _real_identity_agent = volumes._identity_agent  # conftest stubs it
 
 def _no_route(*a, **kw):
     """An older backend: no POST …/transfer route, so get/put use a session."""
-    raise NotFoundError("HTTP 404: Not Found")
+    raise NotFoundError("Not Found", status_code=404)
 
 
 @pytest.fixture(autouse=True)
@@ -648,12 +648,12 @@ def test_scp_get_copies_when_remote_tree_is_clean(monkeypatch, tmp_path, _sessio
     ]
 
 
-def test_scp_get_failed_symlink_check_hints_tailnet(monkeypatch, tmp_path):
+def test_scp_get_failed_symlink_check_hints_the_network(monkeypatch, tmp_path):
     """An ssh check that cannot run is reported like a failed transfer."""
     _, _, commands = _setup(monkeypatch, tmp_path, {"ssh", "scp"}, run_code=255)
     result = _run("get", "data", "x", "out")
     assert result.exit_code == 255
-    assert "tailnet" in result.output
+    assert "network connection" in result.output
     assert [c[0] for c in commands] == ["ssh"]
 
 
@@ -706,7 +706,7 @@ def test_failed_transfer_exit_code(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path, {"ssh", "rsync"}, run_code=23)
     result = _run("get", "data", "x")
     assert result.exit_code == 23
-    assert "tailnet" in result.output
+    assert "network connection" in result.output
 
 
 def test_wait_failure_stops_session(monkeypatch, tmp_path):
@@ -830,15 +830,15 @@ def test_transfers_inherit_the_proxy_through_the_config(
     assert "ProxyCommand" not in " ".join(commands[-1])
 
 
-def test_failed_transfer_hint_names_the_gateway_or_the_tailnet(monkeypatch, tmp_path):
+def test_failed_transfer_hint_names_the_gateway_or_the_network(monkeypatch, tmp_path):
     _gateway_ssh(monkeypatch, tmp_path)
     monkeypatch.setattr(
         volumes.subprocess, "run", lambda cmd, **kw: SimpleNamespace(returncode=23, stdout="")
     )
     via = _run("get", "data", "x", "out")
-    assert via.exit_code == 23 and "gateway" in via.output and "tailnet" not in via.output
+    assert via.exit_code == 23 and "gateway" in via.output and "network" not in via.output
     direct = _run("get", "data", "x", "out", "--direct")
-    assert direct.exit_code == 23 and "gateway" not in direct.output and "tailnet" in direct.output
+    assert direct.exit_code == 23 and "gateway" not in direct.output and "network" in direct.output
 
 
 def _self_signed():
@@ -1635,7 +1635,7 @@ def test_transfer_conflict_is_reported_not_routed_through_a_session(
     Path("f.txt").write_text("f")
 
     def route(*a, **kw):
-        raise APIError(f"HTTP 409: {detail}")
+        raise APIError(f"{detail}", status_code=409)
 
     client = SimpleNamespace(
         route_volume_transfer=route,
@@ -1671,7 +1671,7 @@ def test_session_create_conflict_is_reported_once(monkeypatch, tmp_path, args):
 
     def create(*a, **kw):
         creates.append(kw)
-        raise APIError(f"HTTP 409: {detail}")
+        raise APIError(f"{detail}", status_code=409)
 
     client = SimpleNamespace(route_volume_transfer=_no_route, create_volume_session=create)
     monkeypatch.setattr(volumes, "_client", lambda: (client, None))
@@ -1688,19 +1688,23 @@ def test_session_create_conflict_is_reported_once(monkeypatch, tmp_path, args):
 class _FailingS3(FakeS3):
     def upload_file(self, *a, **kw):
         from boto3.exceptions import S3UploadFailedError
+        from botocore.exceptions import ClientError
 
-        raise S3UploadFailedError("Failed to upload f.txt to b/vol1/f.txt: AccessDenied")
+        try:
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject")
+        except ClientError:
+            raise S3UploadFailedError("Failed to upload f.txt to b/vol1/f.txt: AccessDenied")
 
     def download_file(self, *a, **kw):
-        from boto3.exceptions import S3UploadFailedError
+        from botocore.exceptions import ClientError
 
-        raise S3UploadFailedError("Failed to download vol1/f.txt: AccessDenied")
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
 
 
 @pytest.mark.parametrize("args", [["put", "data", "f.txt", "/"], ["get", "data", "f.txt", "out"]])
 def test_direct_transfer_boto3_error_is_reported(monkeypatch, tmp_path, args):
-    """boto3 wraps a ClientError from upload_file/download_file in
-    S3UploadFailedError: reported as "Transfer failed", exit 1, no traceback."""
+    """upload_file wraps a ClientError in S3UploadFailedError; both are
+    reported as "Transfer failed" without the raw boto text, exit 1, no traceback."""
     monkeypatch.chdir(tmp_path)
     Path("f.txt").write_text("f")
     _direct(monkeypatch, _FailingS3({"vol1/f.txt": b"f"}))
@@ -1708,7 +1712,8 @@ def test_direct_transfer_boto3_error_is_reported(monkeypatch, tmp_path, args):
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit)  # not a traceback
     out = " ".join(result.output.split())
-    assert "Transfer failed: Failed to" in out and "AccessDenied" in out
+    assert "Transfer failed: Access denied to that path on the volume." in out
+    assert "AccessDenied" not in out
 
 
 def test_r2_credentials_refresh_near_expiry_only(monkeypatch):
@@ -1755,7 +1760,9 @@ def test_refused_credential_refresh_fails_the_transfer_cleanly(monkeypatch, tmp_
     route = VolumeTransferRoute.model_validate({**R2_ROUTE, "expiresAt": at})
 
     def refresh():
-        raise APIError("HTTP 409: volume 'data' has a live read-write SSH session (s9, alice)")
+        raise APIError(
+            "volume 'data' has a live read-write SSH session (s9, alice)", status_code=409
+        )
 
     creds = volumes._r2_client(refresh, route)._request_signer._credentials
     with pytest.raises(RuntimeError, match="^volume 'data' has a live read-write"):
@@ -1959,7 +1966,7 @@ def test_refused_root_put_is_reported(monkeypatch, tmp_path):
     Path("f.txt").write_text("f")
 
     def route(*a, **kw):
-        raise APIError("HTTP 400: a root put must list its entries")
+        raise APIError("a root put must list its entries", status_code=400)
 
     client = SimpleNamespace(route_volume_transfer=route)
     monkeypatch.setattr(volumes, "_client", lambda: (client, "t1"))
@@ -2062,7 +2069,11 @@ def test_failed_lease_release_does_not_fail_the_put(monkeypatch, tmp_path, missi
     client, _ = volumes._client()
 
     def release(*a, **kw):
-        raise NotFoundError("HTTP 404: Not Found") if missing else APIError("HTTP 500: boom")
+        raise (
+            NotFoundError("Not Found", status_code=404)
+            if missing
+            else APIError("boom", status_code=500)
+        )
 
     client.release_volume_transfer = release
     result = _run("put", "data", "f.txt", "d/")

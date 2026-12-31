@@ -887,6 +887,16 @@ def test_sync_stop_removes_the_pinned_ca_file(monkeypatch, tmp_path):
     mock_delete.assert_called_once()
 
 
+def test_frpc_config_compresses_tunnel_traffic(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    _fake_ca_bundle(monkeypatch, tmp_path)
+    content = _make_started_tunnel()._write_frpc_config().read_text()
+    # The setting belongs to the proxy; frpc ignores it at the top level.
+    client_settings, proxy_settings = content.split("[[proxies]]")
+    assert "transport.useCompression = true" in proxy_settings
+    assert "useCompression" not in client_settings
+
+
 def _make_fake_frpc(lines: list[str]):
     """Fake Popen whose stdout is a real pipe fed with lines and left open."""
     read_fd, write_fd = os.pipe()

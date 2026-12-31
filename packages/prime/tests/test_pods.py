@@ -9,12 +9,23 @@ runner = CliRunner()
 def test_pods_cli_keeps_existing_pod_commands_without_create() -> None:
     help_result = runner.invoke(app, ["pods", "--help"], env={"COLUMNS": "200"})
     assert help_result.exit_code == 0, help_result.output
-    for cmd in ("list", "status", "terminate", "history", "connect", "ssh"):
+    for cmd in ("list", "status", "terminate", "history"):
         assert cmd in help_result.output
     assert "create" not in help_result.output
 
     create_result = runner.invoke(app, ["pods", "create"])
     assert create_result.exit_code != 0
+
+
+def test_pods_ssh_and_connect_commands_removed() -> None:
+    help_result = runner.invoke(app, ["pods", "--help"], env={"COLUMNS": "200"})
+    assert help_result.exit_code == 0, help_result.output
+    assert "ssh" not in help_result.output
+    assert "connect" not in help_result.output
+    assert runner.invoke(app, ["pods", "ssh"]).exit_code != 0
+    assert runner.invoke(app, ["pods", "ssh", "pod-123"]).exit_code != 0
+    assert runner.invoke(app, ["pods", "connect"]).exit_code != 0
+    assert runner.invoke(app, ["pods", "connect", "pod-123"]).exit_code != 0
 
 
 def test_pods_client_removes_create_and_keeps_read_delete_methods() -> None:

@@ -17,7 +17,9 @@ def default_user_agent() -> str:
 class APIError(Exception):
     """Base API exception"""
 
-    pass
+    def __init__(self, message: str = "", status_code: Optional[int] = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class UnauthorizedError(APIError):
@@ -60,12 +62,7 @@ _STATUS_ERRORS = {404: NotFoundError, 405: MethodNotAllowedError}
 
 
 def is_http_status(error: BaseException, code: int) -> bool:
-    """Status check by attribute; falls back to the message without its request_id suffix,
-    which is hex and can contain the digits of any status code."""
-    status = getattr(error, "status_code", None)
-    if status is not None:
-        return status == code
-    return str(code) in str(error).split("request_id:")[0]
+    return getattr(error, "status_code", None) == code
 
 
 def _extract_cli_error_info(response: httpx.Response) -> tuple[str, Optional[str]]:
@@ -106,7 +103,6 @@ def _build_cli_http_error(
     e: httpx.HTTPStatusError,
     *,
     api_key_source: str,
-    base_url: str,
 ) -> APIError:
     status_code = e.response.status_code
     server_msg, request_id = _extract_cli_error_info(e.response)
@@ -124,7 +120,7 @@ def _build_cli_http_error(
         lead = server_msg or "API key unauthorized."
         req_part = f", request_id: {request_id}" if request_id else ""
         return UnauthorizedError(
-            f"{lead} (key source: {api_key_source}, base_url: {base_url}{req_part}). {hint}"
+            f"{lead} (key source: {api_key_source}{req_part}). {hint}", status_code
         )
     if status_code == 402:
         lead = (
@@ -132,7 +128,7 @@ def _build_cli_http_error(
             or "Payment required. Please check your billing status at "
             "https://app.primeintellect.ai/dashboard/billing"
         )
-        return PaymentRequiredError(f"{lead}{req_suffix}")
+        return PaymentRequiredError(f"{lead}{req_suffix}", status_code)
     if status_code == 422:
         try:
             error_response = e.response.json()
@@ -142,14 +138,14 @@ def _build_cli_http_error(
                 err_obj = error_response.get("error")
                 details = err_obj.get("details") if isinstance(err_obj, dict) else None
                 if isinstance(details, dict) and isinstance(details.get("errors"), list):
-                    return APIError(f"HTTP 422: {server_msg}{req_suffix}")
+                    return APIError(f"{server_msg}{req_suffix}", status_code)
         except (ValueError, KeyError):
             pass
 
     error_cls = _STATUS_ERRORS.get(status_code, ServerError if status_code >= 500 else APIError)
     # str(httpx.HTTPStatusError) names the request URL; never print it.
     detail = server_msg or e.response.reason_phrase or "request failed"
-    return error_cls(f"HTTP {status_code}: {detail}{req_suffix}")
+    return error_cls(f"{detail}{req_suffix}", status_code)
 
 
 class APITimeoutError(APIError):
@@ -163,7 +159,7 @@ class ValidationError(APIError):
 
     def __init__(self, errors: list[dict]):
         self.errors = errors
-        super().__init__(self._format_message())
+        super().__init__(self._format_message(), 422)
 
     def _format_message(self) -> str:
         lines = ["Validation failed:"]
@@ -250,23 +246,19 @@ class APIClient:
             try:
                 result = response.json()
             except ValueError as e:
-                raise APIError(
-                    f"Expected JSON response (HTTP {response.status_code}): "
-                    f"{(response.text or '').strip()[:200]}"
-                ) from e
+                raise APIError("Unexpected response from the server; try again.") from e
             if not isinstance(result, dict) and not (allow_list and isinstance(result, list)):
                 raise APIError("API response was not a dictionary")
             return result
         except httpx.HTTPStatusError as e:
             key_source = getattr(self.config, "api_key_source", "none")
-            raise _build_cli_http_error(e, api_key_source=key_source, base_url=self.base_url) from e
+            raise _build_cli_http_error(e, api_key_source=key_source) from e
         except httpx.TimeoutException as e:
-            raise APITimeoutError(f"Request timed out: {e}") from e
+            raise APITimeoutError("The request timed out; try again.") from e
         except httpx.RequestError as e:
-            req = getattr(e, "request", None)
-            method = getattr(req, "method", "?")
-            u = getattr(req, "url", "?")
-            raise APIError(f"Request failed: {e.__class__.__name__} at {method} {u}: {e}") from e
+            raise APIError(
+                "Couldn't reach Prime Intellect; check your connection and try again."
+            ) from e
 
     def get(
         self,
@@ -383,23 +375,19 @@ class AsyncAPIClient:
             try:
                 result = response.json()
             except ValueError as e:
-                raise APIError(
-                    f"Expected JSON response (HTTP {response.status_code}): "
-                    f"{(response.text or '').strip()[:200]}"
-                ) from e
+                raise APIError("Unexpected response from the server; try again.") from e
             if not isinstance(result, dict):
                 raise APIError("API response was not a dictionary")
             return result
         except httpx.HTTPStatusError as e:
             key_source = getattr(self.config, "api_key_source", "none")
-            raise _build_cli_http_error(e, api_key_source=key_source, base_url=self.base_url) from e
+            raise _build_cli_http_error(e, api_key_source=key_source) from e
         except httpx.TimeoutException as e:
-            raise APITimeoutError(f"Request timed out: {e}") from e
+            raise APITimeoutError("The request timed out; try again.") from e
         except httpx.RequestError as e:
-            req = getattr(e, "request", None)
-            method = getattr(req, "method", "?")
-            u = getattr(req, "url", "?")
-            raise APIError(f"Request failed: {e.__class__.__name__} at {method} {u}: {e}") from e
+            raise APIError(
+                "Couldn't reach Prime Intellect; check your connection and try again."
+            ) from e
 
     async def get(self, endpoint: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Make an async GET request to the API"""

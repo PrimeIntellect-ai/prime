@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import click
 import typer
 from prime_sandboxes import (
+    AdvancedConfigs,
     APIClient,
     APIError,
     BulkDeleteSandboxResponse,
@@ -236,7 +237,6 @@ def _format_sandbox_for_list(sandbox: Sandbox) -> Dict[str, Any]:
         "termination_reason": getattr(sandbox, "termination_reason", None),
         "exit_code": getattr(sandbox, "exit_code", None),
         "resources": format_resources(sandbox.cpu_cores, sandbox.memory_gb, sandbox.gpu_count),
-        "region": getattr(sandbox, "region", None),
         "labels": ", ".join(sandbox.labels) if sandbox.labels else "-",  # For table output
         "labels_list": sandbox.labels,  # For JSON output
         "created_at": iso_timestamp(sandbox.created_at),  # For JSON output
@@ -299,7 +299,6 @@ def _format_sandbox_for_details(sandbox: Sandbox) -> Dict[str, Any]:
         "created_at": iso_timestamp(sandbox.created_at),
         "user_id": sandbox.user_id,
         "team_id": sandbox.team_id,
-        "region": getattr(sandbox, "region", None),
     }
 
     if sandbox.resume_at:
@@ -315,7 +314,9 @@ def _format_sandbox_for_details(sandbox: Sandbox) -> Dict[str, Any]:
     if sandbox.secrets:
         data["secrets"] = obfuscate_secrets(sandbox.secrets)
     if sandbox.advanced_configs:
-        advanced_configs = sandbox.advanced_configs.model_dump()
+        advanced_configs = {
+            k: v for k, v in sandbox.advanced_configs.model_dump().items() if v is not None
+        }
         advanced_configs.pop("vmEgressPolicy", None)
         advanced_configs.pop("pauseResumeAt", None)
         if advanced_configs:
@@ -404,7 +405,6 @@ def list_sandboxes_cmd(
                     "termination_reason": sandbox_data["termination_reason"],
                     "exit_code": sandbox_data["exit_code"],
                     "resources": sandbox_data["resources"],
-                    "region": sandbox_data["region"],
                     "labels": sandbox_data["labels_list"],
                     "created_at": sandbox_data["created_at"],
                     "timeout_minutes": sandbox_data["timeout_minutes"],
@@ -547,8 +547,6 @@ def get(
 
             table.add_row("User ID", sandbox_data["user_id"] or "N/A")
             table.add_row("Team ID", sandbox_data["team_id"] or "Personal")
-            if sandbox_data.get("region"):
-                table.add_row("Region", sandbox_data["region"])
 
             if "environment_vars" in sandbox_data:
                 env_vars = json.dumps(sandbox_data["environment_vars"], indent=2)
@@ -1375,6 +1373,11 @@ def checkpoint_restore(
             "for another account's public volume. Can be specified multiple times."
         ),
     ),
+    advanced_monitoring: Optional[bool] = typer.Option(
+        None,
+        "--advanced-monitoring/--no-advanced-monitoring",
+        help="Enable or disable outbound TLS inspection (omit to inherit from checkpoint).",
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
     """Create a new sandbox from a checkpoint's disk, or with --memory fork a paused sandbox.
@@ -1391,6 +1394,11 @@ def checkpoint_restore(
             for field, value in (("cpu_cores", cpu_cores), ("memory_gb", memory_gb))
             if value is not None
         }
+        advanced_configs = (
+            AdvancedConfigs(advanced_monitoring=advanced_monitoring)
+            if advanced_monitoring is not None
+            else None
+        )
         request = CreateSandboxRequest(
             name=sandbox_name,
             checkpoint_id=checkpoint_id,
@@ -1398,6 +1406,7 @@ def checkpoint_restore(
             team_id=team_id,
             timeout_minutes=timeout_minutes,
             volumes=volume_mounts or None,
+            advanced_configs=advanced_configs,
             **shape,
         )
         if not confirm_or_skip(
@@ -1444,6 +1453,11 @@ def fork(
             "for another account's public volume. Can be specified multiple times."
         ),
     ),
+    advanced_monitoring: Optional[bool] = typer.Option(
+        None,
+        "--advanced-monitoring/--no-advanced-monitoring",
+        help="Enable or disable outbound TLS inspection (omit to inherit from source).",
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
 ) -> None:
     """Fork a running sandbox into a new sandbox with the same filesystem.
@@ -1478,12 +1492,16 @@ def fork(
             return
         if with_memory:
             with console.status("[bold blue]Forking sandbox...", spinner="dots"):
+                fork_kwargs: Dict[str, Any] = {}
+                if advanced_monitoring is not None:
+                    fork_kwargs["advanced_monitoring"] = advanced_monitoring
                 sandbox = client.fork(
                     sandbox_id,
                     name=sandbox_name,
                     timeout_minutes=timeout_minutes,
                     with_memory=True,
                     timeout_seconds=wait_timeout,
+                    **fork_kwargs,
                 )
         else:
             with console.status("[bold blue]Forking sandbox...", spinner="dots"):
@@ -1498,11 +1516,15 @@ def fork(
                     ) from exc
                 except RuntimeError as exc:
                     raise RuntimeError(f"Fork of {sandbox_id} failed: {exc}") from exc
+            advanced_configs = (
+                AdvancedConfigs(advanced_monitoring=advanced_monitoring)
+                if advanced_monitoring is not None
+                else None
+            )
             request = CreateSandboxRequest(
                 name=sandbox_name,
                 checkpoint_id=checkpoint.id,
                 team_id=source.team_id,
-                region=source.region,
                 cpu_cores=cpu_cores if cpu_cores is not None else source.cpu_cores,
                 memory_gb=memory_gb if memory_gb is not None else source.memory_gb,
                 gpu_count=source.gpu_count,
@@ -1512,6 +1534,7 @@ def fork(
                 ),
                 labels=source.labels,
                 volumes=volume_mounts or None,
+                advanced_configs=advanced_configs,
             )
             with console.status("[bold blue]Forking sandbox...", spinner="dots"):
                 sandbox = client.create(request)
@@ -1551,6 +1574,46 @@ def snapshot(
     except (APIError, ValueError, RuntimeError, TimeoutError) as exc:
         out_err.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
+
+
+@app.command("gpu-availability")
+def gpu_availability(
+    gpu_type: Optional[str] = typer.Option(
+        None, "--gpu-type", help="GPU type to check (default: every type sandboxes offer)"
+    ),
+    gpu_count: int = typer.Option(1, "--gpu-count", help="GPUs one sandbox would ask for"),
+    spot: bool = typer.Option(False, "--spot", help="Check for a spot sandbox"),
+    team_id: Optional[str] = typer.Option(
+        None, help="Team ID (uses config team_id if not specified)"
+    ),
+    output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
+) -> None:
+    """Show whether a GPU sandbox could be placed right now, per GPU type.
+
+    A snapshot, not a reservation: a create may still wait for capacity or fail."""
+    out_err = _error_console(output)
+    validate_output_format(output, out_err)
+    try:
+        gpus = SandboxClient(APIClient()).get_gpu_availability(
+            gpu_type=gpu_type, gpu_count=gpu_count, team_id=team_id, spot=spot
+        )
+    except (SandboxError, APIError) as exc:
+        out_err.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
+    if output == "json":
+        output_data_as_json({"gpus": [g.model_dump(mode="json") for g in gpus]}, console)
+        return
+    table = Table(title=f"GPU availability ({gpu_count} GPU{'s' if gpu_count != 1 else ''})")
+    table.add_column("GPU Type", style="cyan")
+    table.add_column("Available")
+    table.add_column("SXM")
+    for g in gpus:
+        table.add_row(
+            escape(g.gpu_type),
+            "[green]yes[/green]" if g.available else "[red]no[/red]",
+            "yes" if g.sxm else "no",
+        )
+    console.print(table)
 
 
 @app.command(cls=_SandboxCreateCommand)
@@ -1636,6 +1699,11 @@ def create(
             "mapping hosts to headers."
         ),
     ),
+    advanced_monitoring: Optional[bool] = typer.Option(
+        None,
+        "--advanced-monitoring/--no-advanced-monitoring",
+        help="Enable or disable outbound TLS inspection (omit to use platform default).",
+    ),
     timeout_minutes: int = typer.Option(60, help="Timeout in minutes"),
     idle_timeout_minutes: Optional[int] = typer.Option(
         None,
@@ -1667,11 +1735,6 @@ def create(
     ),
     team_id: Optional[str] = typer.Option(
         None, help="Team ID (uses config team_id if not specified)"
-    ),
-    region: Optional[str] = typer.Option(
-        None,
-        "--region",
-        help="Sandbox cluster region (for example: us, eu-west). Uses backend default if omitted.",
     ),
     env: Optional[List[str]] = typer.Option(
         None,
@@ -1867,6 +1930,11 @@ def create(
         else:
             resolved_start_command = None
 
+        advanced_configs = (
+            AdvancedConfigs(advanced_monitoring=advanced_monitoring)
+            if advanced_monitoring is not None
+            else None
+        )
         request = CreateSandboxRequest(
             name=name,
             docker_image=docker_image,
@@ -1884,8 +1952,8 @@ def create(
             secrets=secrets_vars if secrets_vars else None,
             labels=labels if labels else [],
             team_id=team_id,
-            region=region,
             volumes=volume_mounts if volume_mounts else None,
+            advanced_configs=advanced_configs,
             **request_kwargs,
         )
 
@@ -1914,6 +1982,10 @@ def create(
                 for host, rule in sorted(network_rules.items())
             )
             console.print(f"Header Rules: {rules_summary}")
+        if advanced_monitoring is not None:
+            console.print(
+                f"Advanced Monitoring: {'enabled' if advanced_monitoring else 'disabled'}"
+            )
         console.print(f"Timeout: {timeout_minutes} minutes")
         # Only show the idle timeout in the summary when the SDK actually
         # accepted it; otherwise we'd display a value the backend never sees.
@@ -1928,7 +2000,6 @@ def create(
         # config (env > file) when the flag is absent; mirror it here.
         resolved_team_id = team_id or base_client.config.team_id
         console.print(f"Team: {resolved_team_id or 'Personal'}")
-        console.print(f"Region: {region or 'Backend default'}")
         if volume_mounts:
             mounts_summary = ", ".join(
                 f"{m.name}:{m.mount_path}" + (" (ro)" if m.read_only else "") for m in volume_mounts
@@ -2144,6 +2215,14 @@ def _bulk_delete_and_display(
         raise typer.Exit(1)
 
 
+def _parse_sandbox_ids(sandbox_ids: Optional[List[str]]) -> List[str]:
+    """Split space- or comma-separated sandbox IDs, dropping blanks and duplicates."""
+    parsed_ids = []
+    for id_string in sandbox_ids or []:
+        parsed_ids.extend(id.strip() for id in id_string.split(","))
+    return list(dict.fromkeys(id for id in parsed_ids if id))
+
+
 @app.command(no_args_is_help=True)
 def delete(
     sandbox_ids: Optional[List[str]] = typer.Argument(
@@ -2311,20 +2390,7 @@ def delete(
                 raise typer.Exit(1)
             return
 
-        parsed_ids = []
-        for id_string in sandbox_ids or []:
-            if "," in id_string:
-                parsed_ids.extend([id.strip() for id in id_string.split(",") if id.strip()])
-            else:
-                parsed_ids.append(id_string.strip())
-
-        cleaned_ids = []
-        seen = set()
-        for id in parsed_ids:
-            if id and id not in seen:
-                cleaned_ids.append(id)
-                seen.add(id)
-        sandbox_ids = cleaned_ids
+        sandbox_ids = _parse_sandbox_ids(sandbox_ids)
 
         if len(sandbox_ids) == 1:
             sandbox_id = sandbox_ids[0]
@@ -2695,6 +2761,50 @@ def pause(
 def resume(sandbox_id: str) -> None:
     """Resume a paused VM sandbox on the node that holds it."""
     _request_pause_or_resume(sandbox_id, resume=True)
+
+
+@app.command("set-timeout", no_args_is_help=True)
+def set_timeout(
+    sandbox_ids: List[str] = typer.Argument(
+        ..., help="Sandbox ID(s) to update (space or comma-separated)"
+    ),
+    timeout_minutes: int = typer.Option(
+        ...,
+        "--timeout-minutes",
+        "-t",
+        help="New total lifetime in minutes, counted from the sandbox's start",
+    ),
+) -> None:
+    """Change the timeout of existing VM sandboxes.
+
+    The timeout is the total lifetime from when the sandbox started, not extra
+    time from now. A timeout whose deadline has already passed is rejected.
+    """
+    client = SandboxClient(APIClient())
+    failed = False
+    for sandbox_id in _parse_sandbox_ids(sandbox_ids):
+        try:
+            sandbox = client.update_timeout(sandbox_id, timeout_minutes)
+        except APIError as exc:
+            console.print(
+                f"[red]Failed to update {escape(sandbox_id)}:[/red] "
+                f"{escape(_format_api_error_detail(exc))}"
+            )
+            failed = True
+            continue
+        if sandbox.timeout_minutes < 1:
+            expiry = "no deadline"
+        elif sandbox.started_at is None:
+            expiry = "counts down once the sandbox is running"
+        else:
+            deadline = to_utc(sandbox.started_at) + timedelta(minutes=sandbox.timeout_minutes)
+            expiry = f"expires at {iso_timestamp(deadline)}"
+        console.print(
+            f"[green]Updated {escape(sandbox_id)}[/green]: timeout "
+            f"{sandbox.timeout_minutes}m, {expiry}"
+        )
+    if failed:
+        raise typer.Exit(1)
 
 
 @app.command(no_args_is_help=True)

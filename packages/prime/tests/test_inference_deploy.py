@@ -365,7 +365,7 @@ def test_wait_stops_on_every_terminal_status(monkeypatch: pytest.MonkeyPatch, st
 
 def test_wait_rides_out_a_transient_poll_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """One failed read is not a failed deploy: the deployment is still billing."""
-    blip = APIError("HTTP 503: upstream")
+    blip = APIError("upstream", status_code=503)
     api = FakeAPI(post=_deployment("PENDING"), gets=[blip, _deployment("RUNNING")])
     api.install(monkeypatch)
 
@@ -376,7 +376,7 @@ def test_wait_rides_out_a_transient_poll_error(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_wait_gives_up_after_repeated_poll_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    blip = APIError("HTTP 503: upstream")
+    blip = APIError("upstream", status_code=503)
     FakeAPI(post=_deployment("PENDING"), gets=[blip] * 5).install(monkeypatch)
 
     result, out = _run("inference", "deploy", "cat_qwen", "--wait")
@@ -591,7 +591,7 @@ def test_api_error_detail_is_shown_without_traceback(monkeypatch: pytest.MonkeyP
     result, out = _run("inference", "deploy-checkpoint", "run_1", "--step", "5")
 
     assert result.exit_code == 1
-    assert "Error: HTTP 409: Run has no team" in out
+    assert "Error: Run has no team" in out
     assert "Traceback" not in out
 
 
@@ -662,7 +662,7 @@ def test_delete_shows_not_found_detail_without_traceback(monkeypatch: pytest.Mon
     result, out = _run("inference", "deployments", "delete", "dep_x", "--yes")
 
     assert result.exit_code == 1
-    assert "Error: HTTP 404: Deployment not found" in out
+    assert "Error: Deployment not found" in out
     assert "Traceback" not in out
 
 

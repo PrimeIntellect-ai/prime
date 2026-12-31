@@ -168,11 +168,14 @@ class FactoryTaintReason(BaseModel):
 
     ``taints`` lists each blocking taint as ``key=value`` (or ``key``);
     ``validation`` is the hardware-validation taint's value (pending/failed).
+    ``validation_message`` is what a pending node's validation last reported,
+    which may be a check still in progress.
     """
 
     taints: List[str] = []
     validation: Optional[str] = None
     validation_failure: Optional[str] = None
+    validation_message: Optional[str] = None
     validation_failure_at: Optional[str] = None
 
 

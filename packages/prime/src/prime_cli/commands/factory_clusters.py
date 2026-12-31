@@ -26,8 +26,8 @@ from ..api.factory_metrics import (
     MetricValues,
     NodeMetrics,
 )
-from ..client import APIClient, APIError, ServerError
-from ..core import Config
+from ..client import APIClient, APIError
+from ..core import Config, is_http_status
 from ..core.client import NotFoundError, UnauthorizedError
 from ..utils import get_console, human_age, is_plain_mode, json_output_help, output_data_as_json
 
@@ -789,7 +789,7 @@ def _error_code(error: APIError) -> str:
         return "unauthorized"
     if isinstance(error, NotFoundError):
         return "not_found"
-    if isinstance(error, ServerError) and str(error).startswith("HTTP 503"):
+    if is_http_status(error, 503):
         return "metrics_unavailable"
     return "server_error"
 

@@ -21,8 +21,6 @@ from prime_cli.commands.rl import _guess_training_mode, _training_mode
 from prime_cli.main import app
 from typer.testing import CliRunner
 
-pytestmark = pytest.mark.usefixtures("stub_local_schema_validation")
-
 runner = CliRunner()
 
 TEST_ENV = {"PRIME_DISABLE_VERSION_CHECK": "1", "PRIME_API_KEY": "test-key"}

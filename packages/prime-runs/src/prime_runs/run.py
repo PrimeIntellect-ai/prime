@@ -40,9 +40,9 @@ MODE_ENV = "PRIME_RUNS_MODE"
 #: How long ``finish()`` lets queued uploads drain: one in-flight sample POST
 #: may take this long, and a shorter budget would abandon it about to succeed.
 DEFAULT_FINISH_TIMEOUT = float(UPLOAD_TIMEOUT.read or 300.0)
-#: Training runs last days: a training sink that struck out on transient
-#: failures is tried again after this long instead of retired for the run.
-TRAIN_RETIRE_COOLDOWN = 300.0
+#: A sink that struck out on transient failures is tried again after this long.
+#: Evals and training runs both outlive a short platform outage.
+RETIRE_COOLDOWN = 300.0
 
 
 class Run:
@@ -542,7 +542,7 @@ def init(
         finish_timeout=finish_timeout,
         metrics_sinks=metrics_sinks,
         attached=attached,
-        retire_cooldown=TRAIN_RETIRE_COOLDOWN if kind == "train" else None,
+        retire_cooldown=RETIRE_COOLDOWN,
     )
     if run.url:
         logger.info("Run %s: %s", run.id, run.url)

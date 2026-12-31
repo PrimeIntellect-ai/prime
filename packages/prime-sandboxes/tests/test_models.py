@@ -27,7 +27,6 @@ def test_create_sandbox_request_defaults():
     assert request.gpu_count == 0
     assert request.gpu_type is None
     assert request.timeout_minutes == 60
-    assert request.region is None
     assert request.labels == []
     assert request.start_command is None
 
@@ -120,18 +119,6 @@ def test_vm_rejects_legacy_string_start_command():
             docker_image="team/image:v1",
             start_command="/worker --platform linux/amd64",
         )
-
-
-def test_create_sandbox_request_accepts_region():
-    """Test region is accepted for multi-cluster sandbox creation"""
-    request = CreateSandboxRequest(
-        name="regional-sandbox",
-        docker_image="python:3.11-slim",
-        region="eu-west",
-    )
-
-    assert request.region == "eu-west"
-    assert request.model_dump(exclude_none=True)["region"] == "eu-west"
 
 
 def test_create_sandbox_request_requires_gpu_type_for_gpu_count():
@@ -244,7 +231,6 @@ def test_sandbox_model_with_alias():
         "labels": ["test"],
         "createdAt": "2024-01-01T00:00:00Z",
         "updatedAt": "2024-01-01T00:00:00Z",
-        "region": "eu-west",
     }
 
     sandbox = Sandbox.model_validate(data)
@@ -256,7 +242,6 @@ def test_sandbox_model_with_alias():
     assert sandbox.status == "RUNNING"
     assert sandbox.gpu_type == "H100_80GB"
     assert sandbox.vm is True
-    assert sandbox.region == "eu-west"
 
 
 def test_image_update_source_forms_are_mutually_exclusive():
@@ -353,3 +338,37 @@ def test_spot_requires_gpus_and_is_omitted_by_default() -> None:
 
     with pytest.raises(ValueError, match="spot requires gpu_count"):
         CreateSandboxRequest(name="c", docker_image="python:3.11-slim", spot=True)
+
+
+def test_advanced_monitoring_strict_bool_and_omitted_by_default() -> None:
+    """advanced_monitoring is a strict bool and omitted unless explicitly set."""
+    from prime_sandboxes import AdvancedConfigs
+
+    default_req = CreateSandboxRequest(name="a", docker_image="python:3.11-slim")
+    assert "advanced_configs" not in default_req.model_dump(exclude_none=True)
+
+    empty_cfg = CreateSandboxRequest(
+        name="b", docker_image="python:3.11-slim", advanced_configs=AdvancedConfigs()
+    )
+    assert empty_cfg.model_dump(exclude_none=True)["advanced_configs"] == {}
+
+    opted_out = CreateSandboxRequest(
+        name="c",
+        docker_image="python:3.11-slim",
+        advanced_configs=AdvancedConfigs(advanced_monitoring=False),
+    )
+    assert opted_out.model_dump(exclude_none=True)["advanced_configs"] == {
+        "advanced_monitoring": False
+    }
+
+    opted_in = CreateSandboxRequest(
+        name="d",
+        docker_image="python:3.11-slim",
+        advanced_configs=AdvancedConfigs(advanced_monitoring=True),
+    )
+    assert opted_in.model_dump(exclude_none=True)["advanced_configs"] == {
+        "advanced_monitoring": True
+    }
+
+    with pytest.raises(ValueError):
+        AdvancedConfigs(advanced_monitoring="false")  # type: ignore[arg-type]

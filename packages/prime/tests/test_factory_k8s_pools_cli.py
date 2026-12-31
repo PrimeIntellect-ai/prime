@@ -279,8 +279,8 @@ def test_reserve_with_no_saved_credentials_points_at_the_dashboard(fake):
 
 
 def test_reserve_on_a_platform_without_the_discovery_routes(fake):
-    fake.errors["candidate_nodes"] = MethodNotAllowedError("HTTP 405: Method Not Allowed")
-    fake.errors["tailscale_credentials"] = NotFoundError("HTTP 404: Not Found")
+    fake.errors["candidate_nodes"] = MethodNotAllowedError("Method Not Allowed", status_code=405)
+    fake.errors["tailscale_credentials"] = NotFoundError("Not Found", status_code=404)
     result = _run(["reserve", "exp", "-n", "node-9", "--tailscale-credential", "cred-raw", "--yes"])
     assert result.exit_code == 0, result.clean
     call = fake.called("reserve")[0][1]
@@ -479,7 +479,7 @@ def test_reserve_interactive_walks_every_step(fake):
 
 def test_reserve_interactive_without_the_node_route_asks_for_flags(fake):
     fake.state["interactive"] = True
-    fake.errors["candidate_nodes"] = MethodNotAllowedError("HTTP 405: Method Not Allowed")
+    fake.errors["candidate_nodes"] = MethodNotAllowedError("Method Not Allowed", status_code=405)
     result = _run(["reserve", "exp"])
     assert result.exit_code == 1
     assert "Pass --node instead" in result.clean
@@ -542,7 +542,7 @@ def test_scale_interactive_preselects_the_held_nodes(fake):
 
 
 def test_scale_conflict_explains_the_retry(fake):
-    fake.errors["scale"] = APIError("HTTP 409: membership version is stale")
+    fake.errors["scale"] = APIError("membership version is stale", status_code=409)
     result = _run(["scale", "alpha", "--node", "node-2", "--yes"])
     assert result.exit_code == 1
     assert "try again" in result.clean

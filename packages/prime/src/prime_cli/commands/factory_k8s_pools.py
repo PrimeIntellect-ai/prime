@@ -115,7 +115,9 @@ def _route_missing(error: APIError) -> bool:
     """A platform without the discovery routes yet: candidate-nodes falls
     through to `/{pool_id}` (405) and tailscale-credentials is FastAPI's bare
     404, unlike the route's own "Cluster not found"."""
-    return isinstance(error, MethodNotAllowedError) or str(error).startswith("HTTP 404: Not Found")
+    return isinstance(error, MethodNotAllowedError) or (
+        is_http_status(error, 404) and str(error).startswith("Not Found")
+    )
 
 
 def _resolve_team(team: Optional[str], err_console) -> str:

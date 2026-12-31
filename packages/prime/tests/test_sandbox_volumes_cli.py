@@ -1109,7 +1109,7 @@ def test_volume_import_reuses_existing_volume_scope(
     # the volume's durable head for a fresh copy.
     def taken(self: Any, name: str, *, team_id: Any = None, size_gb: Any = None) -> Volume:
         state["volume_creates"].append((name, team_id, size_gb))
-        raise APIError("HTTP 409: Volume name already taken")
+        raise APIError("HTTP 409: Volume name already taken", status_code=409)
 
     monkeypatch.setattr("prime_sandboxes.volumes.Volumes.create", taken)
 

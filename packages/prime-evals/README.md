@@ -234,7 +234,7 @@ Main client for interacting with the Prime Evals API.
 - `get_evaluation()` - Get evaluation details by ID
 - `list_evaluations()` - List evaluations with optional filters
 - `get_samples()` - Get samples for an evaluation
-- `create_hosted_evaluation()` - Start a hosted evaluation on the platform
+- `create_hosted_evaluation()` - Start a hosted evaluation of environments, or of a stored `taskset`, on the platform
 - `cancel_hosted_evaluation()` - Cancel a running hosted evaluation
 
 ### AsyncEvalsClient

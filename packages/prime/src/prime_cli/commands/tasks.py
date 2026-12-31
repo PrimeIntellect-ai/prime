@@ -17,6 +17,7 @@ from prime_cli.hub import (
     NotFoundError,
     PrimeHubError,
     Ref,
+    TaskDetail,
     TaskFolderError,
     TransferReport,
     discover,
@@ -72,6 +73,13 @@ LIST_JSON_HELP = json_output_help(
 )
 SHOW_JSON_HELP = json_output_help(
     ".task = {owner, name, labels[], version{...}, versions[], version_count, ...}",
+    ".results[] = {version, kind, author, created_at, ...}, newest first",
+    "kind eval: {model, harness, passes, attempts}, kind qc: {check, passed, note}",
+)
+ANNOTATE_JSON_HELP = json_output_help(
+    ".status = created | exists",
+    ".result = {id, name, version, kind, author, created_at, ...}",
+    "kind eval: {model, harness, passes, attempts}, kind qc: {check, passed, note}",
 )
 EDIT_JSON_HELP = json_output_help(
     ".task? = the edited task",
@@ -184,6 +192,16 @@ def _not_found(kind: str, text: str, ref: Ref, owner: _Owner) -> TaskFolderError
                     f"that name, write {owner.slug}/{yours}."
                 )
     return TaskFolderError(message)
+
+
+def _get_task(client: HubClient, owner: _Owner, text: str) -> TaskDetail:
+    ref = owner.parse(text)
+    try:
+        return client.tasks.get(ref.owner, ref.name, version=ref.version)
+    except NotFoundError as exc:
+        if exc.code == "task_not_found":
+            raise _not_found("task", text, ref, owner) from None
+        raise
 
 
 def _no_at(owner: _Owner, text: str, noun: str) -> Ref:
@@ -466,6 +484,24 @@ def list_(
             "all for --ids/--output json)"
         ),
     ),
+    model: Optional[str] = typer.Option(None, "--model", help="With an eval of this model"),
+    harness: Optional[str] = typer.Option(None, "--harness", help="With an eval in this harness"),
+    min_passes: Optional[int] = typer.Option(
+        None, "--min-passes", min=0, help="With an eval that passed at least this often"
+    ),
+    max_passes: Optional[int] = typer.Option(
+        None, "--max-passes", min=0, help="With an eval that passed at most this often"
+    ),
+    attempts: Optional[int] = typer.Option(
+        None, "--attempts", min=1, help="With an eval of exactly this many attempts"
+    ),
+    check: Optional[str] = typer.Option(None, "--check", help="With a result of this check"),
+    passed: Optional[bool] = typer.Option(
+        None, "--passed/--failed", help="How that --check came out"
+    ),
+    author: Optional[str] = typer.Option(
+        None, "--author", help="With a result this user recorded, by username"
+    ),
     ids: bool = typer.Option(
         False, "--ids", help="Print OWNER/NAME, one a line, for another command's stdin"
     ),
@@ -476,6 +512,10 @@ def list_(
 
     To download a selection:
     prime tasks list --label swe --ids | prime tasks pull - ./tasks
+
+    The filters on results (`prime tasks annotate`) look at a task's latest version,
+    and at each author's newest result there. One eval has to match every filter on evals:
+    prime tasks list --model MODEL --attempts 8 --min-passes 1 --max-passes 7
     """
     validate_output_format(output, console)
     with _errors():
@@ -485,6 +525,10 @@ def list_(
             raise TaskFolderError("Choose either --ids or --output json")
         if everyone and owner:
             raise TaskFolderError("Choose either --owner or --all")
+        if passed is not None and check is None:
+            raise TaskFolderError("--passed and --failed are for a --check")
+        if min_passes is not None and max_passes is not None and min_passes > max_passes:
+            raise TaskFolderError("--min-passes can't be more than --max-passes")
         under = None if everyone else _Owner(owner).slug
         order: Any = sort
         capped = limit is None and not ids and output == "table"
@@ -497,6 +541,14 @@ def list_(
                     sort=order,
                     archived=archived,
                     limit=fetch_limit,
+                    model=model,
+                    harness=harness,
+                    min_passes=min_passes,
+                    max_passes=max_passes,
+                    attempts=attempts,
+                    check=check,
+                    passed=passed,
+                    author=author,
                 )
             )
     has_more = capped and len(items) > views.LIST_LIMIT
@@ -513,24 +565,112 @@ def list_(
 
 @app.command("show", epilog=SHOW_JSON_HELP)
 def show(
-    name: str = typer.Argument(..., help=f"{_TASK_ARGUMENT}, with @VERSION"),
+    name: str = typer.Argument(..., help=f"{_TASK_ARGUMENT}, with @VERSION if not the latest"),
+    history: bool = typer.Option(
+        False, "--history", help="Also the results that a newer one of the same author replaced"
+    ),
     output: str = _OUTPUT,
 ) -> None:
-    """Show a task and its versions."""
+    """Show a task, its versions, and the results on the one asked for."""
     validate_output_format(output, console)
     with _errors(), _client() as client:
-        owner = _Owner()
-        ref = owner.parse(name)
-        try:
-            found = client.tasks.get(ref.owner, ref.name, version=ref.version)
-        except NotFoundError as exc:
-            if exc.code == "task_not_found":
-                raise _not_found("task", name, ref, owner) from None
-            raise
+        found = _get_task(client, _Owner(), name)
+        version = found.version.version
+        results = client.tasks.results(
+            found.owner,
+            found.name,
+            version=version,
+            history=history,
+            limit=None if output == "json" else views.RESULTS_SHOWN + 1,
+        )
     if output == "json":
-        output_data_as_json({"task": found.model_dump(mode="json")}, console)
+        output_data_as_json(_plain({"task": found, "results": results}), console)
     else:
         views.show_task(found)
+        views.show_results(results, version)
+
+
+@app.command("annotate", epilog=ANNOTATE_JSON_HELP)
+def annotate(
+    name: str = typer.Argument(..., help=f"{_TASK_ARGUMENT}, with @VERSION if not the latest"),
+    model: Optional[str] = typer.Option(None, "--model", help="Eval: the model"),
+    harness: Optional[str] = typer.Option(None, "--harness", help="Eval: what ran the model"),
+    passes: Optional[int] = typer.Option(
+        None, "--passes", min=0, help="Eval: how often it solved the task"
+    ),
+    attempts: Optional[int] = typer.Option(
+        None, "--attempts", min=1, help="Eval: how often it tried"
+    ),
+    check: Optional[str] = typer.Option(None, "--check", help="Check: its name"),
+    passed: Optional[bool] = typer.Option(
+        None, "--passed/--failed", help="Check: whether the task passed it"
+    ),
+    note: Optional[str] = typer.Option(None, "--note", help="Check: why, in a few words"),
+    retry_key: Optional[str] = typer.Option(
+        None,
+        "--retry-key",
+        help="A key of your own for this result: run again with it, nothing more is recorded",
+    ),
+    output: str = _OUTPUT,
+) -> None:
+    """Record a result on a version of a task: an eval, or a check.
+
+    prime tasks annotate my-task --model MODEL --harness HARNESS --passes 3 --attempts 8
+
+    prime tasks annotate my-task@2 --check my-audit --failed --note "tests leak the answer"
+
+    Results are never changed or deleted. Your newest one for a model and harness, or
+    for a check, is the one that counts.
+    """
+    validate_output_format(output, console)
+    with _errors():
+        of_eval = (model, harness, passes, attempts)
+        of_check = (check, passed, note)
+        is_eval = any(value is not None for value in of_eval)
+        if is_eval == any(value is not None for value in of_check):
+            raise TaskFolderError(
+                "Give one result: an eval (--model, --harness, --passes and --attempts) or a "
+                "check (--check with --passed or --failed)"
+            )
+        with _client() as client:
+            if is_eval:
+                if model is None or harness is None or passes is None or attempts is None:
+                    raise TaskFolderError(
+                        "An eval needs all of --model, --harness, --passes and --attempts"
+                    )
+                if passes > attempts:
+                    raise TaskFolderError("--passes can't be more than --attempts")
+                task = _get_task(client, _Owner(), name)
+                outcome = client.tasks.add_eval_result(
+                    task.owner,
+                    task.name,
+                    task.version.version,
+                    model=model,
+                    harness=harness,
+                    passes=passes,
+                    attempts=attempts,
+                    retry_key=retry_key,
+                )
+                what = f"{model} with {harness} passed {passes} of {attempts}"
+            else:
+                if check is None or passed is None:
+                    raise TaskFolderError("A check needs --check, and --passed or --failed")
+                task = _get_task(client, _Owner(), name)
+                outcome = client.tasks.add_check_result(
+                    task.owner,
+                    task.name,
+                    task.version.version,
+                    check=check,
+                    passed=passed,
+                    note=note,
+                    retry_key=retry_key,
+                )
+                what = f"{check} {'passed' if passed else 'failed'}"
+    if output == "json":
+        output_data_as_json(_plain(outcome), console)
+    else:
+        verb = "Recorded" if outcome.status == "created" else "Already recorded"
+        _say(f"{verb} on {task.owner}/{task.name}@{task.version.version}: {what}")
 
 
 @app.command("pull", epilog=PULL_JSON_HELP)

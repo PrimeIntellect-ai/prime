@@ -173,6 +173,31 @@ def test_no_answer_is_said_without_the_address(client, hub):
     assert isinstance(caught.value.__cause__, httpx.ConnectError)
 
 
+def test_a_result_whose_answer_was_lost_is_recorded_once(client, hub, many):
+    lost = []
+
+    def intercept(request):
+        if request.method == "POST" and not lost:
+            lost.append(hub._add_results("research", json.loads(request.content)))
+            return httpx.Response(502)
+        return None
+
+    hub.intercept = intercept
+    outcome = client.tasks.add_check_result("research", "t000", 1, check="audit", passed=True)
+    assert outcome.status == "exists" and len(hub.results) == 1
+
+
+def test_results_read_every_page(client, hub, many):
+    for number in range(120):
+        client.tasks.add_eval_result(
+            "research", "t000", 1, model=f"m{number}", harness="h", passes=1, attempts=2
+        )
+    results = client.tasks.results("research", "t000")
+    assert [result.model for result in results] == [f"m{n}" for n in reversed(range(120))]
+    assert len(client.tasks.results("research", "t000", limit=101)) == 101
+    assert client.tasks.results("research", "t001") == []
+
+
 def test_a_rename_is_not_repeated_blindly(client, hub, many):
     hub.requests.clear()
     hub.intercept = lambda request: httpx.Response(502)

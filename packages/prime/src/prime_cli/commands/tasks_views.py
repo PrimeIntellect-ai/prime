@@ -10,6 +10,7 @@ from prime_cli.hub import (
     ManifestTask,
     Task,
     TaskDetail,
+    TaskResult,
     Taskset,
     TasksetDetail,
     TasksetMember,
@@ -24,6 +25,7 @@ console = get_console()
 LIST_LIMIT = 50
 MEMBERS_SHOWN = 20
 RELEASES_SHOWN = 10
+RESULTS_SHOWN = 50
 _FAILURES_SHOWN = 20
 
 
@@ -149,6 +151,59 @@ def show_task(task: TaskDetail) -> None:
     console.print(table)
     if len(task.versions) < task.version_count:
         console.print(f"[dim]{task.version_count - len(task.versions)} older versions.[/dim]")
+
+
+def show_results(results: List[TaskResult], version: int) -> None:
+    """`results` is one longer than what is shown when there are more."""
+    shown = results[:RESULTS_SHOWN]
+    evals = [result for result in shown if result.kind == "eval"]
+    checks = [result for result in shown if result.kind == "qc"]
+    if evals:
+        table = build_table(
+            f"Evals of version {version}",
+            [
+                ("Model", "cyan"),
+                ("Harness", "white"),
+                ("Passes", "white"),
+                ("By", "dim"),
+                ("Recorded", "dim"),
+            ],
+            show_lines=False,
+        )
+        for result in evals:
+            table.add_row(
+                escape(result.model or ""),
+                escape(result.harness or ""),
+                f"{result.passes} of {result.attempts}",
+                escape(result.author or ""),
+                _age(result.created_at),
+            )
+        console.print(_names_whole(table))
+    if checks:
+        table = build_table(
+            f"Checks of version {version}",
+            [
+                ("Check", "cyan"),
+                ("Result", "white"),
+                ("Note", "white"),
+                ("By", "dim"),
+                ("Recorded", "dim"),
+            ],
+            show_lines=False,
+        )
+        for result in checks:
+            table.add_row(
+                escape(result.check or ""),
+                "[green]passed[/green]" if result.passed else "[red]failed[/red]",
+                escape((result.note or "").split("\n")[0][:80]),
+                escape(result.author or ""),
+                _age(result.created_at),
+            )
+        console.print(_names_whole(table))
+    if len(results) > len(shown):
+        console.print(
+            f"[dim]Showing the newest {len(shown)} results. Use --output json for all.[/dim]"
+        )
 
 
 def show_taskset(

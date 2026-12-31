@@ -642,6 +642,9 @@ def test_annotate_again_with_a_retry_key_records_once(hub):
     assert tasks_json(*args, "--passed")["status"] == "created"
     assert "Already recorded on" in run_tasks(*args, "--passed").stdout
     assert "retry_key_reused" in run_tasks(*args, "--failed", ok=False).output
+    # An empty one, as from an unset variable, is refused rather than left out.
+    empty = ("annotate", "hello", "--check", "audit", "--passed", "--retry-key", "")
+    assert "invalid_request" in run_tasks(*empty, ok=False).output
     assert len(hub.results) == 1
     # Without a key of your own, each run is another result.
     for _ in range(2):

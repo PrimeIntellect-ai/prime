@@ -297,7 +297,7 @@ class Tasks(_Resource):
             "version": version,
             **measured,
             # Always one, so that asking again after a lost answer records nothing more.
-            "retry_key": retry_key or uuid.uuid4().hex,
+            "retry_key": uuid.uuid4().hex if retry_key is None else retry_key,
         }
         answer = self._http.request(
             "POST", f"/task-results/{segment(owner)}", json={"results": [entry]}

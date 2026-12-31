@@ -344,6 +344,8 @@ class FakeHub:
     def _add_results(self, owner: str, body: Dict[str, Any]) -> httpx.Response:
         outcomes = []
         for entry in body["results"]:
+            if not entry["retry_key"]:
+                return error(422, "invalid_request")
             task = self.tasks.get(f"{owner}/{entry['name']}")
             if task is None or entry["version"] > len(task["versions"]):
                 return error(404, "task_versions_not_found")

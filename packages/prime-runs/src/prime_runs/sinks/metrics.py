@@ -1,11 +1,12 @@
-"""Training metrics sink: one ``POST /rft/metrics`` per logged step.
+"""Training metrics sink: one ``POST /metrics`` per logged step, or ``/rft/metrics``
+on the internal RFT root, which has no other ingest route.
 
 Requests are replayed after an ambiguous failure: the platform keeps one row per
 step, so a duplicate collapses server-side, while a lost row is a hole in the
 curves for good.
 """
 
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
 from .._http import PlatformClient
 from .base import Sink, send_each
@@ -34,11 +35,14 @@ class RftMetricsSink(Sink):
         def send() -> None:
             if not isinstance(record, Mapping):
                 raise TypeError(f"metrics must be a mapping, got {type(record).__name__}")
-            self._client.post(
-                "/rft/metrics",
-                json_body={"run_id": self._run_id, "metrics": dict(record)},
-                idempotent=True,
-            )
+            body: Dict[str, Any] = {"run_id": self._run_id}
+            if self._client.internal:
+                path = "/rft/metrics"
+                body["metrics"] = dict(record)
+            else:
+                path = "/metrics"
+                body["records"] = [dict(record)]
+            self._client.post(path, json_body=body, idempotent=True)
             self.steps_written += 1
 
         return send

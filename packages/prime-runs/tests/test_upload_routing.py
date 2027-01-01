@@ -82,7 +82,7 @@ def test_enabled_account_uploads_only_to_traces_but_keeps_run_lifecycle_and_metr
         assert finalized["metrics"]["prime_runs"] == {"traces_episodes_written": 2}
     else:
         assert legacy.closed
-        assert platform.bodies_for("/api/v1/rft/metrics")[0]["metrics"]["loss"] == 0.5
+        assert platform.bodies_for("/api/v1/metrics")[0]["records"][0]["loss"] == 0.5
         assert platform.bodies_for("/api/v1/rft/finalize")
 
 

@@ -539,7 +539,7 @@ def test_train_delete_warns_about_checkpoints_before_prompting(
 
     assert result.exit_code == 0, result.output
     output = " ".join(result.output.split())
-    warning = output.find("This also deletes any checkpoints the run saved.")
+    warning = output.find("This also deletes the checkpoints in the run's storage.")
     prompt = output.find("permanently delete run run-1?")
     if warned:
         assert 0 <= warning < prompt

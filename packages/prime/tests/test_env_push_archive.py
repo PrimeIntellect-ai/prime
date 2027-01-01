@@ -40,6 +40,29 @@ def test_collect_archive_files_respects_gitignore(tmp_path):
     }
 
 
+def test_root_files_are_archived_whatever_their_type(tmp_path: Path) -> None:
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n")
+    (package / "demo.py").write_text("DATA = 'questions.json'\n")
+    (package / "questions.json").write_text('[{"question": "1+1", "answer": "2"}]\n')
+    (package / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    (package / "results.json").write_text("[]\n")
+    (package / ".env").write_text("API_KEY=secret\n")
+    (package / ".gitignore").write_text("results.json\n")
+
+    archive_path = write_source_archive(package, tmp_path / "first.tar.gz")
+    first_hash = compute_content_hash(package)
+    with tarfile.open(archive_path) as archive:
+        assert archive.getnames() == ["Dockerfile", "demo.py", "pyproject.toml", "questions.json"]
+        archived = archive.extractfile("questions.json")
+        assert archived is not None
+        assert archived.read() == (package / "questions.json").read_bytes()
+
+    (package / "questions.json").write_text('[{"question": "2+2", "answer": "4"}]\n')
+    assert compute_content_hash(package) != first_hash
+
+
 def test_collect_archive_files_preserves_gitignore_negation(tmp_path):
     (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\nversion='0.1.0'\n")
     (tmp_path / "env.py").write_text("print('ok')\n")

@@ -94,9 +94,10 @@ def _collect_archive_files(env_path: Path) -> List[Path]:
         rel_path = str(file_path.relative_to(env_path)).replace("\\", "/")
         files_by_rel_path[rel_path] = file_path
 
-    for pattern in ["README.md", "pyproject.toml", "*.py"]:
-        for file_path in sorted(env_path.glob(pattern), key=lambda p: p.name):
-            maybe_add_file(file_path)
+    # Any file at the root counts, not just Python sources: environments often keep a
+    # dataset or a Dockerfile next to their module.
+    for file_path in env_path.iterdir():
+        maybe_add_file(file_path)
 
     def is_nested_dir_ignored(dir_path: Path) -> bool:
         """Check if a nested directory should be pruned from traversal."""

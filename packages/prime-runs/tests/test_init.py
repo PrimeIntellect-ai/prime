@@ -399,12 +399,13 @@ def test_a_training_run_streams_metrics_and_step_samples(online_train):
     run.log_episodes([make_train_episode("e1", step=10), make_train_episode("e2", step=10)])
     run.finish()
 
-    metrics = handler.bodies_for("/api/v1/rft/metrics")
+    metrics = handler.bodies_for("/api/v1/metrics")
     assert len(metrics) == 1
     assert metrics[0]["run_id"] == "run-abc"
-    assert metrics[0]["metrics"]["loss"] == 0.5
-    assert metrics[0]["metrics"]["step"] == 10
-    assert "_timestamp" in metrics[0]["metrics"]
+    (record,) = metrics[0]["records"]
+    assert record["loss"] == 0.5
+    assert record["step"] == 10
+    assert "_timestamp" in record
     assert encoder_calls == [(2, "run-abc", 10)]
     assert len(storage.uploads) == 1
     assert handler.bodies_for("/api/v1/rft/samples/confirm")[0]["step"] == 10

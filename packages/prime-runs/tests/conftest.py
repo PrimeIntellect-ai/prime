@@ -168,7 +168,7 @@ def rft_routes() -> Dict[str, Any]:
             201,
             json={"run": {"id": "run-abc", "name": "test-run", "status": "RUNNING"}},
         ),
-        "POST /api/v1/rft/metrics": {"data": {"status": "success"}},
+        "POST /api/v1/metrics": {"accepted_points": 1, "dropped_non_numeric": 0},
         "POST /api/v1/rft/samples/presign": presign,
         "POST /api/v1/rft/samples/confirm": {"data": {"status": "success"}},
         "POST /api/v1/rft/finalize": {

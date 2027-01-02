@@ -671,9 +671,19 @@ class AsyncEvalsClient:
                     return 0
 
         async with httpx.AsyncClient(headers=headers, timeout=300.0) as http_client:
-            results = await asyncio.gather(
-                *[upload_batch(http_client, i, b) for i, b in enumerate(batches)]
-            )
+            tasks = [
+                asyncio.create_task(upload_batch(http_client, i, batch))
+                for i, batch in enumerate(batches)
+            ]
+            try:
+                # Own cancellation here: gather would otherwise cancel the uploads
+                # before our cleanup loop and interrupt their async finalizers twice.
+                results = await asyncio.gather(*(asyncio.shield(task) for task in tasks))
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
         if errors:
             raise EvalsAPIError(f"Failed to push samples: {'; '.join(errors)}")

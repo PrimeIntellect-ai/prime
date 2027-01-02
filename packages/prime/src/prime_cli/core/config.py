@@ -208,6 +208,19 @@ class Config:
             return env_val.rstrip("/")
         return (self.config.get("frontend_url", self.DEFAULT_FRONTEND_URL)).rstrip("/")
 
+    @property
+    def hub_url(self) -> str | None:
+        """Environments Hub package registry URL: PRIME_HUB_URL env, else the
+        API host with its ``api.`` label swapped for ``hub.``."""
+        env_val = os.getenv("PRIME_HUB_URL")
+        if env_val:
+            return env_val.rstrip("/")
+        base = self.base_url
+        scheme, sep, rest = base.partition("://")
+        if sep and rest.startswith("api."):
+            return f"{scheme}://hub.{rest[len('api.') :]}"
+        return None
+
     def set_frontend_url(self, value: str) -> None:
         """Set frontend URL in config file"""
         value = value.rstrip("/")

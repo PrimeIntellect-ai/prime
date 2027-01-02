@@ -54,8 +54,8 @@ def test_pull_prefers_tracked_url_and_follows_redirects(tmp_path, monkeypatch):
         api_key = "test-token"
         base_url = "https://api.primeintellect.ai"
 
-        def __init__(self, require_auth: bool = False) -> None:
-            assert require_auth is False
+        def __init__(self, require_auth: bool = True) -> None:
+            assert require_auth is True
 
         def get(self, path: str) -> dict[str, Any]:
             assert path == "/environmentshub/alice/demo/@latest"
@@ -168,8 +168,8 @@ def _stub_pull_download(
         api_key = "test-token"
         base_url = "https://api.primeintellect.ai"
 
-        def __init__(self, require_auth: bool = False) -> None:
-            assert require_auth is False
+        def __init__(self, require_auth: bool = True) -> None:
+            assert require_auth is True
 
         def get(self, path: str) -> dict[str, Any]:
             return {"data": payload}

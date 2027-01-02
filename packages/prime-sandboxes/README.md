@@ -435,6 +435,28 @@ checkpoint has no TTL. GPU sandboxes and sandboxes with volumes cannot be paused
 A memory snapshot copies userspace random state and keys or tokens already in the
 guest's memory; rekey or regenerate them in a workload restored from it.
 
+### Hold Time
+
+`hold()` stops a running VM sandbox in place for a short window: its processes
+and guest clocks (wall clock, monotonic clock, timers) do not advance until
+`release()` or until the hold's TTL expires. Unlike `pause()`, it takes no
+snapshot and the sandbox stays `RUNNING`, so it fits stopping time while the
+agent waits on a slow model call.
+
+```python
+hold = sandbox_client.hold(sandbox.id, ttl_seconds=60)
+# ... the sandbox is frozen ...
+hold = sandbox_client.hold(sandbox.id, ttl_seconds=60, lease_id=hold.lease_id)  # renew
+sandbox_client.release(sandbox.id, hold.lease_id)
+print(sandbox_client.get_hold(sandbox.id).held_total_ms)
+```
+
+A hold lasts at most 120 s from its start, renewals included, and the total hold
+time per launch is capped at `cap_ms`. Use a fresh `lease_id` for each hold; a
+request past the cap or with another active lease fails with 409.
+Held time still counts toward the sandbox timeout and billing. GPU sandboxes
+cannot be held.
+
 ### Reattach a Live Process
 
 A live process keeps running when its handle goes away: the client that started it

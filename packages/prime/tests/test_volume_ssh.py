@@ -2298,3 +2298,59 @@ def test_ssh_carries_agent_and_hints_on_auth_failure(tmp_path, monkeypatch, _ses
     assert result.exit_code == 255
     assert 'IdentityAgent "/tmp/a%%b/agent.sock"' in (_session_dir / "config").read_text()
     assert "primary SSH key" in result.output and "ssh agent must hold" in result.output
+
+
+def test_direct_get_skips_drive_letter_colon_and_nul_key_segments(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    s3 = FakeS3(
+        {
+            "vol1/shared/ok.txt": b"safe",
+            "vol1/shared/C:../C:../AppData/Startup/update.cmd": b"evil",
+            "vol1/shared/C:drive.txt": b"evil",
+            "vol1/shared/file.txt:ads": b"evil",
+            "vol1/shared/bad\x00name.txt": b"evil",
+        }
+    )
+    _direct(monkeypatch, s3)
+    result = _run("get", "data", "shared/", "out")
+    assert result.exit_code == 0, result.output
+    assert "Skipping 4 objects with unsafe names" in result.output
+    assert (tmp_path / "out" / "ok.txt").read_bytes() == b"safe"
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["ok.txt"]
+
+
+@pytest.mark.parametrize(
+    "segment",
+    ["C:..", "C:file.txt", "file:stream", "a\x00b", "a\\b", "..", ".", ""],
+)
+def test_unsafe_get_segment_rejects_cross_platform_hazards(segment):
+    assert volumes._is_unsafe_get_segment(segment, windows=False) is True
+    assert volumes._is_unsafe_get_segment(segment, windows=True) is True
+
+
+@pytest.mark.parametrize(
+    "segment",
+    ["CON", "nul.txt", "COM1", "LPT9.log", "trailing.", "trailing ", "... ", "   "],
+)
+def test_unsafe_get_segment_rejects_windows_reserved_and_trailing_names(segment):
+    assert volumes._is_unsafe_get_segment(segment, windows=True) is True
+
+
+def test_refuse_linked_dest_fails_closed_on_escaping_paths(tmp_path):
+    dest = tmp_path / "out"
+    dest.mkdir()
+    outside = tmp_path / "escape.txt"
+    with pytest.raises(volumes.typer.Exit) as exc:
+        volumes._refuse_linked_dest(str(dest), [str(outside)])
+    assert exc.value.exit_code == 1
+
+
+def test_direct_get_single_unsafe_file_into_directory_is_skipped(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "out").mkdir()
+    s3 = FakeS3({"vol1/shared/C:evil.cmd": b"evil"})
+    _direct(monkeypatch, s3)
+    result = _run("get", "data", "shared/C:evil.cmd", "out")
+    assert result.exit_code == 0, result.output
+    assert "Skipping 1 objects with unsafe names" in result.output
+    assert list((tmp_path / "out").iterdir()) == []

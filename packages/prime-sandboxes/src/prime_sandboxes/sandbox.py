@@ -133,11 +133,13 @@ from .models import (
 from .process import AsyncSandboxProcess
 from .rpc_command_session import (
     COMMAND_SESSION_CONNECT_RPC_METHOD,
+    COMMAND_SESSION_LIST_RPC_METHOD,
     COMMAND_SESSION_SEND_INPUT_RPC_METHOD,
     COMMAND_SESSION_SEND_SIGNAL_RPC_METHOD,
     COMMAND_SESSION_START_RPC_METHOD,
     ReplayCursor,
     build_command_session_connect_request,
+    build_command_session_list_request,
     build_command_session_send_input_request,
     build_command_session_send_signal_request,
     build_command_session_start_request,
@@ -1973,7 +1975,9 @@ def _is_retryable_reachability_error(exc: BaseException) -> bool:
         if isinstance(error, CommandTimeoutError):
             return True
         if isinstance(error, ConnectError):
-            return error.code in {Code.ABORTED, Code.DEADLINE_EXCEEDED, Code.UNAVAILABLE}
+            return error.code in {Code.ABORTED, Code.DEADLINE_EXCEEDED, Code.UNAVAILABLE} or (
+                is_transient_control_fault(error)
+            )
         if isinstance(error, httpx.HTTPStatusError):
             status = error.response.status_code
             return status in {408, 409} or status in RETRYABLE_5XX_STATUSES
@@ -3153,9 +3157,59 @@ class SandboxClient:
             response.raise_for_status()
         return response
 
+    def _probe_sandbox_reachable(self, sandbox_id: str, timeout: int) -> None:
+        """Check reachability with the shell-free CommandSession List RPC."""
+        request = build_command_session_list_request()
+        reauthed = False
+        while True:
+            auth = self._auth_cache.get_or_refresh(sandbox_id)
+            gateway_url = auth["gateway_url"].rstrip("/")
+            base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
+            headers = {"Authorization": f"Bearer {auth['token']}"}
+            with contextlib.ExitStack() as leases:
+                rpc_client = ConnectClientSync(
+                    base_url,
+                    codec=GOOGLE_PROTOBUF_BINARY_CODEC,
+                    send_compression=None,
+                    http_client=_lease_command_client(self._command_pool, leases, base_url),
+                )
+                try:
+                    rpc_client.execute_unary(
+                        request=request,
+                        method=COMMAND_SESSION_LIST_RPC_METHOD,
+                        headers=headers,
+                        timeout_ms=timeout * 1000,
+                    )
+                    return
+                except ConnectError as error:
+                    if error.code == Code.UNAUTHENTICATED and self._should_retry_401(
+                        sandbox_id, reauthed
+                    ):
+                        reauthed = True
+                        continue
+                    if error.code == Code.NOT_FOUND:
+                        _raise_sandbox_gone(
+                            sandbox_id,
+                            self._get_sandbox_error_context(sandbox_id),
+                            cause=error,
+                        )
+                    raise APIError(
+                        f"Connect RPC failed ({error.code.value}): {error.message}",
+                        code=error.code.value,
+                        sandbox_id=sandbox_id,
+                    ) from error
+                finally:
+                    rpc_client.close()
+
     def _is_sandbox_reachable(self, sandbox_id: str, timeout: int = 10) -> bool:
-        """Test if a sandbox is reachable by executing a simple echo command"""
-        self.execute_command(sandbox_id, "echo 'sandbox ready'", timeout=timeout)
+        """Test if a sandbox is reachable without assuming a guest shell."""
+        try:
+            self._probe_sandbox_reachable(sandbox_id, timeout)
+        except APIError as error:
+            cause = error.__cause__
+            if not (isinstance(cause, ConnectError) and cause.code == Code.UNIMPLEMENTED):
+                raise
+            self.execute_command(sandbox_id, "echo 'sandbox ready'", timeout=timeout)
         return True
 
     def _get_sandbox_error_context(
@@ -5779,9 +5833,64 @@ class AsyncSandboxClient:
             response.raise_for_status()
         return response
 
+    async def _probe_sandbox_reachable(self, sandbox_id: str, timeout: int) -> None:
+        """Check reachability with the shell-free CommandSession List RPC."""
+        request = build_command_session_list_request()
+        reauthed = False
+        while True:
+            auth = await self._sandbox_auth(sandbox_id)
+            gateway_url = auth["gateway_url"].rstrip("/")
+            base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
+            headers = {"Authorization": f"Bearer {auth['token']}"}
+            with contextlib.ExitStack() as leases:
+                rpc_client = ConnectClient(
+                    base_url,
+                    codec=GOOGLE_PROTOBUF_BINARY_CODEC,
+                    send_compression=None,
+                    http_client=_lease_command_client(
+                        self._command_pool, leases, base_url, self._get_plaintext_client()
+                    ),
+                )
+                try:
+                    await rpc_client.execute_unary(
+                        request=request,
+                        method=COMMAND_SESSION_LIST_RPC_METHOD,
+                        headers=headers,
+                        timeout_ms=timeout * 1000,
+                    )
+                    return
+                except ConnectError as error:
+                    raise_if_cancelled(error)
+                    if error.code == Code.UNAUTHENTICATED and await self._should_retry_401(
+                        sandbox_id, reauthed
+                    ):
+                        reauthed = True
+                        continue
+                    if error.code == Code.UNAVAILABLE:
+                        self._direct_lan_failed(base_url)
+                    if error.code == Code.NOT_FOUND:
+                        _raise_sandbox_gone(
+                            sandbox_id,
+                            await self._get_sandbox_error_context(sandbox_id),
+                            cause=error,
+                        )
+                    raise APIError(
+                        f"Connect RPC failed ({error.code.value}): {error.message}",
+                        code=error.code.value,
+                        sandbox_id=sandbox_id,
+                    ) from error
+                finally:
+                    await rpc_client.close()
+
     async def _is_sandbox_reachable(self, sandbox_id: str, timeout: int = 10) -> bool:
-        """Test if a sandbox is reachable by executing a simple echo command"""
-        await self.execute_command(sandbox_id, "echo 'sandbox ready'", timeout=timeout)
+        """Test if a sandbox is reachable without assuming a guest shell."""
+        try:
+            await self._probe_sandbox_reachable(sandbox_id, timeout)
+        except APIError as error:
+            cause = error.__cause__
+            if not (isinstance(cause, ConnectError) and cause.code == Code.UNIMPLEMENTED):
+                raise
+            await self.execute_command(sandbox_id, "echo 'sandbox ready'", timeout=timeout)
         return True
 
     async def _get_sandbox_error_context(

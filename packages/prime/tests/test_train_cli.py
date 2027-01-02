@@ -32,6 +32,9 @@ def test_train_help_promotes_config_run_path() -> None:
         ["train", "--help"],
         ["train", "validate", "--help"],
         ["train", "run", "--help"],
+        ["train", "config", "--help"],
+        ["train", "config", "get", "--help"],
+        ["train", "config", "set", "--help"],
         ["rl", "--help"],
     ],
 )

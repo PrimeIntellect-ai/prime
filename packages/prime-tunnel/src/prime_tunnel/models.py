@@ -15,6 +15,9 @@ class TunnelInfo(BaseModel):
     binding_secret: str = Field("", description="Per-tunnel secret for frpc metadata")
     server_host: str = Field(..., description="frps server hostname")
     server_port: int = Field(7000, description="frps server port")
+    ca_cert_pem: Optional[str] = Field(
+        None, description="PEM CA certificate pinning the tunnel server's TLS certificate"
+    )
     local_port: Optional[int] = Field(None, description="Local port forwarded by the tunnel")
     labels: List[str] = Field(default_factory=list, description="Tunnel labels")
     http_user: Optional[str] = Field(

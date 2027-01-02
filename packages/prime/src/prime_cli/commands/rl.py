@@ -2419,8 +2419,18 @@ def delete_run(
     run_id: str = typer.Argument(..., help="Run ID to delete"),
     force: bool = typer.Option(False, "--force", "-f", help="Skip confirmation"),
 ) -> None:
-    """Delete a run."""
+    """Delete a run and the checkpoints in its storage.
+
+    To keep the checkpoints, use `prime train stop` instead. Checkpoints saved
+    on a volume stay on the volume.
+    """
     if not force:
+        console.print(
+            "This also deletes the checkpoints in the run's storage. To keep them, stop "
+            "the run instead, or leave it as it is if it has ended: you can still resume "
+            "from them, and their storage stays billed. A downloaded copy cannot be used "
+            "to resume a run. Checkpoints saved on a volume stay on the volume."
+        )
         confirm = typer.confirm(f"Are you sure you want to permanently delete run {run_id}?")
         if not confirm:
             console.print("Cancelled.")

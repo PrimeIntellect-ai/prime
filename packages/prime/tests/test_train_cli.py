@@ -511,6 +511,43 @@ def test_train_stop_prompts_without_skip_flag(monkeypatch, answer, stopped) -> N
         assert calls == []
 
 
+@pytest.mark.parametrize(
+    ("args", "answer", "warned", "deleted"),
+    [
+        ([], "y\n", True, True),
+        ([], "n\n", True, False),
+        (["--force"], None, False, True),
+    ],
+)
+def test_train_delete_warns_about_checkpoints_before_prompting(
+    monkeypatch, args, answer, warned, deleted
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def mock_request(self: Any, method: str, endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        calls.append((method, endpoint))
+        return {}
+
+    monkeypatch.setattr("prime_cli.core.client.APIClient.request", mock_request)
+
+    result = runner.invoke(
+        app,
+        ["train", "delete", "run-1", *args],
+        input=answer,
+        env={**TEST_ENV, "PRIME_API_KEY": "test-key"},
+    )
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    warning = output.find("This also deletes the checkpoints in the run's storage.")
+    prompt = output.find("permanently delete run run-1?")
+    if warned:
+        assert 0 <= warning < prompt
+    else:
+        assert warning == prompt == -1
+    assert calls == ([("DELETE", "/rft/runs/run-1")] if deleted else [])
+
+
 def test_train_stop_help_lists_yes_flag() -> None:
     result = runner.invoke(app, ["train", "stop", "--help"], env={**TEST_ENV, "COLUMNS": "120"})
 

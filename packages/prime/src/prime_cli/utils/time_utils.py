@@ -13,7 +13,7 @@ def now_utc() -> datetime:
 
 def to_utc(dt: datetime) -> datetime:
     """Convert datetime to UTC, adding timezone if naive."""
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def human_age(created: datetime) -> str:

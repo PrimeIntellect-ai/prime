@@ -24,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Get version
@@ -81,12 +82,18 @@ jobs:
 
       - name: Create tag
         if: steps.check_tag.outputs.exists != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           TAG="prime-sandboxes-v${{ steps.version.outputs.version }}"
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           git tag -a "$TAG" -m "Release $TAG"
-          git push origin "$TAG"
+          # Checkout does not persist the token; pass it to this push only.
+          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH" git push origin "$TAG"
 
       - name: Publish to PyPI
         if: steps.check_tag.outputs.exists != 'true' || inputs.force_release == 'true'

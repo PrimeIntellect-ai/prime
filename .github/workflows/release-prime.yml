@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # The CLI image installs the wheel with its dependencies resolved from PyPI, and
       # SDK release workflows run independently. Publishing before a required SDK is
@@ -62,6 +64,7 @@ jobs:
     steps:
       - uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       # Get version from package source on push
@@ -138,11 +141,17 @@ jobs:
       # Create new tag if it doesn't exist
       - name: Create tag
         if: steps.check_tag.outputs.exists != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           git config --global user.name 'github-actions[bot]'
           git config --global user.email 'github-actions[bot]@users.noreply.github.com'
           git tag -a "v${{ steps.version.outputs.version }}" -m "Release v${{ steps.version.outputs.version }}"
-          git push origin "v${{ steps.version.outputs.version }}"
+          # Checkout does not persist the token; pass it to this push only.
+          AUTH=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH" git push origin "v${{ steps.version.outputs.version }}"
 
       # Setup Python for build
       - name: Set up Python
@@ -254,6 +263,7 @@ jobs:
     steps:
       - uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Download build artifacts

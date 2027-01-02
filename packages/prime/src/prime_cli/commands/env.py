@@ -648,6 +648,18 @@ def _resolve_pull_environment_path(target: Optional[str], env_name: str) -> Path
 _FRAMEWORKS = {VERIFIERS_V0: "v0", VERIFIERS_V1: "v1"}
 
 
+def _has_environment_python_file(env_path: Path) -> bool:
+    """Return True if env_path contains a flat or src/-layout Python module or package."""
+    for base in (env_path, env_path / "src"):
+        if not base.is_dir():
+            continue
+        if any(p.is_file() for p in base.glob("*.py")) or any(
+            (subdir / "__init__.py").is_file() for subdir in base.iterdir() if subdir.is_dir()
+        ):
+            return True
+    return False
+
+
 def _declared_components(env_path: Path, distribution: str) -> List[Dict[str, str]]:
     """Detect the v1 components the package exports, and say what was found."""
     detected = detect_components(env_path, distribution)
@@ -862,11 +874,7 @@ def push(
         console.print("[red]Error: No version found in pyproject.toml[/red]")
         raise typer.Exit(1)
 
-    # Any Python file at the top, or a package folder.
-    has_env_file = any(env_path.glob("*.py")) or any(
-        (subdir / "__init__.py").exists() for subdir in env_path.iterdir() if subdir.is_dir()
-    )
-    if not has_env_file:
+    if not _has_environment_python_file(env_path):
         console.print("[red]Error: No environment Python file found[/red]")
         raise typer.Exit(1)
 

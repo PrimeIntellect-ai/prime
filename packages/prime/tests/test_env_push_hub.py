@@ -224,3 +224,58 @@ def test_a_failed_upload_is_reported_without_a_traceback(hub, package, monkeypat
     assert result.exit_code == 1
     assert "Uploading math_env-0.2.0.tar.gz failed: ConnectError: connection refused" in output
     assert not any(c[1].endswith("/finalize") for c in hub.calls)
+
+
+def test_push_accepts_src_layout_package(hub, tmp_path, monkeypatch):
+    root = tmp_path / "src_env"
+    (root / "src" / "src_env").mkdir(parents=True)
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "src-env"\nversion = "0.1.0"\n'
+        'description = "Src layout env"\ndependencies = ["verifiers>=0.2.0"]\n'
+    )
+    (root / "README.md").write_text("# Src Env\n")
+    (root / "src" / "src_env" / "__init__.py").write_text(
+        "import verifiers.v1 as vf\n\n"
+        "class SrcTaskset(vf.Taskset):\n    pass\n\n"
+        '__all__ = ["SrcTaskset"]\n'
+    )
+
+    def build(package_dir: Path) -> Path:
+        project = env_command.tomllib.loads((package_dir / "pyproject.toml").read_text())["project"]
+        return write_wheel(
+            package_dir / "dist",
+            project["name"],
+            project["version"],
+            project.get("dependencies", []),
+        )
+
+    monkeypatch.setattr(env_command, "build_wheel", build)
+
+    result = _push("--path", str(root), "--visibility", "PUBLIC")
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 0, output
+    assert "Exports: taskset SrcTaskset" in output
+    assert "Successfully pushed alice/src-env@0.1.0" in output
+    (release,) = hub.releases
+    assert release["components"] == [{"kind": "taskset", "name": "SrcTaskset"}]
+    source = root / "source.tar.gz"
+    source.write_bytes(hub.uploads["src_env-0.1.0.tar.gz"])
+    with tarfile.open(source) as archive:
+        assert "src/src_env/__init__.py" in archive.getnames()
+
+
+def test_push_rejects_empty_src_directory_without_python_files(hub, tmp_path):
+    root = tmp_path / "empty_src_env"
+    (root / "src" / "empty_pkg").mkdir(parents=True)
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "empty-src-env"\nversion = "0.1.0"\n'
+        'dependencies = ["verifiers>=0.2.0"]\n'
+    )
+
+    result = _push("--path", str(root))
+
+    output = strip_ansi(result.output)
+    assert result.exit_code == 1
+    assert "No environment Python file found" in output
+    assert hub.calls == []

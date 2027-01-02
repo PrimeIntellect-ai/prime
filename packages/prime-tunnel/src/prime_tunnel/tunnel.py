@@ -60,19 +60,27 @@ async def _answers(client: httpx.AsyncClient, url: str, **kwargs) -> bool:
 
 
 def _system_ca_bundle() -> Optional[str]:
-    """First existing CA bundle file on this machine, or None."""
+    """First existing CA bundle file on this machine, or None.
+
+    SSL_CERT_FILE and then certifi come first because that is the order httpx uses
+    for the API calls: a machine that can register a tunnel can then also verify
+    the tunnel server, even when its system CA bundle is out of date.
+    """
     candidates: list[str] = []
-    try:
-        cafile = ssl.get_default_verify_paths().cafile
-        if cafile:
-            candidates.append(cafile)
-    except (OSError, ValueError):
-        pass
+    env_bundle = os.environ.get("SSL_CERT_FILE")
+    if env_bundle:
+        candidates.append(env_bundle)
     try:
         import certifi
 
         candidates.append(certifi.where())
     except ImportError:
+        pass
+    try:
+        cafile = ssl.get_default_verify_paths().cafile
+        if cafile:
+            candidates.append(cafile)
+    except (OSError, ValueError):
         pass
     candidates.extend(
         [

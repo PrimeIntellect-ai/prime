@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import stat
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,6 +13,7 @@ from prime_tunnel import Config, Tunnel, TunnelClient
 from prime_tunnel.exceptions import TunnelError, TunnelGoneError, TunnelTimeoutError
 from prime_tunnel.frpc import FrpcEvent, classify_line
 from prime_tunnel.models import TunnelInfo
+from prime_tunnel.tunnel import _system_ca_bundle
 
 
 def test_tunnel_init():
@@ -797,6 +799,38 @@ def test_frpc_config_verifies_server_tls_certificate(monkeypatch, tmp_path):
     assert "transport.tls.enable = true" in client_settings
     assert 'transport.tls.serverName = "frp.example.com"' in client_settings
     assert f'transport.tls.trustedCaFile = "{ca_file}"' in client_settings
+
+
+def test_ca_bundle_prefers_certifi_over_the_system_bundle(monkeypatch, tmp_path):
+    """An out-of-date system bundle must not break a machine whose API calls work."""
+    import certifi
+
+    system = tmp_path / "system.pem"
+    system.write_text("stale")
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setattr(
+        "prime_tunnel.tunnel.ssl.get_default_verify_paths", lambda: MagicMock(cafile=str(system))
+    )
+    assert _system_ca_bundle() == certifi.where()
+
+
+def test_ca_bundle_prefers_ssl_cert_file(monkeypatch, tmp_path):
+    """VM sandboxes and corporate proxies add their own CA through SSL_CERT_FILE."""
+    bundle = tmp_path / "platform-bundle.pem"
+    bundle.write_text("platform")
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    assert _system_ca_bundle() == str(bundle)
+
+
+def test_ca_bundle_falls_back_to_the_system_bundle(monkeypatch, tmp_path):
+    system = tmp_path / "system.pem"
+    system.write_text("system")
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setitem(sys.modules, "certifi", None)
+    monkeypatch.setattr(
+        "prime_tunnel.tunnel.ssl.get_default_verify_paths", lambda: MagicMock(cafile=str(system))
+    )
+    assert _system_ca_bundle() == str(system)
 
 
 def test_frpc_config_fails_closed_without_a_ca_bundle(monkeypatch, tmp_path):

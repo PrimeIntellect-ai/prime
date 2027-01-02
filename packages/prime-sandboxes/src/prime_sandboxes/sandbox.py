@@ -169,6 +169,10 @@ _PROCESS_INPUT_TIMEOUT_MS = 30_000
 _PROCESS_SIGNAL_TIMEOUT_MS = 10_000
 _PLAINTEXT_TCP_KEEPALIVE_SECONDS = 15.0
 
+# sandboxd defaults to a KeepAlive event every 90s, but the gateway closes
+# idle connections after 60s. Request in-band keepalives well before that.
+_COMMAND_STREAM_KEEPALIVE_SECONDS = 20
+
 # Live-process control RPC retry budget (see _execute_process_control_rpc).
 # Worst-case retry horizon: 3 attempts x the 30s stdin RPC timeout plus
 # 0.5s + 1s backoff ~= 91.5s. sandboxd's idempotency window must exceed it
@@ -192,6 +196,13 @@ _PAUSE_RESTORABLE_STATES = ("FROZEN", "DURABLE")
 
 
 _MAX_PAUSE_RESUME_AFTER_SECONDS = 14 * 24 * 3600
+
+
+def _command_stream_headers(token: str) -> Dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Keepalive-Ping-Interval": str(_COMMAND_STREAM_KEEPALIVE_SECONDS),
+    }
 
 
 def _validate_timeout(timeout_seconds: float) -> None:
@@ -4430,7 +4441,7 @@ class SandboxClient:
             auth = self._auth_cache.get_or_refresh(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
-            headers = {"Authorization": f"Bearer {auth['token']}"}
+            headers = _command_stream_headers(auth["token"])
             error: Optional[BaseException] = None
 
             command_lease = contextlib.ExitStack()
@@ -7154,7 +7165,7 @@ class AsyncSandboxClient:
         auth = await self._sandbox_auth(sandbox_id)
         gateway_url = auth["gateway_url"].rstrip("/")
         base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
-        headers = {"Authorization": f"Bearer {auth['token']}"}
+        headers = _command_stream_headers(auth["token"])
         # Lease one slot for the process lifetime, including reconnects. The
         # command pool limits long-lived streams per connection and leaves room
         # for control RPCs, without opening a connection for every command.
@@ -7240,7 +7251,7 @@ class AsyncSandboxClient:
                     stream = client.execute_server_stream(
                         request=reattach_request,
                         method=method,
-                        headers={"Authorization": f"Bearer {auth['token']}"},
+                        headers=_command_stream_headers(auth["token"]),
                         timeout_ms=timeout_ms,
                     )
                     async for response in stream:
@@ -7398,7 +7409,7 @@ class AsyncSandboxClient:
             auth = await self._sandbox_auth(sandbox_id)
             gateway_url = auth["gateway_url"].rstrip("/")
             base_url = f"{gateway_url}/{auth['user_ns']}/{auth['job_id']}"
-            headers = {"Authorization": f"Bearer {auth['token']}"}
+            headers = _command_stream_headers(auth["token"])
             error: Optional[BaseException] = None
 
             command_lease = contextlib.ExitStack()

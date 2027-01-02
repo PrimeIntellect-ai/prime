@@ -23,6 +23,7 @@ from ..api.factory import (
     FactoryWorkload,
     FactoryWorkloads,
 )
+from ..api.factory_k8s import FactoryK8sClient
 from ..client import APIClient, APIError
 from ..core import Config
 from ..utils import (
@@ -34,6 +35,7 @@ from ..utils import (
     output_data_as_json,
     validate_output_format,
 )
+from .factory_k8s_workloads import K8sPool, load_jobs, reservation_pools
 
 app = PlainTyper(
     help="View your team's dedicated Model Factory clusters, GPU allocations, and workloads.",
@@ -915,15 +917,18 @@ def _cell_width(cell: Any) -> int:
     return (cell if isinstance(cell, Text) else Text.from_markup(cell)).cell_len
 
 
-def _usage_text(usage: _Usage) -> Text:
-    """`<f> free · <s> in slurm · <b> busy · <u> unavailable` in nodes; zero counts are dim."""
+def _usage_text(usage: _Usage, k8s_nodes: int = 0) -> Text:
+    """Break out reserved Kubernetes nodes from unavailable capacity when shown."""
     text = Text()
     for count, label, style in (
         (usage.free, "free", "green"),
         (usage.slurm, "in slurm", "default"),
+        (k8s_nodes, "in k8s", "default"),
         (usage.busy, "busy", "default"),
-        (usage.unavailable, "unavailable", "red"),
+        (usage.unavailable - k8s_nodes, "unavailable", "red"),
     ):
+        if label == "in k8s" and not count:
+            continue
         if text:
             text.append(" · ", style="dim")
         text.append(f"{count} {label}", style=style if count else "dim")
@@ -996,11 +1001,39 @@ def _usage_by_cluster(
     return usage
 
 
+def _k8s_block(pool: K8sPool, show_reason: bool) -> _PoolBlock:
+    label = f"k8s ({pool.name}) · {pool.allocated} allocated · {pool.idle} idle"
+    if pool.unknown:
+        label += f" · {pool.unknown} unknown"
+    if pool.jobs is None:
+        label += " · jobs unavailable"
+    elif pool.limited:
+        label += " · limited view"
+    cells = []
+    for job in pool.jobs or []:
+        state = "+".join(sorted(job.phases))
+        style = "green" if state == "running" else "yellow"
+        user = job.namespace_user or job.submitter
+        row = [
+            _name_cell(f"    {_short_job_name(job.name)}"),
+            Text(user) if user else "[dim]-[/dim]",
+            Text(state, style=style),
+            str(len(job.nodes)) if job.gpu else "[dim]cpu[/dim]",
+            _squeue_time(job.created) if job.created else "[dim]-[/dim]",
+        ]
+        if show_reason:
+            row.append("[dim]-[/dim]")
+        row.append(Text(f"k8s:{job.uid[:12]}"))
+        cells.append(row)
+    return ([(label, None)], cells)
+
+
 def _render_workloads(
     status: FactoryStatus,
     rows: List[FactoryWorkload],
     gpus_per_node: Dict[str, int],
     usage: Dict[str, List[Tuple[str, _Usage]]],
+    kubernetes: dict[str, dict[str, K8sPool]],
     idle_clusters: Sequence[str] = (),
     show_duration: bool = False,
 ) -> List[List[Any]]:
@@ -1037,6 +1070,8 @@ def _render_workloads(
         key=lambda name: (status_index.get(name, len(status_index)), name or ""),
     ):
         pools_usage = usage.get(name or "")
+        reservations = kubernetes.get(name or "", {})
+        k8s_nodes = sum(pool.total for pool in reservations.values())
         index = status_index.get(name)
         title = Text()
         if index is None:
@@ -1051,7 +1086,7 @@ def _render_workloads(
                 title.append(f" · {cluster.gpu_type.split('_')[0]}", style="dim")
         if pools_usage and _usage_total(pools_usage).nodes:
             title.append(" · ", style="dim")
-            title.append_text(_usage_text(_usage_total(pools_usage)))
+            title.append_text(_usage_text(_usage_total(pools_usage), k8s_nodes))
 
         # Pool usage by kind. The API cannot tell how many Slurm clusters
         # share the nodes or which nodes belong to which, so the Slurm counts
@@ -1064,7 +1099,7 @@ def _render_workloads(
             pools.setdefault(_workload_pool(row), []).append(row)
         cluster_gpus_per_node = gpus_per_node.get(name or "", 0)
         blocks: List[_PoolBlock] = []
-        if pools and slurm_counts and not any(rank == 0 for rank, _ in pools):
+        if (pools or reservations) and slurm_counts and not any(rank == 0 for rank, _ in pools):
             blocks.append((slurm_counts, []))
         for (rank, label), jobs in sorted(pools.items()):
             if rank == 0:
@@ -1076,6 +1111,16 @@ def _render_workloads(
                 for job in sorted(jobs, key=_workload_sort_key)
             ]
             blocks.append((headers, cells))
+        if reservations:
+            # Pool taints put these nodes in the general unavailable bucket.
+            # Show them exactly once, even when the namespace isn't accessible.
+            unassigned = kinds["unassigned"]
+            kinds["unassigned"] = unassigned._replace(
+                nodes=unassigned.nodes - k8s_nodes,
+                unavailable=unassigned.unavailable - k8s_nodes,
+            )
+            for key in sorted(reservations):
+                blocks.append(_k8s_block(reservations[key], show_reason))
         count_rows = [(label, u) for label, u in kinds.items() if u.nodes]
         sections.append((title, blocks, count_rows))
 
@@ -1194,7 +1239,7 @@ def factory_workloads(
         None,
         "--limit",
         help=(
-            "Maximum rows to fetch (1-200; 50 by default for terminal queries, "
+            "Maximum Factory API rows (1-200; 50 by default for terminal queries, "
             "200 when --cluster narrows them)"
         ),
     ),
@@ -1205,12 +1250,20 @@ def factory_workloads(
         help="Show only one cluster (index or name from `prime factory status`) "
         "or one Slurm cluster",
     ),
+    no_k8s: bool = typer.Option(
+        False, "--no-k8s", help="Skip Kubernetes pool details and local kubectl lookups"
+    ),
     json_output: bool = typer.Option(
         False, "--json", help="Print the API response as JSON (same as --output json)"
     ),
     output: str = typer.Option("table", "--output", "-o", help="Output format: table or json"),
 ) -> None:
-    """Show your team's factory jobs per cluster and pool (squeue-like)."""
+    """Show your team's factory jobs per cluster and pool (squeue-like).
+
+    The live table uses kubectl to show visible jobs across each reservation
+    configured with `prime factory k8s login`. Job filters and JSON use only
+    the factory workloads API.
+    """
 
     if json_output:
         output = "json"
@@ -1366,8 +1419,21 @@ def factory_workloads(
     if available or idle_clusters:
         gpus_per_node = {c.display_name: _gpus_per_node(c.nodes) for c in nodes.clusters}
         show_duration = state in TERMINAL_QUERY_STATES
+        kubernetes: dict[str, dict[str, K8sPool]] = {}
+        shown = {row.cluster_display_name for row in available} | set(idle_clusters)
+        if unfiltered and not slurm_cluster and not no_k8s:
+            for group, source in zip(nodes.clusters, nodes.sources):
+                name = group.display_name
+                # Only use unambiguous inventories paired by _usage_by_cluster.
+                if name in shown and name in usage:
+                    fresh = source.status == "ok" and group.status != "offline"
+                    pools = reservation_pools(group.nodes, fresh=fresh)
+                    if pools:
+                        kubernetes[name] = pools
+            cluster_ids = {c.display_name: c.id for c in status.clusters if c.id}
+            load_jobs(FactoryK8sClient(client.client), team_id, kubernetes, cluster_ids)
         sections = _render_workloads(
-            status, available, gpus_per_node, usage, idle_clusters, show_duration
+            status, available, gpus_per_node, usage, kubernetes, idle_clusters, show_duration
         )
         for position, section in enumerate(sections):
             if position:
@@ -1378,7 +1444,6 @@ def factory_workloads(
             # The backend caps the unbounded default window at 200.
             effective = limit if limit is not None else WORKLOAD_LIMIT_MAX
             console.print(f"[dim]{_truncated_note(effective)}[/dim]")
-        shown = {row.cluster_display_name for row in available} | set(idle_clusters)
         if any(usage[name][0][1].nodes for name in shown if name in usage):
             console.print(f"[dim]{SLURM_ALLOCATED_IDLE_NOTE}[/dim]", highlight=False)
         return

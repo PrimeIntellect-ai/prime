@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -1764,3 +1765,268 @@ def test_workloads_server_filtered_empty_history_is_definitive(
     assert result.exit_code == 0, result.output
     assert "No factory workloads match the given filters." in output
     assert "fetched window" not in output
+
+
+def _reserved(name: str, used: Optional[int], pool: str = "orchard") -> Dict[str, Any]:
+    return {
+        "name": name,
+        "state": "tainted",
+        "gpus_total": 8,
+        "gpus_used": used,
+        "taint_reason": {"taints": [f"prime.ai/pool={pool}"]},
+    }
+
+
+def _pod(name: str, node: str, *, gpu: bool = True, phase: str = "Running") -> Dict[str, Any]:
+    return {
+        "metadata": {
+            "name": name,
+            "uid": name,
+            "creationTimestamp": _iso(datetime.now(timezone.utc) - timedelta(minutes=4)),
+            "labels": {
+                "primeintellect.ai/primerun": "cedar-run",
+                "primeintellect.ai/primerun-uid": "1234567890abcde",
+            },
+        },
+        "spec": {
+            "nodeName": node,
+            "containers": [{"resources": {"requests": {"nvidia.com/gpu": "1"}}} if gpu else {}],
+        },
+        "status": {"phase": phase},
+    }
+
+
+def test_k8s_jobs_share_the_workload_table(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from subprocess import CompletedProcess
+
+    from prime_cli.commands import factory_k8s, factory_k8s_workloads
+
+    inventory = _nodes_payload(
+        [
+            _reserved("tree-a", 2),
+            _reserved("tree-b", 0),
+            _reserved("tree-c", None),
+            {"name": "drained", "state": "offline"},
+            {"name": "worker", "state": "ready", "assigned_to": "slurm", "gpus_used": 8},
+        ]
+    )
+    pods = [
+        _pod("worker-1", "tree-a"),
+        _pod("worker-2", "tree-a"),
+        _pod("helper", "tree-b", gpu=False),
+        _pod("finished", "tree-c", phase="Succeeded"),
+    ]
+    api = _install(
+        monkeypatch, _workloads_payload([_workload("slurm:1", "slurm")]), nodes_payload=inventory
+    )
+    api._payloads["/factory/status"]["clusters"][0]["id"] = "forest-id"
+    grants = [{"status": "ACTIVE", "namespace": "garden", "userName": "River"}]
+    monkeypatch.setattr(
+        factory_k8s_workloads.FactoryK8sClient,
+        "list_reservations",
+        lambda self, team: [
+            {"pool": {"primeClusterId": "forest-id", "name": "orchard"}, "grants": grants}
+        ],
+    )
+    monkeypatch.setattr(factory_k8s, "KUBECONFIG_DIR", tmp_path)
+    config = tmp_path / "forest.yaml"
+    config.write_text(
+        json.dumps(
+            {
+                "clusters": [
+                    {"name": "forest-orchard", "cluster": {"server": "https://proxy.example"}}
+                ],
+                "contexts": [{"name": "forest-orchard", "context": {"cluster": "forest-orchard"}}],
+            }
+        )
+    )
+    grant = {
+        "server": "https://proxy.example",
+        "pool": "orchard",
+        "teamId": "team-123",
+        "namespace": "garden",
+        "proxyReady": True,
+    }
+    monkeypatch.setattr(
+        factory_k8s_workloads.FactoryK8sClient,
+        "login_access",
+        lambda self: [
+            {
+                "cluster": "forest",
+                "displayName": "cluster-a",
+                "reservations": [grant, dict(grant, teamId="other-team")],
+            },
+        ],
+    )
+    calls = []
+
+    def fake_run(args: List[str], **kwargs: Any) -> CompletedProcess[str]:
+        calls.append(args)
+        return CompletedProcess(args, 0, stdout=json.dumps({"items": pods}))
+
+    monkeypatch.setattr(factory_k8s_workloads.subprocess, "run", fake_run)
+    rows = [" ".join(row) for row in _plain_rows("--cluster", "1")]
+    assert len(calls) == 1
+    assert f"--kubeconfig={tmp_path / 'forest.yaml'}" in calls[0]
+    assert "--context=forest-orchard" in calls[0]
+    assert "--namespace=garden" in calls[0]
+    assert "1 in slurm · 3 in k8s · 0 busy · 1 unavailable" in rows[0]
+    assert rows.count("NAME USER STATE NODES AGE ID") == 1
+    assert "k8s (orchard) · 1 allocated · 1 idle · 1 unknown" in rows
+    assert "cedar-run River running 1 4:00 k8s:1234567890ab" in rows
+    assert "unassigned · 0 free · 0 in slurm · 0 busy · 1 unavailable" in rows
+    result = runner.invoke(app, ["factory", "workloads", "--cluster", "1"], env=TEST_ENV)
+    assert result.exit_code == 0, result.output
+    output = strip_ansi(result.output)
+    assert output.index("slurm-job") < output.index("cedar-run") < output.index("unassigned")
+    assert output.count("┏") == 1
+
+    assert any(
+        r[:2] == ["cedar-run", "River"] for r in _plain_rows("--cluster", "1", "--limit", "1")
+    )
+    grant["namespace"] = "default"
+    assert any(r[:2] == ["cedar-run", "-"] for r in _plain_rows("--cluster", "1"))
+    for pod in pods:
+        pod["metadata"]["labels"][factory_k8s.SUBMITTER_LABEL] = "juniper"
+    assert any(r[:2] == ["cedar-run", "juniper"] for r in _plain_rows("--cluster", "1"))
+    pods[0]["metadata"]["labels"][factory_k8s.SUBMITTER_LABEL] = "maple"
+    assert any(r[:2] == ["cedar-run", "-"] for r in _plain_rows("--cluster", "1"))
+
+    def missing_kubectl(*args: Any, **kwargs: Any) -> None:
+        raise FileNotFoundError("sensitive plugin details")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(factory_k8s_workloads.subprocess, "run", missing_kubectl)
+        fallback = _plain_rows("--cluster", "1")
+        assert any("jobs unavailable" in " ".join(row) for row in fallback)
+        assert "sensitive" not in str(fallback)
+        assert "slurm-job" in str(fallback)
+
+    # Reusing the cluster and pool names must not query an old proxy.
+    calls.clear()
+    grant["server"] = "https://replacement.example"
+    assert any("jobs unavailable" in " ".join(r) for r in _plain_rows("--cluster", "1"))
+    assert not calls
+
+
+def test_k8s_idle_only_and_missing_access(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from prime_cli.commands import factory_k8s
+
+    inventory = _nodes_payload([_reserved("west", 0), _reserved("east", 0, "grove")])
+    inventory["sources"][1]["status"] = "stale"
+    _install(monkeypatch, _workloads_payload([]), nodes_payload=inventory)
+    monkeypatch.setattr(factory_k8s, "KUBECONFIG_DIR", tmp_path / "absent")
+    rows = [" ".join(row) for row in _plain_rows()]
+    assert "k8s (orchard) · 0 allocated · 1 idle · jobs unavailable" in rows
+    assert "k8s (grove) · 0 allocated · 0 idle · 1 unknown · jobs unavailable" in rows
+    assert not any("unassigned" in row or "no running" in row for row in rows)
+
+
+def test_k8s_respects_filtered_views_and_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _workloads_payload([_workload("slurm:1", "slurm")])
+    _install(monkeypatch, payload, nodes_payload=_nodes_payload([_reserved("tree-a", 0)]))
+    monkeypatch.setattr("prime_cli.commands.factory.load_jobs", lambda *_: pytest.fail("lookup"))
+    for args in (["--no-k8s"], ["--type", "slurm"], ["--state", "completed"], ["--user", "carol"]):
+        assert "orchard" not in str(_plain_rows(*args))
+    result = runner.invoke(app, ["factory", "workloads", "--json"], env=TEST_ENV)
+    assert result.exit_code == 0
+    assert json.loads(result.output) == payload
+
+
+def test_personal_user_requires_a_unique_matching_active_grant() -> None:
+    from prime_cli.commands.factory_k8s_workloads import _namespace_user
+
+    pool = {"primeClusterId": "north", "name": "orchard"}
+    member = {"namespace": "garden", "status": "ACTIVE", "userName": "River"}
+
+    def lookup(*grants, **overrides):
+        row = {"pool": dict(pool, **overrides), "grants": grants}
+        return _namespace_user([row], "north", "orchard", "garden")
+
+    assert lookup(member, dict(member, revokedAt="yesterday")) == "River"
+    assert lookup(member, dict(member, userName="Autumn")) is None
+    assert lookup(member, primeClusterId="south") is None
+    assert lookup(member, devPrimeFactoryOperator=True) is None
+    assert lookup(member, name="valley") is None
+    assert lookup(dict(member, namespace="lake")) is None
+    assert lookup(dict(member, status="REVOKED")) is None
+    assert lookup(dict(member, userName="private@example.com")) is None
+    assert lookup(dict(member, userName=None, userEmail="private@example.com")) is None
+
+
+def test_shared_reservation_lists_application_namespaces_and_falls_back(monkeypatch):
+    import subprocess
+
+    from prime_cli.commands import factory_k8s_workloads as k8s
+
+    monkeypatch.setattr(k8s.factory_k8s, "kubectl_context", lambda *args: ["kubectl"])
+    calls = []
+    deny_all = False
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        if deny_all and "--all-namespaces" in command:
+            raise subprocess.CalledProcessError(1, command, stderr=b"Forbidden")
+        pods = []
+        for ns in ("default", "garden", "kube-system", "jobset-system", "prime-factory-operator"):
+            pod = _pod("worker", "tree-a")
+            pod["metadata"]["namespace"] = ns
+            pods.append(pod)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"items": pods}))
+
+    monkeypatch.setattr(k8s.subprocess, "run", fake_run)
+    rows = [{"pool": {"primeClusterId": "c1", "name": "orchard", "devPrimeFactoryOperator": True}}]
+    grant = {"namespace": "default", "server": "https://proxy.example"}
+    pool = k8s.K8sPool("orchard")
+    k8s._load_jobs("forest", grant, pool, rows, "c1")
+    assert len(calls) == 1 and "--all-namespaces" in calls[0]
+    assert [job.namespace for job in pool.jobs] == ["default", "garden"]
+    assert not pool.limited
+
+    deny_all = True
+    k8s._load_jobs("forest", grant, pool, rows, "c1")
+    assert "--all-namespaces" in calls[-2] and "--namespace=default" in calls[-1]
+    assert [job.namespace for job in pool.jobs] == ["default"]
+    assert pool.limited
+
+    # A different cluster with the same pool name must never widen the scope.
+    calls.clear()
+    k8s._load_jobs("forest", grant, pool, rows, "c2")
+    assert len(calls) == 1 and "--namespace=default" in calls[0]
+
+
+def test_standard_reservation_checks_active_namespaces_and_attributes_each_job(monkeypatch):
+    from prime_cli.commands import factory_k8s_workloads as k8s
+
+    monkeypatch.setattr(k8s.factory_k8s, "kubectl_context", lambda *args: ["kubectl"])
+    queried = []
+
+    def read(command, namespace):
+        queried.append(namespace)
+        if namespace == "private":
+            return None
+        pod = _pod("worker", "tree-a")
+        pod["metadata"]["namespace"] = namespace
+        return [pod]
+
+    monkeypatch.setattr(k8s, "_read_pods", read)
+    pool = k8s.K8sPool("orchard")
+    rows = [
+        {
+            "pool": {"name": "orchard", "primeClusterId": "c1"},
+            "grants": [
+                {"namespace": "garden", "userName": "River", "status": "ACTIVE"},
+                {"namespace": "lake", "userName": "Autumn", "revokedAt": None},
+                {"namespace": "private", "userName": "Summer", "status": "ACTIVE"},
+                {"namespace": "old", "userName": "Winter", "revokedAt": "yesterday"},
+            ],
+        }
+    ]
+    grant = {"namespace": "garden", "server": "https://proxy.example"}
+    k8s._load_jobs("forest", grant, pool, rows, "c1")
+    assert sorted(queried) == ["garden", "lake", "private"]
+    assert [(j.namespace, j.namespace_user) for j in pool.jobs] == [
+        ("garden", "River"),
+        ("lake", "Autumn"),
+    ]
+    assert pool.limited

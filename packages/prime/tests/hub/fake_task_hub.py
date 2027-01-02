@@ -26,6 +26,8 @@ class FakeHub:
     def __init__(self) -> None:
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self.tasksets: Dict[str, Dict[str, Any]] = {}
+        # Each with the `task_id` and the `retry_key` it was recorded with.
+        self.results: List[Dict[str, Any]] = []
         self.objects: Dict[str, bytes] = {}
         self.uploads: Dict[str, Dict[str, Any]] = {}
         self.requests: List[Tuple[str, str]] = []
@@ -99,6 +101,10 @@ class FakeHub:
             return self._labels(rest[0], body)
         if head == "tasks":
             return self._task(method, "/".join(rest), params, body)
+        if head == "task-results" and method == "POST":
+            return self._add_results(rest[0], body)
+        if head == "task-results":
+            return self._results("/".join(rest), params)
         if head == "task-archives" and method == "POST":
             return self._archives(rest[0], body)
         if head == "task-archives":
@@ -116,6 +122,7 @@ class FakeHub:
             if (row["archived_at"] is not None) == archived
             and params.get("owner") in (None, row["owner"])
             and set(params.get_list("label")) <= set(row.get("labels", []))
+            and self._has_results(row, params)
         ]
         found.sort(key=lambda row: row["name"])
         start, limit = int(params.get("cursor", 0)), int(params["limit"])
@@ -284,6 +291,89 @@ class FakeHub:
                 "version_count": len(task["versions"]),
             },
         )
+
+    def _counting(self, task: Dict[str, Any], number: int) -> List[Dict[str, Any]]:
+        """The newest result for each thing measured on a version, newest first."""
+        newest: Dict[Any, Dict[str, Any]] = {}
+        for row in self.results:
+            if (row["task_id"], row["version"]) == (task["id"], number):
+                what = (row["author"], row.get("model"), row.get("harness"), row.get("check"))
+                newest.pop(what, None)
+                newest[what] = row
+        return list(newest.values())[::-1]
+
+    def _has_results(self, row: Dict[str, Any], params: httpx.QueryParams) -> bool:
+        names = {"model", "harness", "min_passes", "max_passes", "attempts", "check"}
+        if not (names | {"check_result", "author"}) & set(params):
+            return True
+        assert "check_result" not in params or "check" in params
+        rows = [
+            result
+            for result in self._counting(row, len(row["versions"]))
+            if params.get("author", result["author"]) == result["author"]
+        ]
+
+        def eval_matches(result: Dict[str, Any]) -> bool:
+            return (
+                result["kind"] == "eval"
+                and params.get("model", result["model"]) == result["model"]
+                and params.get("harness", result["harness"]) == result["harness"]
+                and int(params.get("attempts", result["attempts"])) == result["attempts"]
+                and int(params.get("min_passes", 0)) <= result["passes"]
+                and result["passes"] <= int(params.get("max_passes", 10**6))
+            )
+
+        def check_matches(result: Dict[str, Any]) -> bool:
+            came_out = "passed" if result.get("passed") else "failed"
+            return (
+                result["kind"] == "qc"
+                and params["check"] == result["check"]
+                and params.get("check_result", came_out) == came_out
+            )
+
+        if (names - {"check"}) & set(params) and not any(map(eval_matches, rows)):
+            return False
+        if "check" in params and not any(map(check_matches, rows)):
+            return False
+        return bool(rows)
+
+    @staticmethod
+    def _public_result(row: Dict[str, Any]) -> Dict[str, Any]:
+        return {key: value for key, value in row.items() if key not in ("task_id", "retry_key")}
+
+    def _add_results(self, owner: str, body: Dict[str, Any]) -> httpx.Response:
+        outcomes = []
+        for entry in body["results"]:
+            if not entry["retry_key"]:
+                return error(422, "invalid_request")
+            task = self.tasks.get(f"{owner}/{entry['name']}")
+            if task is None or entry["version"] > len(task["versions"]):
+                return error(404, "task_versions_not_found")
+            held = [row for row in self.results if row["retry_key"] == entry["retry_key"]]
+            if held and any(held[0][key] != value for key, value in entry.items()):
+                return error(409, "retry_key_reused", "Used for another result")
+            if not held:
+                made = {"id": f"r{len(self.results)}", "author": self.username, "created_at": NOW}
+                self.results.append({**entry, **made, "task_id": task["id"]})
+            row = held[0] if held else self.results[-1]
+            status = "exists" if held else "created"
+            outcomes.append({"status": status, "result": self._public_result(row)})
+        return httpx.Response(200, json={"results": outcomes})
+
+    def _results(self, key: str, params: httpx.QueryParams) -> httpx.Response:
+        task = self.tasks.get(key)
+        if task is None:
+            return error(404, "task_not_found")
+        number = int(params.get("version", len(task["versions"])))
+        rows = self._counting(task, number)
+        if params.get("history") == "true":
+            measured = (task["id"], number)
+            rows = [r for r in self.results if (r["task_id"], r["version"]) == measured][::-1]
+        start, limit = int(params.get("cursor", 0)), int(params["limit"])
+        assert limit <= 100
+        more = str(start + limit) if start + limit < len(rows) else None
+        page = [self._public_result(row) for row in rows[start : start + limit]]
+        return httpx.Response(200, json={"items": page, "next_cursor": more})
 
     def _link(self, version: Dict[str, Any]) -> httpx.Response:
         url = f"{STORAGE}/{version['id']}"

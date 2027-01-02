@@ -52,6 +52,33 @@ class ArchiveLink(HubModel):
     expires_at: datetime
 
 
+class TaskResult(HubModel):
+    """What was measured on one version of a task: a model's passes, or a check's outcome."""
+
+    id: str
+    name: str
+    version: int
+    kind: str  # `eval` or `qc`
+    # Of an eval.
+    model: Optional[str] = None
+    harness: Optional[str] = None
+    passes: Optional[int] = None
+    attempts: Optional[int] = None
+    # Of a check.
+    check: Optional[str] = None
+    passed: Optional[bool] = None
+    note: Optional[str] = None
+    # None for someone without a username.
+    author: Optional[str] = None
+    created_at: datetime
+
+
+class ResultOutcome(HubModel):
+    # `exists`: you recorded this one before, with the same retry key.
+    status: Literal["created", "exists"]
+    result: TaskResult
+
+
 class LabelChange(HubModel):
     name: str
     before: List[str]

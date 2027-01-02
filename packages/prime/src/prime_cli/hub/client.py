@@ -1,5 +1,6 @@
 """The Hub's stored tasks and tasksets, as a Python client."""
 
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Union
 
@@ -13,8 +14,10 @@ from .models import (
     LabelsResult,
     MembersResult,
     ReleaseOutcome,
+    ResultOutcome,
     Task,
     TaskDetail,
+    TaskResult,
     Taskset,
     TasksetDetail,
     TasksetMember,
@@ -28,6 +31,7 @@ Sort = Literal["newest", "name"]
 PathLike = Union[str, Path]
 
 _PAGE = 1000
+_RESULTS_PAGE = 100
 # What the Hub takes in one edit of labels or members.
 MAX_PER_EDIT = 1000
 
@@ -49,12 +53,13 @@ class _Resource:
         self._http = http
 
     def _pages(
-        self, path: str, params: Dict[str, Any], limit: Optional[int]
+        self, path: str, params: Dict[str, Any], limit: Optional[int], *, most: Optional[int] = None
     ) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []
         cursor: Optional[str] = None
+        most = most or _PAGE
         while limit is None or len(items) < limit:
-            size = _PAGE if limit is None else min(_PAGE, limit - len(items))
+            size = most if limit is None else min(most, limit - len(items))
             query = {key: value for key, value in params.items() if value is not None}
             query["limit"] = size
             if cursor:
@@ -82,13 +87,34 @@ class Tasks(_Resource):
         sort: Sort = "newest",
         archived: bool = False,
         limit: Optional[int] = None,
+        model: Optional[str] = None,
+        harness: Optional[str] = None,
+        min_passes: Optional[int] = None,
+        max_passes: Optional[int] = None,
+        attempts: Optional[int] = None,
+        check: Optional[str] = None,
+        passed: Optional[bool] = None,
+        author: Optional[str] = None,
     ) -> List[Task]:
-        """The tasks you can read; with `labels`, those that have every one."""
+        """The tasks you can read; with `labels`, those that have every one.
+
+        The filters from `model` on are on the results of a task's latest version, and
+        there on each author's newest. One result has to match all of `model`, `harness`,
+        `min_passes`, `max_passes` and `attempts`. `passed` is how `check` came out.
+        """
         params = {
             "owner": owner,
             "label": list(labels) or None,
             "sort": sort,
             "archived": "true" if archived else None,
+            "model": model,
+            "harness": harness,
+            "min_passes": min_passes,
+            "max_passes": max_passes,
+            "attempts": attempts,
+            "check": check,
+            "check_result": None if passed is None else "passed" if passed else "failed",
+            "author": author,
         }
         return [Task.model_validate(item) for item in self._pages("/tasks", params, limit)]
 
@@ -205,6 +231,78 @@ class Tasks(_Resource):
                 "PATCH", f"/tasks/{task_path(owner, name)}", json=body, repeatable=repeatable
             )
         )
+
+    def results(
+        self,
+        owner: str,
+        name: str,
+        *,
+        version: Optional[int] = None,
+        history: bool = False,
+        limit: Optional[int] = None,
+    ) -> List[TaskResult]:
+        """What was measured on one version of a task, newest first. An author's newest
+        result for a model and harness, or for a check, replaces their older ones, which
+        `history` lists too."""
+        path = f"/task-results/{task_path(owner, name)}"
+        params = {"version": version, "history": "true" if history else None}
+        pages = self._pages(path, params, limit, most=_RESULTS_PAGE)
+        return [TaskResult.model_validate(item) for item in pages]
+
+    def add_eval_result(
+        self,
+        owner: str,
+        name: str,
+        version: int,
+        *,
+        model: str,
+        harness: str,
+        passes: int,
+        attempts: int,
+        retry_key: Optional[str] = None,
+    ) -> ResultOutcome:
+        """Record how often a model solved a version of a task. Results are never changed
+        or deleted. The same result with the same `retry_key` is recorded once."""
+        measured = {"model": model, "harness": harness, "passes": passes, "attempts": attempts}
+        return self._add_result(owner, name, version, "eval", measured, retry_key)
+
+    def add_check_result(
+        self,
+        owner: str,
+        name: str,
+        version: int,
+        *,
+        check: str,
+        passed: bool,
+        note: Optional[str] = None,
+        retry_key: Optional[str] = None,
+    ) -> ResultOutcome:
+        """Record whether a version of a task passed a named check, as `add_eval_result`
+        records an eval."""
+        measured = {"check": check, "passed": passed, "note": note}
+        return self._add_result(owner, name, version, "qc", measured, retry_key)
+
+    def _add_result(
+        self,
+        owner: str,
+        name: str,
+        version: int,
+        kind: str,
+        measured: Dict[str, Any],
+        retry_key: Optional[str],
+    ) -> ResultOutcome:
+        entry = {
+            "kind": kind,
+            "name": name,
+            "version": version,
+            **measured,
+            # Always one, so that asking again after a lost answer records nothing more.
+            "retry_key": uuid.uuid4().hex if retry_key is None else retry_key,
+        }
+        answer = self._http.request(
+            "POST", f"/task-results/{segment(owner)}", json={"results": [entry]}
+        )
+        return ResultOutcome.model_validate(answer["results"][0])
 
     def label(
         self,

@@ -88,6 +88,7 @@ def test_command_surface_uses_separate_tasks_and_tasksets_groups(hub):
         "push",
         "list",
         "show",
+        "annotate",
         "pull",
         "edit",
         "archive",
@@ -601,6 +602,138 @@ def test_archive_and_restore(hub):
     assert tasksets_json("restore", "my-set")["items"] == [
         {"owner": "research", "name": "my-set", "archived": False}
     ]
+
+
+def annotate_eval(name, passes, *more, model="m", attempts=8):
+    measured = ("--model", model, "--harness", "h", "--passes", passes, "--attempts", attempts)
+    return run_tasks("annotate", name, *measured, *more)
+
+
+def test_annotate_records_on_the_latest_version_or_the_one_named(hub):
+    make("hello")
+    run_tasks("push", "hello")
+    Path("hello/instruction.md").write_text("new")
+    run_tasks("push", "hello")
+
+    said = annotate_eval("hello", 3).stdout
+    assert "Recorded on research/hello@2: m with h passed 3 of 8" in said
+    args = ("annotate", "hello@1", "--check", "audit", "--failed", "--note", "leaks")
+    assert "Recorded on research/hello@1: audit failed" in run_tasks(*args).stdout
+
+    evals = tasks_json("show", "hello")["results"]
+    assert [(r["kind"], r["version"], r["passes"], r["attempts"]) for r in evals] == [
+        ("eval", 2, 3, 8)
+    ]
+    checks = tasks_json("show", "hello@1")["results"]
+    assert [(r["check"], r["passed"], r["note"]) for r in checks] == [("audit", False, "leaks")]
+
+
+def test_annotate_zero_passes_is_a_result(hub):
+    make("hello")
+    run_tasks("push", "hello")
+    assert "passed 0 of 8" in annotate_eval("hello", 0).stdout
+    assert run_tasks("list", "--max-passes", "0", "--ids").stdout == "research/hello\n"
+
+
+def test_annotate_again_with_a_retry_key_records_once(hub):
+    make("hello")
+    run_tasks("push", "hello")
+    args = ("annotate", "hello", "--check", "audit", "--retry-key", "k1")
+    assert tasks_json(*args, "--passed")["status"] == "created"
+    assert "Already recorded on" in run_tasks(*args, "--passed").stdout
+    assert "retry_key_reused" in run_tasks(*args, "--failed", ok=False).output
+    # An empty one, as from an unset variable, is refused rather than left out.
+    empty = ("annotate", "hello", "--check", "audit", "--passed", "--retry-key", "")
+    assert "invalid_request" in run_tasks(*empty, ok=False).output
+    assert len(hub.results) == 1
+    # Without a key of your own, each run is another result.
+    for _ in range(2):
+        run_tasks("annotate", "hello", "--check", "audit", "--passed")
+    assert len(hub.results) == 3
+
+
+@pytest.mark.parametrize(
+    "options, said",
+    [
+        ((), "Give one result"),
+        (("--model", "m", "--check", "audit"), "Give one result"),
+        (("--passes", "3", "--note", "x"), "Give one result"),
+        (("--model", "m", "--passes", "3", "--attempts", "8"), "needs all of"),
+        (
+            ("--model", "m", "--harness", "h", "--passes", "9", "--attempts", "8"),
+            "can't be more than",
+        ),
+        (("--check", "audit"), "--passed or --failed"),
+        (("--passed",), "needs --check"),
+    ],
+)
+def test_annotate_takes_one_whole_result(hub, options, said):
+    make("hello")
+    run_tasks("push", "hello")
+    assert said in run_tasks("annotate", "hello", *options, ok=False).output
+    assert hub.results == []
+
+
+def test_annotate_a_task_or_version_that_is_not_there(hub):
+    make("hello")
+    run_tasks("push", "hello")
+    result = ("--check", "audit", "--passed")
+    assert "There is no task" in run_tasks("annotate", "nope", *result, ok=False).output
+    missing = run_tasks("annotate", "hello@9", *result, ok=False).output
+    assert "task_version_not_found" in missing
+    assert hub.results == []
+
+
+def test_show_has_the_results_that_count_and_the_history_on_request(hub, monkeypatch):
+    make("hello")
+    run_tasks("push", "hello")
+    empty = run_tasks("show", "hello").stdout
+    assert "Evals of" not in empty and "Checks of" not in empty
+    annotate_eval("hello", 3)
+    annotate_eval("hello", 5)
+    run_tasks("annotate", "hello", "--check", "audit", "--passed")
+
+    shown = run_tasks("show", "hello").stdout
+    assert "Evals of version 1" in shown and "5 of 8" in shown and "3 of 8" not in shown
+    assert "Checks of version 1" in shown and "passed" in shown
+    assert "3 of 8" in run_tasks("show", "hello", "--history").stdout
+    assert len(tasks_json("show", "hello", "--history")["results"]) == 3
+
+    monkeypatch.setattr("prime_cli.commands.tasks_views.RESULTS_SHOWN", 1)
+    shortened = run_tasks("show", "hello").stdout
+    assert "newest 1 results" in shortened and "5 of 8" not in shortened
+    assert len(tasks_json("show", "hello")["results"]) == 2
+
+
+def test_list_by_results(hub):
+    make("all", 4)
+    run_tasks("push", "all")
+    for name, passes in (("t00", 0), ("t01", 3), ("t02", 8)):
+        annotate_eval(name, passes)
+    run_tasks("annotate", "t01", "--check", "audit", "--passed")
+    run_tasks("annotate", "t02", "--check", "audit", "--failed")
+
+    def found(*filters):
+        names = run_tasks("list", "--ids", *filters).stdout.split()
+        return [name.rpartition("/")[2] for name in names]
+
+    some = ("--model", "m", "--harness", "h", "--attempts", "8")
+    assert found(*some) == ["t00", "t01", "t02"]
+    assert found(*some, "--min-passes", "1", "--max-passes", "7") == ["t01"]
+    assert found("--min-passes", "0") == ["t00", "t01", "t02"]
+    assert found("--model", "other") == []
+    assert found("--check", "audit") == ["t01", "t02"]
+    assert found("--check", "audit", "--passed") == ["t01"]
+    assert found("--check", "audit", "--failed") == ["t02"]
+    assert found("--author", "alice") == ["t00", "t01", "t02"]
+    assert found("--author", "bob") == []
+    assert "research/t01" in run_tasks("list", "--check", "audit", "--passed").stdout
+    # A newer result of the same author is the one that counts.
+    run_tasks("annotate", "t01", "--check", "audit", "--failed")
+    assert found("--check", "audit", "--passed") == []
+    assert "are for a --check" in run_tasks("list", "--failed", ok=False).output
+    backwards = ("--min-passes", "5", "--max-passes", "2")
+    assert "can't be more than" in run_tasks("list", *backwards, ok=False).output
 
 
 def test_errors_are_one_line_with_the_code(hub):

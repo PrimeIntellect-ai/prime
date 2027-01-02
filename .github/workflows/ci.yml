@@ -91,8 +91,10 @@ jobs:
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-    - name: Reject remote installer scripts piped into a shell
-      run: python3 .github/scripts/check_dockerfiles_no_pipe_sh.py
+    - name: Reject unpinned installers, pip installs and base images
+      run: |
+        python3 -m unittest discover -s .github/scripts -p "test_check_dockerfiles_no_pipe_sh.py"
+        python3 .github/scripts/check_dockerfiles_no_pipe_sh.py
 
   check-setup-uv-pins:
     runs-on: ubuntu-latest

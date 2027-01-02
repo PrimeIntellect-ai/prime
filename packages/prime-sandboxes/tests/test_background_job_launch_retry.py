@@ -77,7 +77,7 @@ class TestAsyncLaunchRetry:
     @pytest.mark.asyncio
     async def test_retries_and_succeeds(self, monkeypatch):
         monkeypatch.setattr("prime_sandboxes.sandbox.asyncio.sleep", _no_sleep)
-        client = AsyncSandboxClient(APIClient(api_key="test-key"))
+        client = AsyncSandboxClient(api_key="test-key")
         commands = []
         users = []
         cwds = []
@@ -105,7 +105,7 @@ class TestAsyncLaunchRetry:
     @pytest.mark.asyncio
     async def test_gives_up_after_max_attempts(self, monkeypatch):
         monkeypatch.setattr("prime_sandboxes.sandbox.asyncio.sleep", _no_sleep)
-        client = AsyncSandboxClient(APIClient(api_key="test-key"))
+        client = AsyncSandboxClient(api_key="test-key")
         calls = {"n": 0}
 
         async def execute(*_a, **_k):
@@ -119,7 +119,7 @@ class TestAsyncLaunchRetry:
 
     @pytest.mark.asyncio
     async def test_raises_when_job_does_not_start(self):
-        client = AsyncSandboxClient(APIClient(api_key="test-key"))
+        client = AsyncSandboxClient(api_key="test-key")
 
         async def execute(*_a, **_k):
             return _DISK_FULL
@@ -175,7 +175,7 @@ class TestTransientExecRetry:
     @pytest.mark.asyncio
     async def test_async_launch_and_status_retry_transient_faults(self, monkeypatch):
         monkeypatch.setattr("prime_sandboxes.sandbox.asyncio.sleep", _no_sleep)
-        client = AsyncSandboxClient(APIClient(api_key="test-key"))
+        client = AsyncSandboxClient(api_key="test-key")
         calls = {"n": 0}
 
         async def execute(*_a, **_k):

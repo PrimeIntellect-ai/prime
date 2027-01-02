@@ -9,6 +9,7 @@ from tenacity import (
     wait_exponential,
 )
 
+from prime_tunnel.core import dpop
 from prime_tunnel.core.config import Config
 from prime_tunnel.exceptions import (
     TunnelAuthError,
@@ -62,8 +63,11 @@ class TunnelClient:
         self._timeout = timeout
 
         headers = {"Content-Type": "application/json"}
+        self._hooks: list = []
         if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+            headers["Authorization"], self._hooks = dpop.client_auth(
+                self.api_key, asynchronous=True
+            )
         headers["User-Agent"] = user_agent if user_agent else _default_user_agent()
 
         self._client: Optional[httpx.AsyncClient] = None
@@ -80,6 +84,7 @@ class TunnelClient:
             self._client = httpx.AsyncClient(
                 timeout=self._timeout,
                 headers=self._headers,
+                event_hooks={"request": self._hooks},
                 follow_redirects=True,
             )
         return self._client

@@ -22,6 +22,8 @@ authors = [
 # The prime-traces floor is the release that added `prime_traces._json`, so
 # prime-traces must publish before this package does.
 dependencies = [
+    "cryptography>=50.0.2",
+    "keyring>=24.0.0",
     "httpx>=0.25.0",
     "prime-traces>=0.0.15",
 ]

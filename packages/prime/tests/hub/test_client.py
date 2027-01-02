@@ -1,8 +1,10 @@
+import base64
 import json
 
 import httpx
 import pytest
 from fake_task_hub import API, error
+from prime_cli.core import dpop
 from prime_cli.hub import (
     ConflictError,
     HubClient,
@@ -179,3 +181,23 @@ def test_a_rename_is_not_repeated_blindly(client, hub, many):
     with pytest.raises(HubError):
         client.tasks.update("research", "t000", new_name="other")
     assert len(hub.requests) == 1
+
+
+def test_a_device_bound_key_signs_each_attempt(hub):
+    dpop.store_device_key("bound-key", dpop.generate_key())
+    claims = []
+
+    def answer(request):
+        assert request.headers["Authorization"] == "DPoP bound-key"
+        payload = request.headers["DPoP"].split(".")[1]
+        claims.append(json.loads(base64.urlsafe_b64decode(payload + "==")))
+        if len(claims) == 1:
+            return httpx.Response(502)
+        return httpx.Response(200, json={"items": [], "next_cursor": None})
+
+    hub.intercept = answer
+    with HubClient(api_key="bound-key", base_url=API, transport=hub.transport) as client:
+        assert client.tasks.list(owner="research") == []
+
+    assert [claim["htu"] for claim in claims] == [f"{API}/api/v1/hub/tasks"] * 2
+    assert claims[0]["jti"] != claims[1]["jti"]

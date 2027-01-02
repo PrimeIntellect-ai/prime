@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 import httpx
 
+from ..core import dpop
 from ..core.client import default_user_agent
 from . import config
 from .exceptions import (
@@ -119,8 +120,11 @@ class HubHTTP:
         headers = {"User-Agent": agent or default_user_agent()}
         self._storage = _Clients(headers=headers, **options)
         # Not the clients for links: the key must never reach the storage.
-        key = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        self._api = _Clients(headers={**headers, **key}, **options)
+        hooks: List[Any] = []
+        if self.api_key:
+            authorization, hooks = dpop.client_auth(self.api_key)
+            headers = {**headers, "Authorization": authorization}
+        self._api = _Clients(headers=headers, event_hooks={"request": hooks}, **options)
 
     def close(self) -> None:
         self._api.close()

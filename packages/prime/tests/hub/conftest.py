@@ -10,7 +10,7 @@ from prime_cli.hub import HubClient
 def isolated(monkeypatch, tmp_path):
     """Never the developer's own ~/.prime, key or patience."""
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
-    for name in ("PRIME_API_KEY", "PRIME_API_BASE_URL", "PRIME_BASE_URL"):
+    for name in ("PRIME_API_KEY", "PRIME_API_BASE_URL", "PRIME_BASE_URL", "PRIME_DPOP_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("prime_cli.hub.http.time.sleep", lambda _: None)
     monkeypatch.setattr("prime_cli.hub.uploads.time.sleep", lambda _: None)

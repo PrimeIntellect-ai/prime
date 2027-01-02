@@ -7,7 +7,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
-from prime_cli.core import Config
+from prime_cli.core import Config, dpop
 
 from ..client import APIClient, APIError
 from ..utils import PlainTyper, get_console, kube_token_cache, require_persistent_context
@@ -123,6 +123,15 @@ def view() -> None:
     console.print(table)
 
 
+def _print_bound_key_help() -> None:
+    console.print(
+        "[yellow]This key is bound to another device. If it is bound to a"
+        f" public key pasted in the dashboard, run this again with"
+        f" {dpop.DPOP_KEY_ENV_VAR} set to its private key, from"
+        " 'prime auth keygen'.[/yellow]"
+    )
+
+
 @app.command()
 def set_api_key(
     api_key: Optional[str] = typer.Argument(
@@ -142,32 +151,86 @@ def set_api_key(
             default="",
         )
 
+    if not api_key:
+        config = Config()
+        config.set_api_key("")
+        console.print("[green]API key cleared successfully![/green]")
+        return
+
+    try:
+        env_key = dpop.env_device_key()
+    except ValueError as e:
+        console.print(f"[red]Error: Invalid {dpop.DPOP_KEY_ENV_VAR}: {e}[/red]")
+        raise typer.Exit(code=1)
+
+    masked_key = f"{api_key[:6]}***{api_key[-4:]}" if len(api_key) > 10 else "***"
+    whoami_resp = None
+    key_to_store = None
+
+    # Probe /user/whoami before saving: unbound keys stay on Bearer even when
+    # PRIME_DPOP_KEY is in the environment, and rejected bindings never
+    # overwrite an existing device key or config.
+    try:
+        with dpop.override_device_key(api_key, None):
+            whoami_resp = APIClient(api_key=api_key).get("/user/whoami")
+    except APIError as e:
+        if "binds to the first device" in str(e):
+            first_use_key = env_key or dpop.generate_key()
+            try:
+                with dpop.override_device_key(api_key, first_use_key):
+                    whoami_resp = APIClient(api_key=api_key).get("/user/whoami")
+            except Exception as retry_err:
+                console.print(
+                    f"[red]Error: Failed to bind API key to this device: {retry_err}[/red]"
+                )
+                raise typer.Exit(code=1)
+            key_to_store = first_use_key
+        elif "bound to a device" in str(e) or "different device key" in str(e):
+            try:
+                candidate_key = env_key or dpop.load_device_key(api_key)
+            except ValueError as key_err:
+                console.print(f"[red]Error: Invalid device key: {key_err}[/red]")
+                raise typer.Exit(code=1)
+            if candidate_key is None:
+                _print_bound_key_help()
+                raise typer.Exit(code=1)
+            try:
+                with dpop.override_device_key(api_key, candidate_key):
+                    whoami_resp = APIClient(api_key=api_key).get("/user/whoami")
+            except APIError as retry_err:
+                if "bound to a device" in str(retry_err) or "different device key" in str(
+                    retry_err
+                ):
+                    _print_bound_key_help()
+                    raise typer.Exit(code=1)
+                console.print(f"[red]Error: {retry_err}[/red]")
+                raise typer.Exit(code=1)
+            except Exception as retry_err:
+                console.print(f"[red]Error: {retry_err}[/red]")
+                raise typer.Exit(code=1)
+            if env_key is not None:
+                key_to_store = env_key
+    except Exception:
+        pass
+
+    if key_to_store is not None:
+        dpop.store_device_key(api_key, key_to_store)
+
     config = Config()
     config.set_api_key(api_key)
 
-    if api_key:
-        masked_key = f"{api_key[:6]}***{api_key[-4:]}" if len(api_key) > 10 else "***"
+    data = whoami_resp.get("data") if isinstance(whoami_resp, dict) else None
+    if isinstance(data, dict):
+        user_id = data.get("id")
+        if user_id:
+            config.set_user_id(user_id, user_name=data.get("name"))
+            config.update_current_environment_file()
 
-        # Try to fetch user id like in login flow
-        try:
-            client = APIClient(api_key=api_key)
-            whoami_resp = client.get("/user/whoami")
-            data = whoami_resp.get("data") if isinstance(whoami_resp, dict) else None
-            if isinstance(data, dict):
-                user_id = data.get("id")
-                if user_id:
-                    config.set_user_id(user_id, user_name=data.get("name"))
-                    config.update_current_environment_file()
-        except (APIError, Exception):
-            pass
-
-        console.print(f"[green]API key {masked_key} configured successfully![/green]")
-        console.print("[blue]You can verify your API key with 'prime config view'[/blue]")
-        console.print(
-            "\n[yellow]Tip: Get your API key at https://app.primeintellect.ai/dashboard/tokens[/yellow]"
-        )
-    else:
-        console.print("[green]API key cleared successfully![/green]")
+    console.print(f"[green]API key {masked_key} configured successfully![/green]")
+    console.print("[blue]You can verify your API key with 'prime config view'[/blue]")
+    console.print(
+        "\n[yellow]Tip: Get your API key at https://app.primeintellect.ai/dashboard/tokens[/yellow]"
+    )
 
 
 @app.command()

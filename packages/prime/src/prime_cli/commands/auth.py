@@ -42,14 +42,15 @@ from typing import NoReturn
 
 import httpx
 import typer
+from cryptography.hazmat.primitives import serialization
 
-from prime_cli.core import Config
+from prime_cli.core import Config, dpop
 
 from ..utils import PlainTyper
 from ..utils import kube_token_cache as token_cache
 
 app = PlainTyper(
-    help="Authentication helpers (used by other tools, not usually by hand)",
+    help="Device keys, and credential plugins for other tools",
     no_args_is_help=True,
 )
 
@@ -129,7 +130,7 @@ def _post_same_origin(url: str, *, api_key: str, params) -> httpx.Response:
     for _ in range(_MAX_REDIRECTS + 1):
         response = httpx.post(
             url,
-            headers={"Authorization": f"Bearer {api_key}"},
+            headers=dpop.auth_headers(api_key, "POST", url),
             params=params,
             timeout=_TIMEOUT_SECONDS,
             follow_redirects=False,
@@ -141,6 +142,34 @@ def _post_same_origin(url: str, *, api_key: str, params) -> httpx.Response:
             raise _CrossOriginRedirect(str(target))
         url, params = str(target), None
     return response
+
+
+@app.command()
+def keygen() -> None:
+    """Make a device key pair for automation (CI, scripts, agents).
+
+    Paste the public key when creating the API key in the dashboard, and store
+    the private key as the PRIME_DPOP_KEY secret next to PRIME_API_KEY.
+    """
+    key = dpop.generate_key()
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    public_pem = (
+        key.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode()
+    )
+    print(f"{dpop.DPOP_KEY_ENV_VAR} (secret, one line):", file=sys.stderr)
+    print(private_pem.strip().replace("\n", "\\n"))
+    print("\nPublic key (paste into the dashboard):", file=sys.stderr)
+    print(public_pem.strip())
+    print(f"\nDevice code: {dpop.device_code(key)}", file=sys.stderr)
 
 
 @app.command("k8s-token")
@@ -168,6 +197,10 @@ def k8s_token(
     if not api_key:
         _fail("Not logged in. Run `prime login`.", EXIT_AUTH_EXPIRED)
     _check_key_binding(config.base_url, api_key, cluster)
+    try:
+        dpop.env_device_key()
+    except ValueError as e:
+        _fail(f"Invalid {dpop.DPOP_KEY_ENV_VAR}: {e}", EXIT_AUTH_EXPIRED)
 
     # Parsed here rather than through Click's envvar support, which (as of
     # Click 8.2) turns a flag on for any non-empty value, "0" included.
@@ -201,6 +234,8 @@ def k8s_token(
 
     try:
         response = _post_same_origin(url, api_key=api_key, params=params)
+    except ValueError as e:
+        _fail(f"Invalid device key: {e}", EXIT_AUTH_EXPIRED)
     except _CrossOriginRedirect as e:
         _fail(
             f"The Prime platform at {config.base_url} redirected to {e.target}; "

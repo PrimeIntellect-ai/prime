@@ -2,7 +2,9 @@
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
 
+from prime_runs import _dpop
 from prime_runs._http import PlatformClient
 from prime_runs.exceptions import (
     APIError,
@@ -293,3 +295,84 @@ def test_only_the_path_is_normalised_never_a_host_named_like_a_suffix(base_url, 
     client = client_for(lambda request: httpx.Response(200, json={}), base_url=base_url)
 
     assert client.api_prefix == expected_prefix
+
+
+def test_an_injected_client_signs_each_attempt(monkeypatch):
+    pem = (
+        _dpop.generate_key()
+        .private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        .decode()
+    )
+    monkeypatch.setenv(_dpop.DPOP_KEY_ENV_VAR, pem)
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(503 if len(seen) == 1 else 200, json={"ok": True})
+
+    client_for(handler).get("/evaluations/x")
+
+    first, retry = seen
+    assert first.headers["Authorization"] == "DPoP test-key"
+    assert first.headers["DPoP"] != retry.headers["DPoP"]
+
+
+def test_shared_injected_client_supports_multiple_bound_keys_without_wiping_proofs():
+    import base64
+    import hashlib
+    import json
+
+    key_a = _dpop.generate_key()
+    key_b = _dpop.generate_key()
+    _dpop.store_device_key("key-a", key_a)
+    _dpop.store_device_key("key-b", key_b)
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/redirect"):
+            return httpx.Response(307, headers={"Location": "http://storage.other/blob"})
+        return httpx.Response(200, json={"ok": True})
+
+    shared = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+    client_a = PlatformClient(api_key="key-a", base_url="http://testserver", client=shared)
+    client_b = PlatformClient(api_key="key-b", base_url="http://testserver", client=shared)
+    # Re-attaching the same key must not accumulate duplicate signers.
+    PlatformClient(api_key="key-a", base_url="http://testserver", client=shared)
+    assert len(shared.event_hooks["request"]) == 2
+
+    client_a.get("/evaluations/a")
+    client_b.get("/evaluations/b")
+    client_a.get("/evaluations/redirect")
+
+    req_a, req_b, req_redirect, req_cross_origin = seen
+    assert req_a.headers["Authorization"] == "DPoP key-a"
+    assert req_b.headers["Authorization"] == "DPoP key-b"
+    assert "DPoP" in req_a.headers
+    assert "DPoP" in req_b.headers
+
+    def _decode_part(part: str) -> dict:
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+    jwk_a, claims_a = (
+        _decode_part(req_a.headers["DPoP"].split(".")[0])["jwk"],
+        _decode_part(req_a.headers["DPoP"].split(".")[1]),
+    )
+    jwk_b, claims_b = (
+        _decode_part(req_b.headers["DPoP"].split(".")[0])["jwk"],
+        _decode_part(req_b.headers["DPoP"].split(".")[1]),
+    )
+    assert jwk_a == _dpop._public_jwk(key_a)
+    assert jwk_b == _dpop._public_jwk(key_b)
+    assert claims_a["ath"] == _dpop._b64url(hashlib.sha256(b"key-a").digest())
+    assert claims_b["ath"] == _dpop._b64url(hashlib.sha256(b"key-b").digest())
+
+    # Cross-origin redirect strips Authorization, so DPoP is stripped too.
+    assert "DPoP" in req_redirect.headers
+    assert "Authorization" not in req_cross_origin.headers
+    assert "DPoP" not in req_cross_origin.headers

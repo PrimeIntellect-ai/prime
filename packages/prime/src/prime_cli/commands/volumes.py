@@ -1183,33 +1183,87 @@ def _clash(rel: str, is_: str, would_be: str) -> None:
     raise typer.Exit(1)
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _is_unsafe_get_segment(part: str, *, windows: bool = os.name == "nt") -> bool:
+    if part in ("", ".", "..") or "\\" in part or "\x00" in part or ":" in part:
+        return True
+    if windows:
+        if not part.strip(". ") or part.endswith((".", " ")):
+            return True
+        if part.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+            return True
+    return False
+
+
+def _is_lexically_within(dest_abs: str, path: str) -> bool:
+    try:
+        return os.path.commonpath([dest_abs, os.path.abspath(path)]) == dest_abs
+    except ValueError:
+        return False
+
+
+def _is_within_dest(dest_real: str, path: str) -> bool:
+    try:
+        return os.path.commonpath([dest_real, os.path.realpath(path)]) == dest_real
+    except ValueError:
+        return False
+
+
 def _get_plan(s3, bucket: str, prefix: str, rel: str, local: str):
     """(key, local file, size, HEAD or None) for `get REL LOCAL`, laid out like
     `rsync -a host:/volume/REL LOCAL`: a file lands at LOCAL, or inside it
     when LOCAL is a directory or ends in "/"; a directory lands inside LOCAL
     as itself ("dir") or as its contents ("dir/", or the root). A "name/"
     marker object is an (empty) directory: its key ends in "/". Keys that
-    would escape LOCAL ("..", empty segments) and the sessions' sync markers
-    are skipped. Returns (plan, skipped)."""
+    would escape LOCAL ("..", drive letters, empty segments) and the sessions'
+    sync markers are skipped. Returns (plan, skipped)."""
     base = rel.rstrip("/")
     if base and not rel.endswith("/"):
         head = _r2_head(s3, bucket, prefix + base)
         if head is not None:
             if os.path.isdir(local) or local.endswith(("/", os.sep)):
-                local = os.path.join(local, base.rsplit("/", 1)[-1])
+                leaf = base.rsplit("/", 1)[-1]
+                dest_abs = os.path.abspath(local)
+                target = os.path.join(local, leaf)
+                if _is_unsafe_get_segment(leaf) or not _is_lexically_within(dest_abs, target):
+                    return [], 1
+                local = target
             return [(prefix + base, local, head["ContentLength"], head)], 0
     folder = f"{prefix}{base}/" if base else prefix
-    into = local if not base or rel.endswith("/") else os.path.join(local, base.rsplit("/", 1)[-1])
+    if not base or rel.endswith("/"):
+        into = local
+    else:
+        leaf = base.rsplit("/", 1)[-1]
+        if _is_unsafe_get_segment(leaf):
+            console.print(f"[red]Refusing unsafe remote directory name: /{escape(base)}[/red]")
+            raise typer.Exit(1)
+        into = os.path.join(local, leaf)
+    dest_abs = os.path.abspath(into)
     plan, skipped = [], 0
     for key, size in _r2_keys(s3, bucket, folder):
         sub = key[len(folder) :]
         if f"{base}/{sub}".lstrip("/").startswith("runs/.sessions/"):
             continue
         parts = sub.removesuffix("/").split("/") if sub else []  # []: the folder's marker
-        if any(p in ("", ".", "..") for p in parts) or any("\\" in p for p in parts):
+        if any(_is_unsafe_get_segment(p) for p in parts):
             skipped += 1
             continue
-        plan.append((key, os.path.join(into, *parts), size, None))
+        target = os.path.join(into, *parts) if parts else into
+        if not _is_lexically_within(dest_abs, target):
+            skipped += 1
+            continue
+        plan.append((key, target, size, None))
     if not plan and not skipped:
         console.print(f"[red]No such file or directory on the volume: /{escape(base)}[/red]")
         raise typer.Exit(1)
@@ -1219,11 +1273,23 @@ def _get_plan(s3, bucket: str, prefix: str, rel: str, local: str):
 def _refuse_linked_dest(local: str, paths) -> None:
     """Exit before a get writes anything if an existing component below the
     destination LOCAL on a planned path is a symlink (e.g. out/sub ->
-    /elsewhere, or the file itself): the download would follow it and write
-    outside LOCAL. LOCAL itself may be a link the user chose."""
+    /elsewhere, or the file itself), or if any planned path escapes LOCAL.
+    LOCAL itself may be a link the user chose."""
+    dest_real = os.path.realpath(local)
     seen = set()
     for path in paths:
-        rel = os.path.relpath(path, local)
+        try:
+            rel = os.path.relpath(path, local)
+        except ValueError:
+            console.print(
+                f"[red]{escape(path)} resolves outside the destination; refusing to write.[/red]"
+            )
+            raise typer.Exit(1) from None
+        if rel == ".." or rel.startswith(".." + os.sep) or os.path.isabs(rel):
+            console.print(
+                f"[red]{escape(path)} resolves outside the destination; refusing to write.[/red]"
+            )
+            raise typer.Exit(1)
         if rel == ".":
             continue
         cur = local
@@ -1240,6 +1306,11 @@ def _refuse_linked_dest(local: str, paths) -> None:
                 raise typer.Exit(1)
             if not os.path.lexists(cur):
                 break
+        if not _is_within_dest(dest_real, path):
+            console.print(
+                f"[red]{escape(path)} resolves outside the destination; refusing to write.[/red]"
+            )
+            raise typer.Exit(1)
 
 
 def _rclone_metadata(path: str) -> dict:
@@ -1716,13 +1787,18 @@ def _r2_run(client, name: str, team_id, s3, route, rel: str, local: str, upload:
         else:
             plan, skipped = _get_plan(s3, bucket, prefix, rel, local)
             _refuse_linked_dest(local, [path for _, path, _, _ in plan])
+            dest_real = os.path.realpath(local)
 
             def down(key, path, head):
                 def run(cb):
                     if key.endswith("/"):  # an empty directory's marker
                         os.makedirs(path, exist_ok=True)
+                        if not _is_within_dest(dest_real, path):
+                            raise RuntimeError(f"Refusing to write outside destination: {path}")
                         return
                     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                    if not _is_within_dest(dest_real, path) or os.path.islink(path):
+                        raise RuntimeError(f"Refusing to write outside destination: {path}")
                     s3.download_file(bucket, key, path, Config=config, Callback=cb)
                     # ponytail: a HEAD per listed file for its metadata
                     # (listings carry none); download_file HEADs internally too.

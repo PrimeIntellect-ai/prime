@@ -5,6 +5,7 @@ import typer
 
 from . import __version__
 from .commands.auth import app as auth_app
+from .commands.billing import app as billing_app
 from .commands.config import app as config_app
 from .commands.env import app as env_app
 from .commands.evals import app as evals_app
@@ -92,6 +93,7 @@ app.add_typer(auth_app, name="auth", rich_help_panel="Account")
 app.add_typer(teams_app, name="teams", rich_help_panel="Account")
 app.add_typer(secret_app, name="secret", rich_help_panel="Account")
 app.add_typer(wallet_app, name="wallet", rich_help_panel="Account")
+app.add_typer(billing_app, name="billing", rich_help_panel="Account")
 app.add_typer(upgrade_app, name="upgrade", rich_help_panel="Account")
 app.add_typer(upgrade_app, name="update", rich_help_panel="Account", hidden=True)
 app.add_typer(feedback_app, name="feedback", rich_help_panel="Account")
